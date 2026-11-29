@@ -236,7 +236,8 @@ def test_named_read_rule_confirms_literal_arguments_and_preserves_ordinary_reads
     evidence = card["display_context"]
     assert evidence["parameters"]["allow_only"] is None
     assert evidence["match_example"] == {"tool": read.name, "arguments": {"path": "notes.txt"}}
-    assert "every listed argument" in card["question"]
+    assert evidence["has_named_read_rule"]
+    assert "Other tools and other spellings for the same file follow their own permissions" in card["question"]
     assert decide_tool_operation(read, {"path": "notes.txt"}, process=process).disposition == PolicyDisposition.ALLOW
 
     activate(process, evidence["task_id"], evidence["parameters"], evidence["revision"], store)

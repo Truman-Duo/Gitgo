@@ -82,6 +82,27 @@ test("execution rules show the restored tool range, sample match and unavailable
   expect(shown.options.map(option=>option.action)).toEqual(["apply","cancel"]);
 });
 
+test("named file rules ask whether their limited coverage is acceptable in both locales",()=>{
+  const source = card("task_execution_policy",["apply","cancel"]);
+  const reader = {tool:"read_file",action:"ask",arguments:{path:"notes.txt"}};
+  source.display_context = {
+    parameters:{include_children:false,allow_only:null,rules:[reader]},
+    match_example:{tool:reader.tool,arguments:reader.arguments},
+  };
+  // Older stored cards carry the match example. New cards can flag a named read
+  // even when another rule is used for the example.
+  expect(projectRuntimeDecision(source,copy=>copy.en).question).toContain("Other tools and other spellings for the same file");
+  source.display_context = {
+    ...source.display_context,has_named_read_rule:true,
+    parameters:{include_children:false,allow_only:null,rules:[{tool:"list_files",action:"ask"},reader]},
+    match_example:{tool:"list_files",arguments:null},
+  };
+  const shown = projectRuntimeDecision(source,copy=>copy.zh);
+  expect(shown.question).toContain("通过其他工具或用另一种路径写法读取同一文件");
+  expect(shown.question).toContain("是否接受所示范围");
+  expect(shown.options.map(option=>option.action)).toEqual(["apply","cancel"]);
+});
+
 test("maintenance cancellation and a live-task stop retain distinct consequences",()=>{
   const stop=(template:string)=>projectRuntimeDecision(card(template,["stop"]),copy=>copy.zh).options[0]!;
   expect(stop("context_compaction_maintenance").immediate_effect).toContain("保持会话不变");

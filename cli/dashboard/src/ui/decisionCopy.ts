@@ -54,7 +54,11 @@ export function projectRuntimeDecision(source: PendingDecision, t: Translate): P
       : `${example.tool} ${t({en:"(any arguments)",zh:"（任意参数）"})}`;
     const unavailable = (source.display_context.not_mounted_tools as string[] | undefined)?.join(", ");
     const exampleLine = match ? t({en:`\nMatching example · ${match}`,zh:`\n匹配示例 · ${match}`}) : "";
-    const matchScope = example?.arguments && Object.keys(example.arguments).length ? t({
+    const namedRead = source.display_context.has_named_read_rule ?? (example?.tool === "read_file" && typeof example.arguments?.path === "string");
+    const matchScope = namedRead ? t({
+      en:"\nA path rule for read_file covers only this tool with the exact path spelling and other listed values. Other tools and other spellings for the same file follow their own permissions. Apply the displayed scope?",
+      zh:"\n这条文件路径规则只匹配 read_file，路径写法和列出的其他参数值都须相同。通过其他工具或用另一种路径写法读取同一文件时，仍按各自的权限处理。是否接受所示范围？",
+    }) : example?.arguments && Object.keys(example.arguments).length ? t({
       en:"\nThis rule matches calls to the named tool when every listed argument has the exact value shown. Other calls follow their own rules and permissions.",
       zh:"\n调用所示工具时，列出的每个参数值都相同就匹配这条规则。其他调用按各自的规则和权限处理。",
     }) : "";
