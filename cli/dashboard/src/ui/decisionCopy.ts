@@ -54,11 +54,15 @@ export function projectRuntimeDecision(source: PendingDecision, t: Translate): P
       : `${example.tool} ${t({en:"(any arguments)",zh:"（任意参数）"})}`;
     const unavailable = (source.display_context.not_mounted_tools as string[] | undefined)?.join(", ");
     const exampleLine = match ? t({en:`\nMatching example · ${match}`,zh:`\n匹配示例 · ${match}`}) : "";
+    const matchScope = example?.arguments && Object.keys(example.arguments).length ? t({
+      en:"\nThis rule matches calls to the named tool when every listed argument has the exact value shown. Other calls follow their own rules and permissions.",
+      zh:"\n调用所示工具时，列出的每个参数值都相同就匹配这条规则。其他调用按各自的规则和权限处理。",
+    }) : "";
     const availabilityLine = unavailable ? t({
       en:`\nUnavailable on the current process · ${unavailable}. Applies if mounted in the selected task scope.`,
       zh:`\n当前进程未挂载 · ${unavailable}。在所选任务范围内挂载后适用。`,
     }) : "";
-    const preview = next + exampleLine + availabilityLine;
+    const preview = next + exampleLine + matchScope + availabilityLine;
     return {...source, question:t({en:`Apply these execution rules?\n\nCurrent\n${before}\n\nProposed\n${preview}`,
       zh:`是否应用这组执行规则？\n\n当前\n${before}\n\n拟生效\n${preview}`}),
       why_user_must_decide:t({en:"Confirm how your request applies to these tools.",zh:"确认对话里的要求如何落实到这些工具。"}),

@@ -150,6 +150,9 @@ def propose(process, change, catalog):
         if example:
             match = json.dumps(example["arguments"], ensure_ascii=False) if example["arguments"] else "(any arguments)"
             question += f'\nExample matching one rule: {example["tool"]} {match}'
+            if example["arguments"]:
+                question += ("\nThis rule matches calls to the named tool when every listed argument has the exact value shown. "
+                             "Other calls follow their own rules and permissions.")
         if not_mounted:
             question += ("\nUnavailable on the current process: " + ", ".join(not_mounted)
                 + ". These rules apply if the tool is mounted in the selected task scope.")

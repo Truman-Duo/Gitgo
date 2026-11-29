@@ -67,11 +67,14 @@ def install(ctx):
         parameters={"type": "object", "properties": {
             "operation": {"type": "string", "enum": ["catalog", "status", "preview", "interpret_update", "suspend", "resume", "detach", "extend_execution", "propose_execution_policy"]},
             "execution_policy": {"type": "object", "additionalProperties": False, "properties": {
-                "include_children": {"type": "boolean"},
-                "allow_only": {"type": ["array", "null"], "items": {"type": "string"}},
+                "include_children": {"type": "boolean", "description": "False limits the policy to this task."},
+                "allow_only": {"type": ["array", "null"], "items": {"type": "string"},
+                    "description": "Business-tool allowlist. Omit to keep the current tool range."},
                 "rules": {"type": "array", "items": {"type": "object", "additionalProperties": False,
                     "properties": {"tool": {"type": "string"}, "action": {"enum": ["deny", "ask", "manual_exempt"]},
-                        "arguments": {"type": "object"}}, "required": ["tool", "action"]}}}},
+                        "arguments": {"type": "object",
+                            "description": "Match each listed public argument by exact type and value. Omit to match all calls to this tool."}},
+                    "required": ["tool", "action"]}}}},
             "expected_revision": {"type": "integer", "minimum": 0}, "contract": {"type": "object"},
             "change_id": {"type": "string"}, "disposition": {"type": "string", "enum": ["information", "question", "scope_change"]},
             "reason": {"type": "string"}, "remaining_work": {"type": "string", "maxLength": 4000},

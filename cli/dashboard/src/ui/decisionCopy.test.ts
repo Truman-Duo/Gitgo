@@ -77,6 +77,7 @@ test("execution rules show the restored tool range, sample match and unavailable
   expect(shown.question).toContain("当前\n当前任务及子任务\nread_file");
   expect(shown.question).toContain("拟生效\n当前任务及子任务\n默认工具范围");
   expect(shown.question).toContain('匹配示例 · shell_script {"cwd":"fixture"}');
+  expect(shown.question).toContain("其他调用按各自的规则和权限处理");
   expect(shown.question).toContain("当前进程未挂载 · shell_script");
   expect(shown.options.map(option=>option.action)).toEqual(["apply","cancel"]);
 });

@@ -220,6 +220,34 @@ def test_execution_rule_confirmation_uses_catalog_and_actual_before_after(runtim
     assert pending["display_context"]["match_example"] == {"tool": "other", "arguments": {"value": "x"}}
 
 
+def test_named_read_rule_confirms_literal_arguments_and_preserves_ordinary_reads(runtime):
+    from backend.core.loop.operation_policy import PolicyDisposition, decide_tool_operation
+    from backend.core.loop.task_execution_policy import activate, propose
+    from backend.core.tools.catalog import build_workspace_tools
+
+    _, process, _, _, ctx, _, store = runtime
+    process.actor_kind = "supervisor"
+    catalog = build_workspace_tools(ctx.workspace_path)
+    read = catalog["read_file"]
+    rule = {"tool": read.name, "action": "ask", "arguments": {"path": "notes.txt"}}
+    proposed = propose(process, {"include_children": False, "rules": [rule]}, catalog)
+    assert proposed["status"] == "awaiting_user"
+    card = process.pending_decision
+    evidence = card["display_context"]
+    assert evidence["parameters"]["allow_only"] is None
+    assert evidence["match_example"] == {"tool": read.name, "arguments": {"path": "notes.txt"}}
+    assert "every listed argument" in card["question"]
+    assert decide_tool_operation(read, {"path": "notes.txt"}, process=process).disposition == PolicyDisposition.ALLOW
+
+    activate(process, evidence["task_id"], evidence["parameters"], evidence["revision"], store)
+    protected = decide_tool_operation(read, {"path": "notes.txt", "limit": 5}, process=process)
+    assert protected.disposition == PolicyDisposition.ASK and protected.grant_scope == "exact_invocation"
+    assert decide_tool_operation(read, {"path": "other.txt"}, process=process).disposition == PolicyDisposition.ALLOW
+    child = process._manager.fork(process.process_id, "worker", ToolRegistry([read.name]), 8,
+        RingLevel.RING_3, workspace_path=ctx.workspace_path, task_id="read-rule-child")
+    assert decide_tool_operation(read, {"path": "notes.txt"}, process=child).disposition == PolicyDisposition.ALLOW
+
+
 def enable(app, process, raw):
     preview = app.invoke({"operation": "preview", "program": raw})
     app.invoke({"operation": "publish", "program": raw, "expected_head": preview["expected_head"], "preview_digest": preview["preview_digest"]})
