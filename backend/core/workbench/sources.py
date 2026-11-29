@@ -9,6 +9,7 @@ import json
 from decimal import Decimal
 
 from backend.core.loop.evidence_applicability import EvidenceApplicability
+from backend.core.tools.native_inventory import RECORD_KIND as NATIVE_INVENTORY
 from .data import aggregate, aggregate_value, encode_json, parse_json, pointer, snapshot_json, text_digest
 from backend.core.storage.redaction import redact_for_persistence
 from .sheets import RevisionConflict, _identifier, _text
@@ -102,11 +103,12 @@ class SourceWorkbench:
         return {**committed, "cell_id": cell_id, "applicability": self._assess_source(meta)}
 
     @staticmethod
-    def _read_result(storage, locator, process_id):
+    def _read_result(storage, locator, process_id, *, tool_name=""):
         chunks, offset = [], 0
         while True:
             page = storage.read_tool_result(locator, offset=offset, max_chars=24000,
-                                            owner_process_id=process_id)
+                                            owner_process_id=process_id,
+                                            **({"owner_tool_name": tool_name} if tool_name else {}))
             if page["media_type"] != "application/json" or page["total_chars"] > 120000:
                 raise ValueError("Imported tool result must be bounded JSON, not an oversized or textual result")
             chunks.append(page["content"])
@@ -143,6 +145,51 @@ class SourceWorkbench:
                               "metadata": {"gitgo": meta}, "source": snapshot})
         committed = self.sheets.commit(sheet_id, document, expected_revision)
         return {**committed, "cell_id": cell_id, "source_ref": locator, "applicability": self._assess_source(meta)}
+
+    def compare_native(self, before_ref, after_ref):
+        documents = {}
+
+        def resolve(ref):
+            cells = self._pinned_cells(ref, documents)
+            cell = cells.get(ref["cell_id"])
+            if cell is None:
+                raise SourceUnavailable("Binary inventory cell is unavailable")
+            source = cell["metadata"]["gitgo"]
+            if source["kind"] != "tool_result_source" or source["redacted"]:
+                raise InvalidData("Comparison requires an unredacted, imported inspect_native result")
+            try:
+                raw = self._read_result(self._storage(), source["ref"], source["owner_process_id"],
+                                        tool_name="inspect_native")
+                record = json.loads(raw)
+            except (KeyError, OSError, ValueError) as exc:
+                raise SourceUnavailable("The original inspect_native result is unavailable") from exc
+            if not isinstance(record, dict) or record.get("kind") != NATIVE_INVENTORY or text_digest(raw) != source["origin_digest"]:
+                raise InvalidData("Binary inventory provenance does not match the imported cell")
+            return record, source["ref"]
+
+        before, before_locator = resolve(before_ref)
+        after, after_locator = resolve(after_ref)
+        old, new = before["inventory"], after["inventory"]
+        same_path = before["target"]["path"] == after["target"]["path"]
+        changed = before["target"]["sha256"] != after["target"]["sha256"]
+        result = {
+            "before": {"cell": before_ref, "locator": before_locator, "target": before["target"],
+                       "engine": before["engine"], "coverage": old.get("export_coverage", "unavailable")},
+            "after": {"cell": after_ref, "locator": after_locator, "target": after["target"],
+                      "engine": after["engine"], "coverage": new.get("export_coverage", "unavailable")},
+            "bytes_differ": changed,
+            "before_target_recheck": same_path and changed,
+            "basis": "Two recorded file versions. Reinspect to establish present state.",
+        }
+        if (before["engine"] != after["engine"]
+                or before["options"] != after["options"]
+                or old.get("export_coverage") != "complete" or new.get("export_coverage") != "complete"):
+            return {**result, "comparison": "unavailable"}
+        old_names = {item["name"] for item in old["named_exports"]}
+        new_names = {item["name"] for item in new["named_exports"]}
+        return {**result, "comparison": "named_export_sets",
+                "before_count": len(old_names), "after_count": len(new_names),
+                "added": sorted(new_names - old_names), "removed": sorted(old_names - new_names)}
 
     def _assess_source(self, meta, *, context=None, reference_cache=None, depth=0, budget=None):
         if meta.get("kind") == "provided_data":

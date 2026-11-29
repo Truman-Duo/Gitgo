@@ -90,7 +90,7 @@ class CapabilityProfiles:
         "assemble_context", "assemble_return_context", "decompose_task",
         "contract_detect_drift", "contract_get_impact",
         "contract_get_changed_symbols", "lesson_search", "lesson_list",
-        "privacy_scan", "read_file", "list_files", "search_text", "document_open",
+        "privacy_scan", "read_file", "list_files", "search_text", "document_open", "inspect_native",
         "web_search", "web_fetch",
         "workbench", "lesson_checker", "decision_evidence", "capability_status", "task_mechanism", "harness_mechanism",
         "acknowledge_governance_signal",

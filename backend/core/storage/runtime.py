@@ -776,9 +776,9 @@ class StorageRuntime:
         'Persist one oversized tool result as a content-addressed object.'
         return _objects_repository.put_tool_result(self, content, process_id=process_id, task_id=task_id, tool_name=tool_name, media_type=media_type)
 
-    def read_tool_result(self, locator: str, *, offset: int=0, max_chars: int=24000, json_pointer: str='', query: str='', owner_process_id: str='') -> dict:
+    def read_tool_result(self, locator: str, *, offset: int=0, max_chars: int=24000, json_pointer: str='', query: str='', owner_process_id: str='', owner_tool_name: str='') -> dict:
         'Read a bounded page from an addressable tool result.'
-        return _objects_repository.read_tool_result(self, locator, offset=offset, max_chars=max_chars, json_pointer=json_pointer, query=query, owner_process_id=owner_process_id)
+        return _objects_repository.read_tool_result(self, locator, offset=offset, max_chars=max_chars, json_pointer=json_pointer, query=query, owner_process_id=owner_process_id, owner_tool_name=owner_tool_name)
 
     def save_custom_tool(self, spec: dict, source: str, *, replace: bool=False) -> dict:
         'Persist one project-scoped authored tool as an immutable version.'

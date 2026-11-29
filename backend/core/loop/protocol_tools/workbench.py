@@ -6,7 +6,7 @@ from backend.core.prompt_templates import load_prompt
 from backend.core.workbench.calculation import safe_calculate
 
 
-_OPERATIONS = ["calculate", "create_sheet", "revise_sheet", "continue_sheet", "open_sheet", "list_sheets", "import_context", "aggregate", "check_sources", "submit_material", "add_data", "import_result", "read_result", "check_delivery", "inspect_delivery"]
+_OPERATIONS = ["calculate", "create_sheet", "revise_sheet", "continue_sheet", "open_sheet", "list_sheets", "import_context", "aggregate", "check_sources", "submit_material", "add_data", "import_result", "read_result", "compare_native", "check_delivery", "inspect_delivery"]
 _RESULT_REF = {"type": "object", "properties": {
     "sheet_id": {"type": "string"}, "revision": {"type": "string"}, "cell_id": {"type": "string"}},
     "required": ["sheet_id", "revision", "cell_id"], "additionalProperties": False}
@@ -74,6 +74,8 @@ def invoke(args, store=None, sources=None, material_context=None, process=None):
         elif operation == "import_context":
             result = sources.import_context(args["sheet_id"], args["expected_revision"],
                 cell_id=args["cell_id"], source_ref=args["source_ref"])
+        elif operation == "compare_native":
+            result = sources.compare_native(args["native_inputs"]["before"], args["native_inputs"]["after"])
         elif operation == "aggregate":
             result = sources.aggregate(args["sheet_id"], args["expected_revision"],
                 cell_id=args["cell_id"], source_cell_id=args.get("source_cell_id"), source_result=args.get("source_result"),
@@ -170,6 +172,8 @@ def install(ctx):
             "source_cell_id": {"type": "string"}, "source_ref": {"type": "string"},
             "source_result": _RESULT_REF,
             "result_ref": _RESULT_REF,
+            "native_inputs": {"type": "object", "properties": {"before": _RESULT_REF, "after": _RESULT_REF},
+                              "required": ["before", "after"], "additionalProperties": False},
             "scope": {"type": "string", "minLength": 1, "maxLength": 120},
             "candidate": {"type": "string", "minLength": 1, "maxLength": 64000},
             "answer_updates": {"type": "array", "maxItems": 16, "items": {"type": "object"}},
