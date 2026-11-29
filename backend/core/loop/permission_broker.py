@@ -150,24 +150,25 @@ def automatic_permission_request(process, tool, arguments: dict, workspace_path:
     """Create the user-facing decision for a concrete model-requested call."""
     tool_name = str(getattr(tool, "name", "tool"))
     query = str(arguments.get("query") or "").strip()
-    purpose = (
-        f'search the public web for “{query[:160]}” to continue the current task'
-        if tool_name == "web_search" and query
-        else f'use {tool_name} to continue the current task'
-    )
+    purpose = f'use {tool_name} to continue the current task'
+    purpose_context = {"purpose_template": "use_tool"}
+    if tool_name == "web_search" and query:
+        purpose = f'search the public web for “{query[:160]}” to continue the current task'
+        purpose_context = {"purpose_template": "web_search", "purpose_query": query[:160]}
     declared = [
         str(item) for item in list(getattr(tool, "resources", []) or [])
         if str(item).strip()
     ]
     if tool_name == "promote_agent_changes":
         purpose = "publish the selected child changes into your project"
+        purpose_context = {"purpose_template": "publish_changes"}
         declared = [f"capability://project-publication/{Path(workspace_path).name}"]
     return create_permission_request(process, {
         "purpose": purpose,
         "tool_name": tool_name,
         "arguments": dict(arguments),
         "resource": declared[0] if declared else f"capability://{tool_name}",
-    }, {tool_name: tool}, workspace_path)
+    }, {tool_name: tool}, workspace_path, purpose_context=purpose_context)
 
 
 def _canonical_resource(raw: str) -> Path | str:
@@ -234,7 +235,8 @@ def out_of_scope_resources(arguments: dict, effective_workspace: str) -> list[st
     return list(dict.fromkeys(outside))
 
 
-def create_permission_request(process, args: dict, tools: dict, workspace_path: str) -> dict:
+def create_permission_request(process, args: dict, tools: dict, workspace_path: str, *,
+                              purpose_context: dict | None = None) -> dict:
     tool_name = str(args.get("tool_name") or "").strip()
     tool = tools.get(tool_name)
     if tool is None:
@@ -374,7 +376,7 @@ def create_permission_request(process, args: dict, tools: dict, workspace_path: 
     }
     def publish_permission(owner, request):
         return create_user_decision(owner, request, display_template="permission",
-            display_context={"approval_reason": approval_reason,
+            display_context={**(purpose_context or {}), "approval_reason": approval_reason,
                              "read_approval": bool(bind_read and not outside_workspace)})
     if not bind_read:
         return publish_permission(process, decision_args)

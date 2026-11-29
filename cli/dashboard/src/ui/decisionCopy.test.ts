@@ -45,6 +45,29 @@ test("ordinary questions, historical text and unknown templates remain verbatim"
 });
 
 test.each([
+  ["use_tool", "read_file", "use read_file to continue the current task", "使用 read_file 继续当前任务"],
+  ["web_search", "web_search", "search the public web for “甲✿beta” to continue the current task", "在公开网络中搜索“甲✿beta”以继续当前任务"],
+  ["publish_changes", "promote_agent_changes", "publish the selected child changes into your project", "将选定的子任务更改发布到你的项目"],
+])("only the Host identifies a %s purpose for translation", (template, tool, original, chinese) => {
+  const source = card("permission", ["allow_once", "deny"]);
+  source.permission_request = {...source.permission_request, tool_name:tool, purpose:original};
+  for (const context of [undefined, {purpose_template:"future"}]) {
+    source.display_context = context;
+    const shown = projectRuntimeDecision(source, copy=>copy.zh);
+    expect(shown.question).toBe(`是否允许 Gitgo ${original}？`);
+    expect(shown.permission_request).toBe(source.permission_request);
+  }
+  source.display_context = {purpose_template:template, purpose_query:"甲✿beta"};
+  const zh = projectRuntimeDecision(source, copy=>copy.zh);
+  expect(zh.question).toBe(`是否允许 Gitgo ${chinese}？`);
+  expect(zh.permission_request?.purpose).toBe(chinese);
+  const en = projectRuntimeDecision(source, copy=>copy.en);
+  expect(en.question).toBe(`Allow Gitgo to ${original}?`);
+  expect(en.permission_request).toBe(source.permission_request);
+  expect(source.permission_request?.purpose).toBe(original);
+});
+
+test.each([
   ["task_rule", "当前任务的执行规则"],
   ["file_read", "读取所示文件"],
   ["resource_scope", "目标超出当前项目范围"],

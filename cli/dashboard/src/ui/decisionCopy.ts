@@ -75,11 +75,22 @@ export function projectRuntimeDecision(source: PendingDecision, t: Translate): P
   if ((source.display_template === "permission" || legacyPermission) && source.permission_request) {
     const permission = source.permission_request;
     const tool = permission.tool_name || "", target = permission.resource || "", effect = permission.effect || "";
+    const originalPurpose = permission.purpose || "";
+    const context = source.display_context;
+    let purpose = originalPurpose;
+    if (context?.purpose_template === "use_tool") {
+      purpose = t({en:originalPurpose, zh:`使用 ${tool} 继续当前任务`});
+    } else if (context?.purpose_template === "web_search" && typeof context.purpose_query === "string") {
+      purpose = t({en:originalPurpose, zh:`在公开网络中搜索“${context.purpose_query}”以继续当前任务`});
+    } else if (context?.purpose_template === "publish_changes") {
+      purpose = t({en:originalPurpose, zh:"将选定的子任务更改发布到你的项目"});
+    }
     const pinned = permission.approval_scope === "exact_read_object_and_arguments";
     const reason = permission.task_approval ? "task_rule"
       : String(source.display_context?.approval_reason ?? (source.display_context?.read_approval ? "file_read" : ""));
     return {...source,
-      question: t({en:`Allow Gitgo to ${permission.purpose || ""}?`,zh:`是否允许 Gitgo ${permission.purpose || ""}？`}),
+      permission_request: purpose === originalPurpose ? permission : {...permission, purpose},
+      question: t({en:`Allow Gitgo to ${purpose}?`,zh:`是否允许 Gitgo ${purpose}？`}),
       why_user_must_decide: t(Object.hasOwn(permissionReasons, reason) ? permissionReasons[reason]! : genericPermissionReason),
       options: options({
         allow_once: {
