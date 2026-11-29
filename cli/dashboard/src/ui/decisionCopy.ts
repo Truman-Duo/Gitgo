@@ -36,6 +36,16 @@ export function projectRuntimeDecision(source: PendingDecision, t: Translate): P
     for (const field of Object.keys(fields) as TextField[]) result[field] = t(fields[field]!);
     return result;
   });
+  // The Host's manual decision predates display_template. Recognize its full
+  // fixed contract so historical questions and custom option labels survive.
+  if (source.kind === "manual_execution" && !source.display_template && source.question === "Run the next work unit?"
+    && source.options.length === 2
+    && source.options.some(option => option.action === "run_once" && option.label === "Run once")
+    && source.options.some(option => option.action === "skip" && option.label === "Skip")) {
+    return {...source, question:t({en:"Run the next work unit?",zh:"执行下一步工作？"}), options:options({
+      run_once:{label:{en:"Run once",zh:"执行这一步"}}, skip:{label:{en:"Skip this invocation",zh:"跳过本次调用"}},
+    })};
+  }
   if (source.display_template === "task_execution_policy" && source.display_context?.parameters) {
     const summarize = (policy: any) => {
       if (!policy || policy.status === "disabled" || policy.status === "deleted") return t({en:"No active rules",zh:"没有生效规则"});
