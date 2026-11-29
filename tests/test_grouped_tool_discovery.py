@@ -48,6 +48,34 @@ def test_live_completion_contract_needs_no_discovery_round_before_delivery(runti
     assert len(encode(view['runtime.tool_contracts'])) <= INITIAL_CONTRACT_CHARS
 
 
+def test_first_answer_turn_distinguishes_business_choices_from_tool_restrictions(tmp_path_factory):
+    from backend.core.loop.capabilities import CapabilityProfiles
+    from backend.core.loop.prompt_compiler import PromptCompiler
+    from backend.core.loop.tools import ToolRegistry
+    from tests.test_alignment_semantics import process as supervisor
+
+    process = supervisor(tmp_path_factory)
+    process.task_kind = 'answer'
+    process.tool_registry = ToolRegistry(CapabilityProfiles.pre_contract_tools())
+    internal = _build_internal_tools(process, {}, str(tmp_path_factory))
+    active, _ = _select_authorized_tools(process, internal, issue_protocol_scopes=False)
+    assert 'task_mechanism' in active
+    route = ProviderRouteRuntime(process, process.session, None, 'fixture', None, lambda: None)
+    route.prepare_envelope([tool.to_openai_function() for tool in active.values()], {
+        'tool_behaviors': {name: tool_definition(tool)['runtime_behavior'] for name, tool in active.items()}})
+    wire = process.session.to_provider_messages(dynamic_envelope=route.envelope, provider_route='fixture')
+    first = decode_records(wire)
+    question = first['runtime.tool_contracts']['request_user_decision']
+    assert 'detail_state' not in question
+    proposal = 'task_mechanism(operation=propose_execution_policy)'
+    assert proposal in question['description'] and 'Answers change no permissions' in question['description']
+    assert proposal in first['runtime.phase_guidance']
+    _, sections = PromptCompiler.compile(process=process, tools=active, workspace_path=str(tmp_path_factory))
+    collaboration = next(s.content for s in sections if s.name == 'User collaboration protocol')
+    assert proposal in collaboration and 'exact public argument values' in collaboration
+    assert 'narrower coverage' in collaboration and 'unresolved business choice' in collaboration
+
+
 def test_workspace_tools_can_use_their_first_call(runtime):
     from backend.core.loop.tool_discovery import project_catalog
     from backend.core.tools.catalog import build_workspace_tools
