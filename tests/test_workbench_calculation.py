@@ -46,7 +46,7 @@ def test_only_actual_workbench_operations_are_exposed():
     assert tool.parameters["properties"]["operation"]["enum"] == [
         "calculate", "create_sheet", "revise_sheet", "continue_sheet", "open_sheet",
         "list_sheets", "import_context", "aggregate", "check_sources", "submit_material",
-        "add_data", "import_result", "read_result", "check_delivery", "inspect_delivery",
+        "add_data", "import_result", "read_result", "compare_native", "check_delivery", "inspect_delivery",
     ]
 
 
