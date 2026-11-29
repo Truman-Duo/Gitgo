@@ -144,6 +144,8 @@ def test_task_rule_uses_exact_permission_from_its_current_revision(runtime):
     old = process.pending_decision
     saved = deepcopy(process.pending_tool_batch)
     assert old["permission_request"]["approval_scope"] == "exact_invocation"
+    assert old["display_context"]["approval_reason"] == "task_rule"
+    assert "current task execution policy" in old["why_user_must_decide"]
     assert grant_from_decision(process, old, "allow_once")
     process.pending_decision = None
 

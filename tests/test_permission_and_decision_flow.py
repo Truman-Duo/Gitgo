@@ -203,6 +203,8 @@ def test_sensitive_tool_requires_a_new_exact_grant_for_every_invocation(tmp_path
         "tool_name": "shell_script", "arguments": invocation,
     }, {"shell_script": tool}, str(root))
     assert [option["action"] for option in request["options"]] == ["allow_once", "deny"]
+    assert request["display_context"]["approval_reason"] == "tool_contract"
+    assert "tool contract requires approval" in request["why_user_must_decide"]
     assert "printf approved" in request["permission_request"]["arguments_preview"]
     grant = grant_from_decision(process, process.pending_decision, "allow_once")
     assert grant and grant["scope"] == "once"

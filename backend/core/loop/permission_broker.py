@@ -298,6 +298,22 @@ def create_permission_request(process, args: dict, tools: dict, workspace_path: 
         raise ValueError("resource is already inside the current execution scope")
     effect = getattr(getattr(tool, "effect", "read"), "value", str(getattr(tool, "effect", "read")))
     invocation_only = bool(getattr(tool, "approval_per_invocation", False) or policy.task_approval)
+    outside_workspace = isinstance(target, Path) and not _is_within(target, effective)
+    if policy.task_approval:
+        approval_reason = "task_rule"
+        explanation = policy.reason
+    elif outside_workspace:
+        approval_reason = "resource_scope"
+        explanation = "The target is outside the current project scope and requires explicit approval."
+    elif bind_read:
+        approval_reason = "file_read"
+        explanation = "This tool requires approval for the displayed file read."
+    elif policy.requires_user:
+        approval_reason = "tool_contract"
+        explanation = "The tool contract requires approval for the displayed operation."
+    else:
+        approval_reason = "explicit_request"
+        explanation = "Gitgo is asking for your approval for the displayed operation."
     request_id = str(uuid.uuid4())
     technical = {
         "request_id": request_id,
@@ -315,10 +331,7 @@ def create_permission_request(process, args: dict, tools: dict, workspace_path: 
         "kind": "permission",
         "state_topic": f"permission:{tool_name}:{target}",
         "question": f"Allow Gitgo to {purpose}?",
-        "why_user_must_decide": (
-            "This operation reaches beyond the Agent's current project scope. "
-            "Gitgo cannot expand that scope without your explicit approval."
-        ),
+        "why_user_must_decide": explanation,
         "options": [
             {
                 "label": "Allow once",
@@ -359,15 +372,12 @@ def create_permission_request(process, args: dict, tools: dict, workspace_path: 
             "arguments_preview": _arguments_preview(invocation_args),
         },
     }
-    if policy.task_approval:
-        decision_args["why_user_must_decide"] = policy.reason
     def publish_permission(owner, request):
         return create_user_decision(owner, request, display_template="permission",
-            display_context={"read_approval": bool(bind_read and _is_within(target, effective))})
+            display_context={"approval_reason": approval_reason,
+                             "read_approval": bool(bind_read and not outside_workspace)})
     if not bind_read:
         return publish_permission(process, decision_args)
-    if _is_within(target, effective):
-        decision_args["why_user_must_decide"] = "This tool requires approval for the displayed file read."
     from .read_approval import publish_read_request
     prepared = remap_project_paths(process, invocation_args, workspace_path, lexical=True)
     prepared = {**prepared, "_workspace": workspace_path,

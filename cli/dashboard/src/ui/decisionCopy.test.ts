@@ -44,6 +44,27 @@ test("ordinary questions, historical text and unknown templates remain verbatim"
   }
 });
 
+test.each([
+  ["task_rule", "当前任务的执行规则"],
+  ["file_read", "读取所示文件"],
+  ["resource_scope", "目标超出当前项目范围"],
+  ["tool_contract", "该工具要求"],
+  ["explicit_request", "Gitgo 请求"],
+])("permission card uses the Runtime's %s reason", (reason, expected) => {
+  const source = card("permission", ["allow_once", "deny"]);
+  source.display_context = {approval_reason: reason};
+  const shown = projectRuntimeDecision(source, copy => copy.zh);
+  expect(shown.why_user_must_decide).toContain(expected);
+  expect(shown.options.map(option => option.action)).toEqual(["allow_once", "deny"]);
+});
+
+test("a restored task-rule read uses its rule reason", () => {
+  const source = card("permission", ["allow_once", "deny"]);
+  source.permission_request!.task_approval = "same-task/2";
+  source.display_context = {read_approval: true};
+  expect(projectRuntimeDecision(source, copy => copy.zh).why_user_must_decide).toContain("当前任务的执行规则");
+});
+
 test("execution rules show the restored tool range, sample match and unavailable tool",()=>{
   const source = card("task_execution_policy",["apply","cancel"]);
   source.display_context = {

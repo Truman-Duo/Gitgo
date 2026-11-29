@@ -132,6 +132,7 @@ export type PendingDecision = {
     api_details?: string;
     arguments_preview?: string;
     approval_scope?: string;
+    task_approval?: string;
   };
   manual_unit?: {unit_id: string; revision: number; scope_id: string; tool_name: string; arguments: Record<string, unknown>};
   question: string;

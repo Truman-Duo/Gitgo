@@ -5,6 +5,18 @@ type TextField = "label" | "description" | "principle" | "immediate_effect" | "d
 type Fields = Partial<Record<TextField, Copy>>;
 type Translate = (copy: Copy) => string;
 
+const permissionReasons: Record<string, Copy> = {
+  task_rule: {en:"The current task execution rules require approval for this call.",zh:"当前任务的执行规则要求对本次调用作出授权决定。"},
+  file_read: {en:"This tool requires approval for the displayed file read.",zh:"该工具读取所示文件需要你的授权。"},
+  resource_scope: {en:"The target is outside the current project scope and requires explicit approval.",zh:"所示目标超出当前项目范围，需要你的明确授权。"},
+  tool_contract: {en:"The tool contract requires approval for the displayed operation.",zh:"该工具要求你对所示操作作出授权决定。"},
+  explicit_request: {en:"Gitgo is asking for your approval for the displayed operation.",zh:"Gitgo 请求你授权所示操作。"},
+};
+const genericPermissionReason: Copy = {
+  en:"This operation requires your explicit approval for the displayed tool, resource and scope.",
+  zh:"此操作需要你对所示工具、资源和访问范围作出明确授权。",
+};
+
 /** Runtime explicitly identifies its fixed templates. A legacy permission
  * contract has a typed request plus its complete known action set. Other
  * ordinary model/user text and unknown evidence remain verbatim. This projection
@@ -56,13 +68,11 @@ export function projectRuntimeDecision(source: PendingDecision, t: Translate): P
     const permission = source.permission_request;
     const tool = permission.tool_name || "", target = permission.resource || "", effect = permission.effect || "";
     const pinned = permission.approval_scope === "exact_read_object_and_arguments";
+    const reason = permission.task_approval ? "task_rule"
+      : String(source.display_context?.approval_reason ?? (source.display_context?.read_approval ? "file_read" : ""));
     return {...source,
       question: t({en:`Allow Gitgo to ${permission.purpose || ""}?`,zh:`是否允许 Gitgo ${permission.purpose || ""}？`}),
-      why_user_must_decide: legacyPermission
-        ? t({en:"This operation requires your explicit approval for the displayed tool, resource and scope.",zh:"此操作需要你对所示工具、资源和访问范围作出明确授权。"})
-        : source.display_context?.read_approval
-        ? t({en:"This tool requires approval for the displayed file read.",zh:"该工具读取所示文件需要你的授权。"})
-        : t({en:"This operation reaches beyond the Agent's current project scope. Gitgo cannot expand that scope without your explicit approval.",zh:"此操作超出 Agent 当前项目范围，Gitgo 需要你的明确授权才能扩大访问范围。"}),
+      why_user_must_decide: t(Object.hasOwn(permissionReasons, reason) ? permissionReasons[reason]! : genericPermissionReason),
       options: options({
         allow_once: {
           label:{en:"Allow once",zh:"仅允许一次"},
