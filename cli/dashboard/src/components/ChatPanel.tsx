@@ -8,7 +8,7 @@ import type { ChatMessage, PendingDecision, StreamingRow, ChatScrollHandle } fro
 import { usePanelSize } from "../theme/index.js";
 import { useScrollInput } from "../input/runtime.js";
 import type { BackendClient } from "../backend/client.js";
-import { VirtualConversation } from "./VirtualConversation.js";
+import { DecisionScrollHint, VirtualConversation } from "./VirtualConversation.js";
 
 type Props = {
   messages: ChatMessage[];
@@ -71,8 +71,9 @@ export const ChatPanel = memo(function ChatPanel({
 
   return (
     <Box flexDirection="column" width={width} paddingLeft={1} flexGrow={1}>
-      <Box flexShrink={0}>
-        <Text bold>{t({en:"Chat — ",zh:"对话 — "})}{project || t({en:"Main process",zh:"主进程"})}</Text>
+      <Box flexShrink={0} justifyContent="space-between">
+        <Text bold wrap={inputActive && pendingDecision ? "truncate-end" : undefined}>{t({en:"Chat — ",zh:"对话 — "})}{project || t({en:"Main process",zh:"主进程"})}</Text>
+        {inputActive && pendingDecision ? <DecisionScrollHint scrollRef={scrollRef}/> : null}
       </Box>
       {loading?<Box flexShrink={0}><Text dimColor>{t({en:"Loading conversation data…",zh:"正在读取会话数据…"})}</Text></Box>:null}
 

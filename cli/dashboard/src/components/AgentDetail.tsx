@@ -15,7 +15,7 @@ import type { StreamEvent } from "../daemon/streamEvents.js";
 import { useScrollInput } from "../input/runtime.js";
 import { agentLabel } from "../daemon/agentLabels.js";
 import { sendChat } from "../chat/sendChat.js";
-import { VirtualConversation } from "./VirtualConversation.js";
+import { DecisionScrollHint, VirtualConversation } from "./VirtualConversation.js";
 
 // ── AgentDetail component ──────────────────────────────────
 
@@ -60,7 +60,10 @@ export const AgentDetail = memo(function AgentDetail({
 
   return (
     <Box flexDirection="column" paddingLeft={1} width={width} flexGrow={1}>
-      <Box flexShrink={0} minHeight={1}><Text bold wrap="truncate-end">{agentLabel(process)} · {label(processDisplayStatus(process),t)}</Text></Box>
+      <Box flexShrink={0} minHeight={1} justifyContent="space-between">
+        <Text bold wrap="truncate-end">{agentLabel(process)} · {label(processDisplayStatus(process),t)}</Text>
+        {pendingDecision ? <DecisionScrollHint scrollRef={scrollRef}/> : null}
+      </Box>
       {process.recovery?<Box flexShrink={0}><Text color={process.recovery.resume_forbidden?colors.danger:colors.warning}>
         {process.recovery.resume_forbidden?t({en:"Recovery blocked; inspect /detail.",zh:"当前禁止恢复，请在 /detail 查看恢复条件。"})
           :process.recovery.requires_manual_verification?t({en:"Manual verification required before resuming.",zh:"恢复前需要人工核验。"})

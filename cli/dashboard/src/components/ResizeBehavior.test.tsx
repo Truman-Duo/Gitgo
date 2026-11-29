@@ -3,6 +3,7 @@ import {expect, test} from 'bun:test';
 import {PassThrough} from 'node:stream';
 import {Box, Text, ScrollBox, renderSync, useTerminalSize, useVirtualScroll} from '@anthropic/ink';
 import type {ScrollBoxHandle} from '@anthropic/ink';
+import type {PendingDecision} from '../types.js';
 import instances from '../../vendor/ink/src/core/instances.js';
 import {InputProvider} from '../input/runtime.js';
 import {usePanelSize} from '../theme/usePanelSize.js';
@@ -180,6 +181,39 @@ test('command selector displays and confirms the selected item past its first pa
 });
 
 for (const subprocess of [false, true]) {
+  test(`${subprocess ? 'subprocess' : 'main'} shows paging keys only during an overflowing decision`, async () => {
+    const tty = terminal(60, 22), scrollChatRef = {current: null};
+    const decision: PendingDecision = {
+      decision_id: 'fixture-choice', task_id: 'fixture-task', process_id: 'fixture-process',
+      question: 'Read the named file?', why_user_must_decide: 'This task asks before every read.',
+      allow_free_form: false, options: [],
+    };
+    const draw = (height: number, pendingDecision: PendingDecision | null, history = '') => {
+      const props = {cols: 60, messages: history ? [{role: 'user' as const, content: history, timestamp: '1'}] : [],
+        scrollChatRef, pendingDecision, streaming: null};
+      return <InputProvider><Box height={height} width={60} flexDirection="column">
+        {subprocess ? <AgentDetail {...props} rows={height} toolEvents={[]} process={{
+          process_id: 'fixture-process', display_name: 'Fixture', steps_used: 0, max_steps: 10,
+        } as any}/> : <ChatPanel {...props}/>}
+      </Box></InputProvider>;
+    };
+    const root = renderSync(draw(22, decision), tty);
+    const content = () => text((instances.get(tty.stdout) as any).rootNode);
+    try {
+      await settle();
+      expect(content()).not.toContain('PgUp/PgDn');
+      root.rerender(draw(8, {...decision, question: Array(20).fill('Named file').join('\n')}));
+      await settle();
+      expect(content()).toContain('PgUp/PgDn');
+      root.rerender(draw(22, decision));
+      await settle();
+      expect(content()).not.toContain('PgUp/PgDn');
+      root.rerender(draw(8, null, Array(20).fill('Long history').join('\n')));
+      await settle();
+      expect(content()).not.toContain('PgUp/PgDn');
+    } finally { dispose(root, tty); }
+  });
+
   test(`${subprocess ? 'subprocess' : 'main'} conversation fits a narrow physical pane`, async () => {
     const tty = terminal(32, 18), chat = {current: null};
     const props = {messages: [], streaming: null, cols: 32, scrollChatRef: chat};
