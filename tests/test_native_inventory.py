@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from hashlib import sha256
 from io import BytesIO
+import json
 import struct
 
 import pytest
@@ -107,3 +108,61 @@ def test_workbench_compares_owned_pinned_versions(tmp_path_factory, monkeypatch)
         rejected = invoke({"operation": "compare_native", "native_inputs": {"before": before_ref, "after": fake_ref}},
                           sheets, sources)
         assert rejected["error"] == "WORKBENCH_SOURCE_UNAVAILABLE"
+
+
+def test_separate_sessions_require_exact_shared_native_material(tmp_path_factory):
+    workspace = tmp_path_factory / "project"
+    other_workspace = tmp_path_factory / "other"
+    workspace.mkdir()
+    other_workspace.mkdir()
+    home = tmp_path_factory / "state"
+    with StorageRuntime(workspace, state_home=home) as storage, StorageRuntime(other_workspace, state_home=home) as other:
+        def session(runtime, root, name):
+            sheets = SheetStore(runtime, session_id=name, process_id=name, owner_scope="main_session")
+            sources = SourceWorkbench(sheets, ContextObjectStore(root))
+            def call(op, project="P", **args):
+                context = {"project": project, "task_id": name, "context": {"project_name": project}}
+                return invoke({"operation": op, **args}, sheets, sources, context)
+            return call
+        origin = session(storage, workspace, "source")
+        receiver = session(storage, workspace, "receiver")
+        foreign = session(other, other_workspace, "foreign")
+        head = origin("create_sheet", title="Inventory")
+        for name, tool in [("selected", "inspect_native"), ("neighbor", "inspect_native"), ("pretender", "read_file")]:
+            raw = json.dumps({"kind": native_inventory.RECORD_KIND, "engine": native_inventory.ENGINE,
+                              "inventory": {"named_exports": [{"name": name}]}})
+            loc = storage.put_tool_result(raw, process_id="source", task_id="source", tool_name=tool)
+            head = origin("import_result", sheet_id=head["sheet_id"], expected_revision=head["revision"],
+                          cell_id=name, locator=loc["locator"])
+        publish = {"sheet_id": head["sheet_id"], "revision": head["revision"], "cell_ids": ["selected"], "purpose": "Review exports"}
+        private = origin("submit_material", **publish)
+        assert "native_material_refs" not in private
+        bad = origin("submit_material", **{**publish, "cell_ids": ["pretender"]}, share_native=True)
+        assert bad["error"] == "WORKBENCH_SOURCE_UNAVAILABLE"
+        shared = origin("submit_material", **publish, share_native=True)
+        handoff, = shared["native_material_refs"]
+        dest = receiver("create_sheet", title="Receiver's inventory")
+        def receive(call, dest, ref, project="P"):
+            return call("import_native_material", project=project, sheet_id=dest["sheet_id"], expected_revision=dest["revision"],
+                        material_ref=ref, cell_id="received")
+        for ref in [{**handoff, "signal_id": private["signal_id"], "material_digest": private["material_digest"]},
+                    {**handoff, "signal_id": "hs_" + "0"*24}, {**handoff, "material_digest": "0"*64},
+                    {**handoff, "cell_id": "neighbor"}]:
+            assert receive(receiver, dest, ref)["error"] == "WORKBENCH_SOURCE_UNAVAILABLE"
+        assert receive(receiver, dest, handoff, project="Q")["error"] == "WORKBENCH_SOURCE_UNAVAILABLE"
+        foreign_sheet = foreign("create_sheet", title="Different project with same display name")
+        assert receive(foreign, foreign_sheet, handoff)["error"] == "WORKBENCH_SOURCE_UNAVAILABLE"
+        assert receiver("open_sheet", sheet_id=head["sheet_id"])["error"] == "WORKBENCH_INVALID_INPUT"
+        copied = receive(receiver, dest, handoff)
+        assert copied["source_cell"] == {"sheet_id": head["sheet_id"], "revision": head["revision"], "cell_id": "selected"}
+        cell, = receiver("open_sheet", sheet_id=dest["sheet_id"])["cells"]
+        assert cell["metadata"]["gitgo"]["material_ref"] == handoff and "neighbor" not in cell["source"]
+        # Even another valid revision and digest from this project cannot be
+        # substituted into the original submission's persisted event.
+        record, = storage.load_harvest_signal_records(signal_id=handoff["signal_id"], with_version=True)
+        record["detail"]["material"]["source_bindings"] = []
+        from backend.core.workbench.materials import _digest
+        replaced = _digest(record["detail"]["material"])
+        record["detail"]["material_digest"] = replaced
+        assert storage.save_harvest_signal_records([record]) == 1
+        assert receive(receiver, copied, {**handoff, "material_digest": replaced})["error"] == "WORKBENCH_SOURCE_UNAVAILABLE"

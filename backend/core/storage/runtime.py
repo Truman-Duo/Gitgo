@@ -983,8 +983,8 @@ class StorageRuntime:
         'Upsert changed harvest signals into the shared governance bus.'
         return _knowledge_repository.save_harvest_signal_records(self, records, create_only=create_only)
 
-    def load_harvest_signal_records(self, *, with_version: bool = False) -> list[dict]:
-        return _knowledge_repository.load_harvest_signal_records(self, with_version=with_version)
+    def load_harvest_signal_records(self, *, with_version: bool = False, signal_id: str | None = None) -> list[dict]:
+        return _knowledge_repository.load_harvest_signal_records(self, with_version=with_version, signal_id=signal_id)
 
     def resolve_harvest_proposal_records(self, project: str, proposal_id: str, *, accepted: bool,
                                          candidates: list[dict] | None, expected_version: str) -> dict:

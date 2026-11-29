@@ -13,7 +13,7 @@ def _digest(value):
 
 
 def submit_material(sheets, sources, *, sheet_id, revision, cell_ids, purpose,
-                    project, task_id, context):
+                    project, task_id, context, share_native=False):
     if not project or not task_id:
         raise ValueError("Material submission requires the current Runtime-bound project and user task")
     sheets._revision_key(sheet_id, revision)
@@ -46,6 +46,14 @@ def submit_material(sheets, sources, *, sheet_id, revision, cell_ids, purpose,
     material = {"sheet_id": sheet_id, "revision": selected, "owner": sheets.owner,
                 "cell_ids": sorted(cell_ids), "cells": chosen, "source_bindings": bindings,
                 "authority": "unconfirmed working material; notes are assertions and computed values only describe their declared inputs"}
+    if type(share_native) is not bool:
+        raise ValueError("share_native must be a boolean")
+    if share_native:
+        if sources is None:
+            raise ValueError("Sharing a native inventory requires its original registered tool result")
+        for cell in chosen:
+            sources.native_record(cell)
+        material["share_native"] = True
     if len(json.dumps(material, ensure_ascii=False).encode("utf-8")) > 16_000:
         raise ValueError("Selected material exceeds 16000 bytes; select fewer meaningful cells or a result with its provenance")
     material_id = _digest(material)
@@ -66,22 +74,25 @@ def submit_material(sheets, sources, *, sheet_id, revision, cell_ids, purpose,
         warnings = [{"code": "WORKBENCH_MATERIAL_AUDIT_INCOMPLETE",
                      **notice_guidance("WORKBENCH_MATERIAL_AUDIT_INCOMPLETE"),
                      "message": "The material observation committed, but its audit append failed. Preserve its signal_id; do not repeat or reset the submitted material."}]
-    record = next(r for r in sheets.storage.load_harvest_signal_records() if r["signal_id"] == signal_id)
+    record, = sheets.storage.load_harvest_signal_records(signal_id=signal_id)
     return {"sheet_id": sheet_id, "revision": selected, "material_digest": material_id,
             "signal_id": signal_id, "state": record["state"], "proposal_id": record.get("proposal_id"),
             "authority": "observation only; not an approved or injectable lesson",
+            **({"native_material_refs": [{"signal_id": signal_id, "material_digest": material_id, "cell_id": cell_id}
+                                         for cell_id in cell_ids]} if share_native else {}),
             "next_step": "The existing task-end harvest summarizes eligible material and presents any candidate through normal confirmation/BTW. It may produce no knowledge.",
             **({"warnings": warnings} if warnings else {})}
 
 
-def captured_bindings(workspace, signal):
+def captured_bindings(workspace, signal, *, storage=None):
     """Only the committed observation can supply material evidence, not prompt prose."""
     if signal.get("signal_type") != "workbench_material":
         return []
     from backend.core.storage import get_storage
-    storage = get_storage(workspace)
-    record = next((r for r in storage.load_harvest_signal_records()
-                   if r["signal_id"] == signal.get("signal_id") and r["signal_type"] == "workbench_material"), None)
+    storage = storage if storage is not None else get_storage(workspace)
+    signal_id = signal.get("signal_id")
+    records = storage.load_harvest_signal_records(signal_id=signal_id) if signal_id else ()
+    record = next((r for r in records if r["signal_id"] == signal_id and r["signal_type"] == "workbench_material"), None)
     if record is None:
         return [{"state": "unresolved", "signal_id": signal.get("signal_id")}]
     detail = record["detail"]
@@ -90,11 +101,17 @@ def captured_bindings(workspace, signal):
     key = f"{material.get('owner', '')}/revision/{material.get('sheet_id', '')}/{ref}"
     if _digest(material) != detail.get("material_digest") or storage.get_state_ref("workbench.v1", key) != ref:
         return [{"state": "unresolved", "signal_id": signal.get("signal_id")}]
+    if material.get("share_native") is True:
+        from backend.core.knowledge.harvest import _signal_id
+        event = "workbench:" + detail["material_digest"]
+        if record.get("source_event_id") != event or _signal_id(record["project_name"], "workbench_material", event) != signal_id:
+            return [{"state": "unresolved", "signal_id": signal_id}]
     return [{"state": "bound", "signal_id": record["signal_id"],
              "material_digest": detail["material_digest"], "sheet_id": material["sheet_id"],
              "owner": material["owner"],
              "revision": ref, "cell_ids": material["cell_ids"],
              "source_bindings": deepcopy(material["source_bindings"]),
+             **({"shared_native_project": record["project_name"]} if material.get("share_native") is True else {}),
              "authority": "Selected working material only; source identity is not semantic proof"}]
 
 

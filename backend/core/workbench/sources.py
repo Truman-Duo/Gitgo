@@ -6,6 +6,7 @@ certifies upstream completeness, semantic truth, or a natural-language answer.
 from __future__ import annotations
 from copy import deepcopy
 import json
+import re
 from decimal import Decimal
 
 from backend.core.loop.evidence_applicability import EvidenceApplicability
@@ -146,6 +147,48 @@ class SourceWorkbench:
         committed = self.sheets.commit(sheet_id, document, expected_revision)
         return {**committed, "cell_id": cell_id, "source_ref": locator, "applicability": self._assess_source(meta)}
 
+    def native_record(self, cell):
+        source = cell["metadata"]["gitgo"]
+        if source["kind"] != "tool_result_source" or source["redacted"]:
+            raise InvalidData("An unredacted, imported inspect_native result is required")
+        try:
+            raw = self._read_result(self._storage(), source["ref"], source["owner_process_id"],
+                                    tool_name="inspect_native")
+            record = json.loads(raw)
+        except (KeyError, OSError, ValueError) as exc:
+            raise SourceUnavailable("The original inspect_native result is unavailable") from exc
+        if not isinstance(record, dict) or record.get("kind") != NATIVE_INVENTORY or text_digest(raw) != source["origin_digest"]:
+            raise InvalidData("Binary inventory provenance does not match the imported cell")
+        return record, source["ref"]
+
+    def import_native_material(self, sheet_id, expected_revision, *, cell_id, material_ref, project):
+        from .materials import captured_bindings
+        from .sheets import SheetStore
+        document = self._prepare(sheet_id, expected_revision)
+        if (not isinstance(material_ref, dict) or set(material_ref) != {"signal_id", "material_digest", "cell_id"}
+                or not isinstance(material_ref["signal_id"], str) or not re.fullmatch(r"hs_[0-9a-f]{24}", material_ref["signal_id"])
+                or not isinstance(material_ref["material_digest"], str) or not re.fullmatch(r"[0-9a-f]{64}", material_ref["material_digest"])):
+            raise InvalidData("Use one complete reference returned by submit_material with share_native")
+        source_id = _identifier(material_ref["cell_id"])
+        storage = self._storage()
+        binding, = captured_bindings(self.contexts.workspace, {"signal_id": material_ref["signal_id"],
+            "signal_type": "workbench_material"}, storage=storage)
+        if (not project or binding.get("shared_native_project") != project
+                or binding.get("material_digest") != material_ref["material_digest"] or source_id not in binding["cell_ids"]):
+            raise SourceUnavailable("The selected native inventory was not shared with this project under that reference")
+        origin = SheetStore._for_material_read(storage, binding["owner"])
+        historical, _, _ = origin._load(binding["sheet_id"], binding["revision"])
+        cell = next((c for c in historical["cells"] if c["id"] == source_id), None)
+        if cell is None or cell["metadata"]["gitgo"] not in binding["source_bindings"]:
+            raise SourceUnavailable("The shared inventory does not match its pinned source binding")
+        _, locator = self.native_record(cell)
+        origin_ref = {"sheet_id": binding["sheet_id"], "revision": binding["revision"], "cell_id": source_id}
+        meta = {**cell["metadata"]["gitgo"], "material_ref": dict(material_ref), "source_cell": origin_ref}
+        self._append(document, {**cell, "id": cell_id, "metadata": {"gitgo": meta}})
+        committed = self.sheets.commit(sheet_id, document, expected_revision)
+        return {**committed, "cell_id": cell_id, "source_ref": locator, "material_ref": dict(material_ref),
+                "source_cell": origin_ref}
+
     def compare_native(self, before_ref, after_ref):
         documents = {}
 
@@ -154,18 +197,7 @@ class SourceWorkbench:
             cell = cells.get(ref["cell_id"])
             if cell is None:
                 raise SourceUnavailable("Binary inventory cell is unavailable")
-            source = cell["metadata"]["gitgo"]
-            if source["kind"] != "tool_result_source" or source["redacted"]:
-                raise InvalidData("Comparison requires an unredacted, imported inspect_native result")
-            try:
-                raw = self._read_result(self._storage(), source["ref"], source["owner_process_id"],
-                                        tool_name="inspect_native")
-                record = json.loads(raw)
-            except (KeyError, OSError, ValueError) as exc:
-                raise SourceUnavailable("The original inspect_native result is unavailable") from exc
-            if not isinstance(record, dict) or record.get("kind") != NATIVE_INVENTORY or text_digest(raw) != source["origin_digest"]:
-                raise InvalidData("Binary inventory provenance does not match the imported cell")
-            return record, source["ref"]
+            return self.native_record(cell)
 
         before, before_locator = resolve(before_ref)
         after, after_locator = resolve(after_ref)
