@@ -79,6 +79,7 @@ def test_task_execution_policy_rechecks_queued_calls_and_preserves_manual_permis
     batch.execute_resumed_batch(saved)
     assert not effects and "TASK_EXECUTION_POLICY_DENIED" in process.session.messages[-1]["content"]
     assert "The user approved this queued invocation" in process.session.messages[-1]["content"]
+    assert "Removing a rule leaves the remaining policy in control" in process.session.messages[-1]["content"]
     facts = process.tool_receipts[-1]["approval_before_policy_denial"]
     assert facts == {"decision_id": pending["decision_id"], "user_action": "allow_once",
         "tool_call_id": "queued", "execution_state": "not_started", "policy_revision": 1,
@@ -88,6 +89,7 @@ def test_task_execution_policy_rechecks_queued_calls_and_preserves_manual_permis
     assert view["approval_before_policy_denial"][0]["decision_id"] == pending["decision_id"]
     batch.execute_live_batch([{**call, "id": "unrelated"}])
     assert "approval_before_policy_denial" not in process.tool_receipts[-1]
+    assert "Removing a rule" not in process.session.messages[-1]["content"]
     child = process._manager.fork(process.process_id, "worker", ToolRegistry(["unit"]), 8, RingLevel.RING_3,
         workspace_path=ctx.workspace_path, task_id="execution-policy-child")
     child_ctx = ExecutionContext(child, child.session, ctx.workspace_path, storage=store._storage)
