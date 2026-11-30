@@ -12,6 +12,10 @@ def _digest(value):
         separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
 
 
+def _material_size(material):
+    return len(json.dumps(material, ensure_ascii=False).encode("utf-8"))
+
+
 def submit_material(sheets, sources, *, sheet_id, revision, cell_ids, purpose,
                     project, task_id, context, share_native=False):
     if not project or not task_id:
@@ -54,7 +58,13 @@ def submit_material(sheets, sources, *, sheet_id, revision, cell_ids, purpose,
         for cell in chosen:
             sources.native_record(cell)
         material["share_native"] = True
-    if len(json.dumps(material, ensure_ascii=False).encode("utf-8")) > 16_000:
+        if _material_size(material) > 16_000:
+            # The importer opens these exact cells from the verified original
+            # revision. Keep their bindings without duplicating large bodies in
+            # the observation. Small submissions retain their existing digest.
+            del material["cells"]
+            material["cell_storage"] = "pinned_sheet_revision"
+    if _material_size(material) > 16_000:
         raise ValueError("Selected material exceeds 16000 bytes; select fewer meaningful cells or a result with its provenance")
     material_id = _digest(material)
     from backend.core.knowledge.harvest import capture_signal, CaptureAuditIncomplete

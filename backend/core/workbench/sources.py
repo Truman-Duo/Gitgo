@@ -203,6 +203,8 @@ class SourceWorkbench:
         after, after_locator = resolve(after_ref)
         old, new = before["inventory"], after["inventory"]
         same_path = before["target"]["path"] == after["target"]["path"]
+        object_digest = before["target"].get("object_sha256")
+        same_object = object_digest is not None and object_digest == after["target"].get("object_sha256")
         changed = before["target"]["sha256"] != after["target"]["sha256"]
         result = {
             "before": {"cell": before_ref, "locator": before_locator, "target": before["target"],
@@ -210,7 +212,7 @@ class SourceWorkbench:
             "after": {"cell": after_ref, "locator": after_locator, "target": after["target"],
                       "engine": after["engine"], "coverage": new.get("export_coverage", "unavailable")},
             "bytes_differ": changed,
-            "before_target_recheck": same_path and changed,
+            "before_target_recheck": changed and (same_path or same_object),
             "basis": "Two recorded file versions. Reinspect to establish present state.",
         }
         same_method = before["engine"] == after["engine"] and before["options"] == after["options"]

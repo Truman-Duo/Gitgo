@@ -11,6 +11,7 @@ import pytest
 from backend.core.loop.context_store import ContextObjectStore
 from backend.core.loop.protocol_tools.workbench import invoke
 from backend.core.loop.tool_pipeline import _maybe_truncate
+from backend.core.sandbox_read import ObjectIdentity
 from backend.core.storage import StorageRuntime
 from backend.core.tools import native_inventory
 from backend.core.tools.catalog import build_workspace_tools
@@ -69,9 +70,11 @@ def test_workbench_compares_owned_pinned_versions(tmp_path_factory, monkeypatch)
 
     @contextmanager
     def fixture_read(approved_root, relative):
-        assert approved_root == root and relative == "program.dll"
+        assert approved_root == root
+        objects = {"program.dll": 1, "PROGRAM.DLL": 1, "Program.dll": 2}
         with BytesIO(path.read_bytes()) as stream:
             stream.read_bytes = stream.read
+            stream.identity = ObjectIdentity("fixture", 10, objects[relative])
             yield stream
 
     monkeypatch.setattr(native_inventory, "open_planned_read", fixture_read)
@@ -81,11 +84,13 @@ def test_workbench_compares_owned_pinned_versions(tmp_path_factory, monkeypatch)
         sheets = SheetStore(storage, session_id="session", process_id="process", owner_scope="main_session")
         sources = SourceWorkbench(sheets, ContextObjectStore(root))
         sheet = sheets.create("Compare builds", [])
-        def observe(data, cell):
+        def observe(data, cell, *, label="program.dll", legacy=False):
             nonlocal sheet
             path.write_bytes(data)
-            record = native_inventory.inspect_native({"_workspace": str(root), "path": path.name})
+            record = native_inventory.inspect_native({"_workspace": str(root), "path": label})
             assert record["target"]["sha256"] == sha256(data).hexdigest()
+            if legacy:
+                del record["target"]["object_sha256"]
             view, _, _, spill = _maybe_truncate(tool.name, record, str(root), storage=storage,
                 process_id=sheets.process_id, task_id="task", model_result=tool.model_result)
             assert "\"named_exports\"" not in view
@@ -103,6 +108,18 @@ def test_workbench_compares_owned_pinned_versions(tmp_path_factory, monkeypatch)
         assert result["before"]["cell"] == before_ref
         assert result["header_comparison"]["changed_fields"] == []
         assert result["header_comparison"]["before"]["header_offset"] == 0x80
+
+        # Alias spellings can name either one object or two case-distinct files.
+        modified = build_pe(["changed"])
+        alias = observe(modified, "alias", label="PROGRAM.DLL")
+        neighbor = observe(modified, "neighbor", label="Program.dll")
+        assert sources.compare_native(before_ref, alias)["before_target_recheck"]
+        assert not sources.compare_native(before_ref, neighbor)["before_target_recheck"]
+        legacy = observe(build_pe(["older"]), "legacy", legacy=True)
+        assert sources.compare_native(before_ref, legacy)["before_target_recheck"]
+        assert not sources.compare_native(alias, legacy)["before_target_recheck"]
+        other_legacy = observe(modified, "other_legacy", label="Program.dll", legacy=True)
+        assert not sources.compare_native(legacy, other_legacy)["before_target_recheck"]
 
         elf = bytearray(b"\x7fELF\x02\x01\x01" + bytes(57))
         struct.pack_into("<H", elf, 18, 62)
@@ -194,3 +211,51 @@ def test_separate_sessions_require_exact_shared_native_material(tmp_path_factory
         record["detail"]["material_digest"] = replaced
         assert storage.save_harvest_signal_records([record]) == 1
         assert receive(receiver, copied, {**handoff, "material_digest": replaced})["error"] == "WORKBENCH_SOURCE_UNAVAILABLE"
+
+
+def test_large_selected_inventory_uses_its_pinned_revision_for_handoff(tmp_path_factory):
+    workspace = tmp_path_factory / "workspace"
+    workspace.mkdir()
+    with StorageRuntime(workspace, state_home=tmp_path_factory / "state") as storage:
+        def session(name):
+            sheets = SheetStore(storage, session_id=name, process_id=name, owner_scope="main_session")
+            sources = SourceWorkbench(sheets, ContextObjectStore(workspace))
+
+            def call(op, **args):
+                return invoke({"operation": op, **args}, sheets, sources, {"project": "Arithmetic", "task_id": name, "context": {}})
+            return call
+
+        source = session("author")
+        head = source("create_sheet", title="Arithmetic", notes=[{"id": "private", "text": "private note"}])
+        exports = [{"name": f"sum_{i:03}_increment_by_constant", "ordinal": i + 1, "file_offset": i * 32}
+                   for i in range(256)]
+        raw = json.dumps({"kind": native_inventory.RECORD_KIND, "engine": native_inventory.ENGINE,
+                          "inventory": {"format": "PE", "status": "partial", "named_export_count": 257,
+                                        "named_exports": exports, "export_coverage": "prefix"}})
+        assert len(raw.encode()) > 16_000
+        result = storage.put_tool_result(raw, process_id="author", task_id="author", tool_name="inspect_native")
+        pinned = source("import_result", sheet_id=head["sheet_id"], expected_revision=head["revision"],
+                        cell_id="exports", locator=result["locator"])
+        selection = {"sheet_id": head["sheet_id"], "revision": pinned["revision"],
+                     "cell_ids": ["exports"], "purpose": "Review the retained export prefix"}
+        assert source("submit_material", **selection)["error"] == "WORKBENCH_INVALID_INPUT"
+        shared = source("submit_material", **selection, share_native=True)
+        ref, = shared["native_material_refs"]
+        assert source("submit_material", **selection, share_native=True)["signal_id"] == ref["signal_id"]
+        event, = storage.load_harvest_signal_records(signal_id=ref["signal_id"])
+        material = event["detail"]["material"]
+        assert material["cell_storage"] == "pinned_sheet_revision" and "cells" not in material
+        assert material["cell_ids"] == ["exports"] and len(json.dumps(material).encode()) < 16_000
+        assert "sum_000" not in json.dumps(material) and "private note" not in json.dumps(material)
+        next_head = source("revise_sheet", sheet_id=head["sheet_id"], expected_revision=pinned["revision"], notes=[])
+        assert next_head["revision"] != pinned["revision"]
+
+        receive = session("receiver")
+        dest = receive("create_sheet", title="Review")
+        target = {"sheet_id": dest["sheet_id"], "expected_revision": dest["revision"], "cell_id": "received"}
+        assert receive("import_native_material", **target, material_ref={**ref, "cell_id": "private"})["error"] == "WORKBENCH_SOURCE_UNAVAILABLE"
+        copy = receive("import_native_material", **target, material_ref=ref)
+        assert copy["source_ref"] == result["locator"]
+        assert copy["source_cell"] == {"sheet_id": head["sheet_id"], "revision": pinned["revision"], "cell_id": "exports"}
+        cell, = receive("open_sheet", sheet_id=dest["sheet_id"])["cells"]
+        assert json.loads(cell["source"]) == json.loads(raw)

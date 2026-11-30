@@ -1,6 +1,7 @@
 """Bounded observations from one sandboxed read of a native build artifact."""
 
 import hashlib
+import json
 import struct
 
 from backend.core.sandbox_read import ReadBoundaryError
@@ -123,6 +124,9 @@ def inspect_native(args):
         label = path.relative_to(workspace).as_posix() if path.is_relative_to(workspace) else str(path)
         with open_planned_read(root, relative) as opened:
             data = opened.read_bytes()
+            identity = opened.identity
+            object_key = json.dumps([workspace.as_posix(), identity.platform, identity.volume, identity.file_id],
+                                    separators=(",", ":")).encode("ascii")
     except FileNotFoundError:
         return _read_failure("FILE_NOT_FOUND", label)
     except IsADirectoryError:
@@ -134,7 +138,8 @@ def inspect_native(args):
     except OSError as exc:
         return _read_failure("READ_ERROR", label, detail=str(exc))
     return {"kind": RECORD_KIND, "engine": ENGINE,
-            "target": {"path": label, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)},
+            "target": {"path": label, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data),
+                       "object_sha256": hashlib.sha256(object_key).hexdigest()},
             "options": {"named_exports_limit": _MAX_EXPORTS, "name_bytes_limit": _MAX_NAME},
             "scope": "Recognized headers and PE named exports. No code or behavior observations.",
             "inventory": _inventory(data)}
