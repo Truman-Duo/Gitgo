@@ -213,9 +213,23 @@ class SourceWorkbench:
             "before_target_recheck": same_path and changed,
             "basis": "Two recorded file versions. Reinspect to establish present state.",
         }
-        if (before["engine"] != after["engine"]
-                or before["options"] != after["options"]
-                or old.get("export_coverage") != "complete" or new.get("export_coverage") != "complete"):
+        same_method = before["engine"] == after["engine"] and before["options"] == after["options"]
+        headers = {}
+        header_fields = ("format", "bits", "machine", "header_offset")
+        for side, inventory in (("before", old), ("after", new)):
+            if inventory.get("status") in {"observed", "partial", "header_only"} and all(
+                    field in inventory for field in header_fields):
+                headers[side] = {field: inventory[field] for field in header_fields}
+        header_comparison = {"status": "unavailable", **headers}
+        if same_method and len(headers) == 2:
+            # Each file format defines its own machine-code namespace.
+            fields = ["format", "bits"]
+            if old["format"] == new["format"]:
+                fields.append("machine")
+            header_comparison.update(status="compared", compared_fields=fields,
+                                     changed_fields=[field for field in fields if old[field] != new[field]])
+        result["header_comparison"] = header_comparison
+        if not same_method or old.get("export_coverage") != "complete" or new.get("export_coverage") != "complete":
             return {**result, "comparison": "unavailable"}
         old_names = {item["name"] for item in old["named_exports"]}
         new_names = {item["name"] for item in new["named_exports"]}

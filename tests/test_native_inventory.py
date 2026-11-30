@@ -81,10 +81,8 @@ def test_workbench_compares_owned_pinned_versions(tmp_path_factory, monkeypatch)
         sheets = SheetStore(storage, session_id="session", process_id="process", owner_scope="main_session")
         sources = SourceWorkbench(sheets, ContextObjectStore(root))
         sheet = sheets.create("Compare builds", [])
-        before_ref, after_ref = {}, {}
-        for names, cell, ref in [(["entry"], "before", before_ref),
-                                  (["entry", "sum"], "after", after_ref)]:
-            data = build_pe(names)
+        def observe(data, cell):
+            nonlocal sheet
             path.write_bytes(data)
             record = native_inventory.inspect_native({"_workspace": str(root), "path": path.name})
             assert record["target"]["sha256"] == sha256(data).hexdigest()
@@ -93,13 +91,43 @@ def test_workbench_compares_owned_pinned_versions(tmp_path_factory, monkeypatch)
             assert "\"named_exports\"" not in view
             sheet = sources.import_result(sheet["sheet_id"], sheet["revision"],
                                           cell_id=cell, locator=spill["locator"])
-            ref.update(sheet_id=sheet["sheet_id"], revision=sheet["revision"], cell_id=cell)
+            return {"sheet_id": sheet["sheet_id"], "revision": sheet["revision"], "cell_id": cell}
+
+        before_ref = observe(build_pe(["entry"]), "before")
+        after_ref = observe(build_pe(["entry", "sum"]), "after")
         result = invoke({"operation": "compare_native", "native_inputs": {"before": before_ref, "after": after_ref}},
                         sheets, sources)
         assert result["before_target_recheck"] and result["bytes_differ"]
         assert result["before_count"] == 1 and result["after_count"] == 2
         assert result["added"] == ["sum"] and result["removed"] == []
         assert result["before"]["cell"] == before_ref
+        assert result["header_comparison"]["changed_fields"] == []
+        assert result["header_comparison"]["before"]["header_offset"] == 0x80
+
+        elf = bytearray(b"\x7fELF\x02\x01\x01" + bytes(57))
+        struct.pack_into("<H", elf, 18, 62)
+        elf_x64 = observe(elf, "elf_x64")
+        struct.pack_into("<H", elf, 18, 183)
+        elf_arm64 = observe(elf, "elf_arm64")
+        header = sources.compare_native(elf_x64, elf_arm64)["header_comparison"]
+        assert header["status"] == "compared"
+        assert header["changed_fields"] == ["machine"]
+        assert (header["before"]["machine"], header["after"]["machine"]) == (62, 183)
+        mixed = sources.compare_native(before_ref, elf_x64)
+        assert mixed["comparison"] == "unavailable"
+        assert mixed["header_comparison"]["compared_fields"] == ["format", "bits"]
+        assert mixed["header_comparison"]["changed_fields"] == ["format"]
+
+        partial_pe = bytearray(build_pe(["entry", "sum"]))
+        struct.pack_into("<I", partial_pe, 0x244, 0x7777)
+        partial = sources.compare_native(before_ref, observe(partial_pe, "partial"))
+        assert partial["comparison"] == "unavailable"
+        assert partial["header_comparison"]["status"] == "compared"
+        assert partial["header_comparison"]["changed_fields"] == []
+
+        invalid = observe(b"MZ", "truncated")
+        header = sources.compare_native(elf_x64, invalid)["header_comparison"]
+        assert header == {"status": "unavailable", "before": mixed["header_comparison"]["after"]}
 
         fake = storage.put_tool_result('{"kind":"gitgo.native_inventory.v1"}',
                                        process_id=sheets.process_id, task_id="task", tool_name="another_tool")
