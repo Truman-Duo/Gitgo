@@ -79,6 +79,7 @@ def test_task_execution_policy_rechecks_queued_calls_and_preserves_manual_permis
     batch.execute_resumed_batch(saved)
     assert not effects and "TASK_EXECUTION_POLICY_DENIED" in process.session.messages[-1]["content"]
     assert "The user approved this queued invocation" in process.session.messages[-1]["content"]
+    assert "Removing a rule leaves the remaining policy in control" in process.session.messages[-1]["content"]
     facts = process.tool_receipts[-1]["approval_before_policy_denial"]
     assert facts == {"decision_id": pending["decision_id"], "user_action": "allow_once",
         "tool_call_id": "queued", "execution_state": "not_started", "policy_revision": 1,
@@ -88,6 +89,7 @@ def test_task_execution_policy_rechecks_queued_calls_and_preserves_manual_permis
     assert view["approval_before_policy_denial"][0]["decision_id"] == pending["decision_id"]
     batch.execute_live_batch([{**call, "id": "unrelated"}])
     assert "approval_before_policy_denial" not in process.tool_receipts[-1]
+    assert "Removing a rule" not in process.session.messages[-1]["content"]
     child = process._manager.fork(process.process_id, "worker", ToolRegistry(["unit"]), 8, RingLevel.RING_3,
         workspace_path=ctx.workspace_path, task_id="execution-policy-child")
     child_ctx = ExecutionContext(child, child.session, ctx.workspace_path, storage=store._storage)
@@ -144,6 +146,8 @@ def test_task_rule_uses_exact_permission_from_its_current_revision(runtime):
     old = process.pending_decision
     saved = deepcopy(process.pending_tool_batch)
     assert old["permission_request"]["approval_scope"] == "exact_invocation"
+    assert old["display_context"]["approval_reason"] == "task_rule"
+    assert "current task execution policy" in old["why_user_must_decide"]
     assert grant_from_decision(process, old, "allow_once")
     process.pending_decision = None
 
@@ -216,6 +220,35 @@ def test_execution_rule_confirmation_uses_catalog_and_actual_before_after(runtim
     assert "Allowed business tools: default tool range" in pending["question"]
     assert pending["display_context"]["not_mounted_tools"] == ["other"]
     assert pending["display_context"]["match_example"] == {"tool": "other", "arguments": {"value": "x"}}
+
+
+def test_named_read_rule_confirms_literal_arguments_and_preserves_ordinary_reads(runtime):
+    from backend.core.loop.operation_policy import PolicyDisposition, decide_tool_operation
+    from backend.core.loop.task_execution_policy import activate, propose
+    from backend.core.tools.catalog import build_workspace_tools
+
+    _, process, _, _, ctx, _, store = runtime
+    process.actor_kind = "supervisor"
+    catalog = build_workspace_tools(ctx.workspace_path)
+    read = catalog["read_file"]
+    rule = {"tool": read.name, "action": "ask", "arguments": {"path": "notes.txt"}}
+    proposed = propose(process, {"include_children": False, "rules": [rule]}, catalog)
+    assert proposed["status"] == "awaiting_user"
+    card = process.pending_decision
+    evidence = card["display_context"]
+    assert evidence["parameters"]["allow_only"] is None
+    assert evidence["match_example"] == {"tool": read.name, "arguments": {"path": "notes.txt"}}
+    assert evidence["has_named_read_rule"]
+    assert "Other tools and other spellings for the same file follow their own permissions" in card["question"]
+    assert decide_tool_operation(read, {"path": "notes.txt"}, process=process).disposition == PolicyDisposition.ALLOW
+
+    activate(process, evidence["task_id"], evidence["parameters"], evidence["revision"], store)
+    protected = decide_tool_operation(read, {"path": "notes.txt", "limit": 5}, process=process)
+    assert protected.disposition == PolicyDisposition.ASK and protected.grant_scope == "exact_invocation"
+    assert decide_tool_operation(read, {"path": "other.txt"}, process=process).disposition == PolicyDisposition.ALLOW
+    child = process._manager.fork(process.process_id, "worker", ToolRegistry([read.name]), 8,
+        RingLevel.RING_3, workspace_path=ctx.workspace_path, task_id="read-rule-child")
+    assert decide_tool_operation(read, {"path": "notes.txt"}, process=child).disposition == PolicyDisposition.ALLOW
 
 
 def enable(app, process, raw):

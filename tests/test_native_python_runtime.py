@@ -1,6 +1,8 @@
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from backend.core import native_python_runtime as runtime
 
 
@@ -34,6 +36,45 @@ def test_regular_python_keeps_stdlib_but_not_site_packages(tmp_path_factory):
     assert library / 'json' in selected and library / 'os.py' in selected
     assert tmp_path / 'DLLs' in selected
     assert library not in selected and library / 'site-packages' not in selected
+
+
+def test_conda_reader_selects_only_native_reader_dlls(tmp_path_factory):
+    prefix = tmp_path_factory
+    python = prefix / 'python.exe'
+    python.touch()
+    bindir = prefix / 'Library' / 'bin'
+    bindir.mkdir(parents=True)
+    for name in ('ffi.dll', 'sqlite3.dll', 'unrelated.dll', 'admin.exe'):
+        (bindir / name).touch()
+    files, shallow = runtime.reader_python_roots(prefix, 'read_file', 'note.txt', executable=python)
+    assert set(files) == {python} and bindir not in shallow
+    (prefix / 'conda-meta').mkdir()
+    files, shallow = runtime.reader_python_roots(prefix, 'read_file', 'note.txt', executable=python)
+    assert set(files) == {python, bindir / 'ffi.dll', bindir / 'sqlite3.dll'}
+    assert set(shallow) == {prefix, bindir}
+
+
+@pytest.mark.parametrize('component', ['Library', 'Library/bin', 'Library/bin/ffi.dll'])
+def test_conda_reader_rejects_reparse_points(tmp_path_factory, monkeypatch, component):
+    from backend.core.sandbox import SandboxDenied
+    prefix = tmp_path_factory
+    (prefix / 'conda-meta').mkdir()
+    (prefix / 'Library/bin').mkdir(parents=True)
+    (prefix / 'Library/bin/ffi.dll').touch()
+    python = prefix / 'python.exe'
+    python.touch()
+    original = Path.lstat
+
+    def simulated_reparse(path):
+        result = original(path)
+        if path == prefix / component:
+            return SimpleNamespace(st_mode=result.st_mode, st_file_attributes=0x400)
+        return result
+
+    monkeypatch.setattr(Path, 'lstat', simulated_reparse)
+    with pytest.raises(SandboxDenied) as denied:
+        runtime.reader_python_roots(prefix, 'read_file', 'note.txt', executable=python)
+    assert denied.value.code == 'SANDBOX_POLICY_INVALID'
 
 
 def test_venv_launcher_is_available_without_granting_scripts(tmp_path_factory, monkeypatch):

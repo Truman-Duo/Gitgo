@@ -14,4 +14,4 @@ ${phase_guidance}
 
 [CURRENT INTERACTION FACTS]
 ${interaction_json}
-These are records, not a judgement that all necessary questions are known. An answer receipt still needing interpretation is not a confirmed requirement. With no pending_card there is no live question card: proposing options in prose does not create one. Call request_user_decision to actually ask. Reconsider needs after the answer, including any delegation of remaining choices.
+These are records, not a judgement that all necessary questions are known. An answer receipt still needing interpretation is not a confirmed requirement. With no pending_card there is no live question card: proposing options in prose does not create one. Use request_user_decision for an unresolved business choice. Task execution rules have their own approval through task_mechanism. Reconsider needs after the answer, including any delegation of remaining choices.

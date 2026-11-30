@@ -5,7 +5,7 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { Box, ScrollBox, useVirtualScroll } from "@anthropic/ink";
+import { Box, ScrollBox, Text, useVirtualScroll } from "@anthropic/ink";
 import type { ScrollBoxHandle } from "@anthropic/ink";
 import type { BackendClient } from "../backend/client.js";
 import type { ChatMessage, PendingDecision, StreamingRow } from "../types.js";
@@ -19,6 +19,28 @@ import {ContentViewport} from "../ui/ContentViewport.js";
 import {expandedValue, type ExpandedChange} from "../hooks/useDisclosureState.js";
 import {createDisclosureStore,DisclosureScope} from '../hooks/disclosureScope.js';
 import {ViewportScrollbar} from './ViewportScrollbar.js';
+import {useCopy} from "../ui/PageFrame.js";
+
+/** Keep the paging keys visible while the pending decision's conversation overflows. */
+export function DecisionScrollHint({scrollRef}: {scrollRef: React.RefObject<ScrollBoxHandle | null>}) {
+  const t = useCopy();
+  const [overflow, setOverflow] = useState(false);
+  useEffect(() => {
+    const handle = scrollRef.current;
+    if (!handle) return;
+    const update = () => {
+      const rows = handle.getViewportHeight();
+      setOverflow(rows > 0 && handle.getScrollHeight() > rows);
+    };
+    const unsubscribe = handle.subscribeMetrics(update);
+    update();
+    return unsubscribe;
+  }, [scrollRef]);
+  if (!overflow) return null;
+  return <Box flexShrink={0} paddingX={1}><Text dimColor>{t({
+    en:"PgUp/PgDn scroll", zh:"PgUp/PgDn 翻页",
+  })}</Text></Box>;
+}
 
 type ConversationEntry =
   | { kind: "message"; key: string; message: ChatMessage; messageIndex: number }

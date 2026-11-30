@@ -1,7 +1,10 @@
-Inspect task state or propose execution rules when the user asks to restrict tools or change task approvals. This tool grants no capabilities or permissions.
+Inspect task state or propose task execution rules for a named tool, optionally limited to exact argument values. A rule takes effect when the user accepts the proposal.
 
 Execution rules from the main conversation
-- When the user requests an actual execution rule change, use operation=propose_execution_policy and execution_policy. For example, “Don't use shell scripts in this task or its subtasks” becomes {"include_children":true,"rules":[{"tool":"shell_script","action":"deny"}]} when no other rule is present. Send the proposal in the conversation and wait for the actual decision card. A draft is not applied.
+- When the user requests an execution rule change, use operation=propose_execution_policy and execution_policy. Submit the proposal before starting work that depends on it and wait for the user's decision.
+- For example, on a task with default rules, “ask each time this task uses the file reader on notes.txt, keep normal permissions for other reads” becomes {"include_children":false,"rules":[{"tool":"read_file","action":"ask","arguments":{"path":"notes.txt"}}]}. The rule describes a future call. When the path is given, use that spelling directly without inspecting the filesystem. Leave ordinary reads under their existing permissions.
+- A whole-tool rule can omit arguments. For example, “don't use shell scripts in this task or its subtasks” becomes {"include_children":true,"rules":[{"tool":"shell_script","action":"deny"}]} on a task with default rules.
+- Arguments match the submitted public values literally. Different tools and different path spellings have their own admission checks. If the user asks for every way of accessing a file, explain the available tool and argument scope and ask whether that narrower rule meets their request.
 - Supply only changed fields. A supplied rules array replaces the existing rules, so preserve unrelated entries when revising one rule. Read status if you need the current rules. allow_only is the business-tool allowlist or null. Use exact tool names and literal public arguments, not semantic guesses.
 - deny blocks the call, ask uses existing exact approval, and manual_exempt skips MANUAL advancement only. Use a clarification when the user's intended tool, action or scope cannot be determined. Keep requests to merely discuss a rule in the conversation.
 
