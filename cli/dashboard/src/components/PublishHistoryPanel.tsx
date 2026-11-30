@@ -23,14 +23,17 @@ type Position = {cursor: string; frontier: GraphFrontier; selected: string};
 type Saved = Position & {stack: Position[]; diffParent?: number; top?: number};
 const safe = (text: string) => text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, " ");
 
-export function PublishHistoryPanel({client, project, itemId, head, onFooter, onDismiss, localState}: {
+export type HistoryEntry = {oid: string; cursor: string; snapshotId?: string};
+
+export function PublishHistoryPanel({client, project, itemId, head, entry, onFooter, onDismiss, localState}: {
+  entry?: HistoryEntry;
   client: BackendClient; project: string; itemId: string; head: string; localState?: PublishLocalState;
   onFooter: (footer: FooterConfig | null) => void; onDismiss: () => void;
 }) {
   const t = useCopy(), input = useTextInput(), {w, h} = usePanelSize({minWidth: 20, widthOffset: 4});
   const help=useModuleHelp();
   const key = "history/" + itemId + "/" + head;
-  const [saved] = useState(() => localState?.get<Saved>(key));
+  const [saved] = useState(() => entry ? undefined : localState?.get<Saved>(key));
   const [page, setPage] = useState<History | null>(null), [selected, setSelected] = useState(0);
   const [frontier, setFrontier] = useState<GraphFrontier>(saved?.frontier ?? []);
   const [diff, setDiff] = useState<Difference | null>(null), [diffParent, setDiffParent] = useState<number | undefined>(undefined);
@@ -49,7 +52,7 @@ export function PublishHistoryPanel({client, project, itemId, head, onFooter, on
   const activeSuggestion = Math.min(suggestionIdx, Math.max(0, suggestions.length - 1));
   useEffect(() => setSuggestionIdx(0), [input.value, selected, page]);
   const generation = useRef(0), scroll = useRef<ScrollBoxHandle>(null);
-  const position = useRef<Position>({cursor: saved?.cursor ?? "", frontier: saved?.frontier ?? [], selected: saved?.selected ?? ""});
+  const position = useRef<Position>({cursor: entry?.cursor ?? saved?.cursor ?? "", frontier: saved?.frontier ?? [], selected: entry?.oid ?? saved?.selected ?? ""});
   const pages = useRef<Position[]>(saved?.stack ?? []), restoring = useRef(true), top = useRef(saved?.top ?? 0);
   const graph = useMemo(() => layoutCommitGraph(page?.commits ?? [], frontier, page?.head_oid), [page, frontier]);
   const graphRows = Math.max(3, Math.min(12, h - 12, graph.lanes + 2));
@@ -62,18 +65,21 @@ export function PublishHistoryPanel({client, project, itemId, head, onFooter, on
     position.current.selected = page.commits[selected]?.oid ?? "";
     localState?.set(key, {...position.current, stack: pages.current, diffParent, top: scroll.current?.getScrollTop() ?? top.current});
   };
-  const read = async (next: Position, push = false) => {
+  const read = async (next: Position, push = false, expected?: HistoryEntry) => {
     const current = ++generation.current; setBusy(true); setError("");
     try {
       const result = await client.callTool("publish.history", {project, item_id: itemId, head, limit: 50, cursor: next.cursor}) as History;
       if (current !== generation.current) return;
       if (result.relation !== "git_parent" || !Array.isArray(result.commits)) throw new Error("PUBLISH_RESPONSE_MISMATCH");
+      if (expected && ((expected.snapshotId && result.snapshot_id !== expected.snapshotId) || !result.commits.some(row => row.oid === expected.oid))) {
+        throw new Error("PUBLISH_SNAPSHOT_CHANGED");
+      }
       if (push && page) { remember(); pages.current.push({...position.current}); }
       position.current = {...next}; setFrontier(next.frontier);
       setPage(result); setSelected(Math.max(0, result.commits.findIndex(row => row.oid === next.selected))); setDiff(null); setDiffParent(undefined);
     } catch (failure: any) {
       if (current !== generation.current) return;
-      if (restoring.current && next.cursor) {
+      if (!expected && restoring.current && next.cursor) {
         pages.current = []; restoring.current = false; top.current = 0;
         await read({cursor: "", frontier: [], selected: next.selected});
       } else setError(String(failure?.code || failure?.message));
@@ -92,7 +98,7 @@ export function PublishHistoryPanel({client, project, itemId, head, onFooter, on
     } catch (failure: any) { if (current === generation.current) setError(String(failure?.code || failure?.message)); }
     finally { if (current === generation.current) setBusy(false); }
   };
-  useEffect(() => { void read(position.current); return () => { generation.current++; }; }, [project, itemId, head]);
+  useEffect(() => { void read(position.current, false, entry); return () => { generation.current++; }; }, [project, itemId, head]);
   useEffect(() => {
     if (!page || !restoring.current) return;
     restoring.current = false;
@@ -134,7 +140,7 @@ export function PublishHistoryPanel({client, project, itemId, head, onFooter, on
         if(command==="/help"){help?.open("publish.history");return;}
         if (busy) return;
         if (command === "/more" && page?.next_cursor) void read({cursor: page.next_cursor, frontier: graph.frontier, selected: ""}, true);
-        else if (command === "/refresh") { pages.current = []; void read({cursor: "", frontier: [], selected: page?.commits[selected]?.oid ?? ""}); }
+        else if (command === "/refresh") { pages.current = []; if (!page && entry) void read(position.current, false, entry); else void read({cursor: "", frontier: [], selected: page?.commits[selected]?.oid ?? ""}); }
         else if (/^\/parent [1-9]\d*$/.test(command)) void readDiff(Number(command.split(" ")[1]) - 1);
       } else if (matchChord("backspace", text, key)) applyTextOp({op: "delete_back"}, input);
       else if (text && !key.ctrl && !key.meta) applyTextOp({op: "insert", text}, input);
