@@ -85,11 +85,13 @@ def _anchor(value, snapshot, kind):
 
 
 def _draft(value, snapshot, target):
-    allowed = {"kind", "body", "title", "head", "base", "head_oid", "base_oid", "anchor", "decision", "state", "reference"}
+    allowed = {"kind", "body", "title", "head", "head_repository", "base", "head_oid", "base_oid", "anchor", "decision", "state", "reference"}
     if not isinstance(value, dict) or set(value) - allowed:
         raise PublishError("PUBLISH_COLLABORATION_DRAFT_INVALID")
     kind = value.get("kind")
     if kind not in {"comment", "review", "issue", "pull", "edit", "state", "comment_edit", "reply"}:
+        raise PublishError("PUBLISH_COLLABORATION_DRAFT_INVALID")
+    if "head_repository" in value and (kind != "pull" or target.kind != "github"):
         raise PublishError("PUBLISH_COLLABORATION_DRAFT_INVALID")
     body = _text(value.get("body", ""), 16000, required=kind != "state")
     # GitLab interprets /close, /merge, /assign etc. as side-effecting quick
@@ -114,7 +116,13 @@ def _draft(value, snapshot, target):
                 if not isinstance(oid, str) or not OID.fullmatch(oid):
                     raise PublishError("PUBLISH_COLLABORATION_DRAFT_INVALID")
                 result[key + "_oid"] = oid
-            if result["head"] == result["base"]:
+            if "head_repository" in value:
+                source = PlatformTarget.parse({**target.descriptor(), "repository": value["head_repository"]})
+                if source.repository.casefold() != target.repository.casefold():
+                    if source.repository.split("/")[0].casefold() != snapshot["identity"]["login"].casefold():
+                        raise PublishError("PUBLISH_PLATFORM_ACCOUNT_CHANGED")
+                    result["head_repository"] = source.repository
+            if result["head"] == result["base"] and "head_repository" not in result:
                 raise PublishError("PUBLISH_COLLABORATION_DRAFT_INVALID")
     elif res["kind"] not in {"issue", "pull"}:
         raise PublishError("PUBLISH_COLLABORATION_RESOURCE_MISMATCH")
@@ -182,6 +190,10 @@ def _wire(client, draft):
         return path, {"body": body}, "comment"
     if kind == "issue":
         return path, {"title": content["title"], "body" if github else "description": body}, "document"
+    if kind == "pull" and content.get("head_repository"):
+        owner, name = content["head_repository"].split("/")
+        return path, {"title": content["title"], "body": body, "head": owner + ":" + content["head"],
+                      "head_repo": name, "base": content["base"]}, "document"
     if kind == "pull":
         return path, {"title": content["title"], "body" if github else "description": body,
             "head" if github else "source_branch": content["head"], "base" if github else "target_branch": content["base"]}, "document"
@@ -192,6 +204,13 @@ def _wire(client, draft):
         return path + ("/comments" if github else "/discussions"), ({"body": body, **content["anchor"]} if github
             else {"body": body, "position": content["anchor"]}), "anchor"
     return path + "/reviews", {"body": body, "commit_id": content["commit_id"], "event": content["decision"]}, "review"
+
+
+def _fork_refs_match(refs, content, upstream):
+    return (refs.get("head_repository", "").casefold() == content["head_repository"].casefold()
+            and refs.get("base_repository", "").casefold() == upstream.casefold()
+            and refs.get("head") == content["head"] and refs.get("base") == content["base"]
+            and refs.get("head_sha") == content["head_oid"] and refs.get("base_sha") == content["base_oid"])
 
 
 def _matches(value, draft, category):
@@ -218,6 +237,8 @@ def _matches(value, draft, category):
             return False
         if content["kind"] == "pull":
             refs = value.get("refs", {})
+            if "head_repository" in content:
+                return _fork_refs_match(refs, content, draft["target"]["repository"])
             return refs.get("head_sha") == content["head_oid"] and refs.get("head") == content["head"] and refs.get("base") == content["base"]
     elif category == "anchor":
         if content["kind"] == "comment_edit":
@@ -355,6 +376,12 @@ class CollaborationMixin:
                     item["revision"] += 1
                     return self._save_item(ledger, item, ref)
                 content = _draft(draft, snapshot, parsed)
+                if "head_repository" in content:
+                    bound_oids = {item["candidate"]["oid"]} | {op["result_oid"] for op in item.get("operations", [])
+                        if op.get("kind") == "formal" and op.get("state") == "observed" and op.get("integration_succeeded", True)
+                        and op.get("binding") == item["binding"] and op.get("result_oid")}
+                    if content["head_oid"] not in bound_oids:
+                        raise PublishError("PUBLISH_SOURCE_CHANGED")
                 from .formal import privacy
                 check = privacy([], {"outbound_policy": self.project.outbound_policy or {}}, content["body"] + "\n" + content.get("title", ""))
                 if check["outcome"] != "passed":
@@ -382,6 +409,32 @@ class CollaborationMixin:
         except PlatformError as exc:
             raise PublishError(exc.code) from exc
 
+    def _check_pull_branches(self, client, content, identity):
+        if "head_repository" not in content:
+            for key in ("head", "base"):
+                if client.branch(content[key]) != content[key + "_oid"]:
+                    raise PlatformError("PUBLISH_PLATFORM_BRANCH_CHANGED")
+            return None
+        source = PlatformTarget.parse({**client.target.descriptor(), "repository": content["head_repository"]})
+        with self._collaboration_client(source) as fork:
+            if fork.verify_identity() != identity:
+                raise PlatformError("PUBLISH_PLATFORM_SCOPE_CHANGED")
+            fork.repository()
+            if fork.branch(content["head"]) != content["head_oid"]:
+                raise PlatformError("PUBLISH_PLATFORM_BRANCH_CHANGED")
+        if client.branch(content["base"]) != content["base_oid"]:
+            raise PlatformError("PUBLISH_PLATFORM_BRANCH_CHANGED")
+        rows, more = client.page(client.path({"kind": "pulls"}), state="open",
+            head=source.repository.split("/")[0] + ":" + content["head"], base=content["base"])
+        if not rows and not more:
+            return None
+        if len(rows) == 1 and not more:
+            existing = client.normalize(rows[0], "document")
+            if (existing["state"] == "open" and existing["author"] == identity
+                    and _fork_refs_match(existing["refs"], content, client.target.repository)):
+                return existing
+        raise PlatformError("PUBLISH_PLATFORM_DOCUMENT_CHANGED")
+
     def _collaboration_send(self, ledger, item, ref, saved):
         snapshot = next(row for row in item["collaboration"]["snapshots"] if row["id"] == saved["snapshot_id"])
         target = PlatformTarget.parse(saved["target"])
@@ -395,6 +448,7 @@ class CollaborationMixin:
         item = find_item(ledger, item["id"])
         saved = next(row for row in item["collaboration"]["drafts"] if row["id"] == saved["id"])
         posted = False
+        acknowledged = False
         try:
             with self._collaboration_client(target) as client:
                 if client.verify_identity() != snapshot["identity"] or client.repository() != snapshot["repository"]:
@@ -409,10 +463,9 @@ class CollaborationMixin:
                     observed = client.comment(saved["resource"], saved["content"]["reference"])
                     if _version(observed) != _version(saved["content"]["subject"]):
                         raise PlatformError("PUBLISH_PLATFORM_COMMENT_CHANGED")
+                existing = None
                 if saved["content"]["kind"] == "pull":
-                    for key in ("head", "base"):
-                        if client.branch(saved["content"][key]) != saved["content"][key + "_oid"]:
-                            raise PlatformError("PUBLISH_PLATFORM_BRANCH_CHANGED")
+                    existing = self._check_pull_branches(client, saved["content"], snapshot["identity"])
                 from .formal import privacy
                 content = saved["content"]
                 if privacy([], {"outbound_policy": self.project.outbound_policy or {}}, content["body"] + "\n" + content.get("title", ""))["outcome"] != "passed":
@@ -422,24 +475,33 @@ class CollaborationMixin:
                 if (redact_for_persistence(payload) != payload or
                         privacy([], {"outbound_policy": self.project.outbound_policy or {}}, outbound)["outcome"] != "passed"):
                     raise PlatformError("PUBLISH_OUTBOUND_PRIVACY_FAILED")
-                posted = True
-                # The parent document ETag does not describe the new comment
-                # collection; these platform POST endpoints do not promise
-                # conditional writes. Preserve the explicit preflight above.
-                editing = content["kind"] in {"edit", "state", "comment_edit"}
-                method = ("PATCH" if target.kind == "github" else "PUT") if editing else "POST"
-                data, _ = client.request(method, path, json=payload, expected=(200, 201))
-                if target.kind == "gitlab" and category == "anchor" and content["kind"] == "review":
-                    notes = data.get("notes") if isinstance(data, dict) else None
-                    data = notes[0] if isinstance(notes, list) and len(notes) == 1 else None
-                result = client.normalize(data, category) if isinstance(data, dict) else None
-                if result is not None and target.kind == "gitlab" and content.get("reference", {}).get("discussion_id"):
-                    result["discussion_id"] = content["reference"]["discussion_id"]
-                if result is None or not _matches(result, saved, category):
-                    raise PlatformError("PUBLISH_PLATFORM_RESULT_UNCONFIRMED", ambiguous=True)
-                saved.update(state="sent", result=redact_for_persistence(result), confirmed_at=now(), attribution="command_acknowledged")
+                if existing is not None:
+                    saved.update(state="sent", result=redact_for_persistence(existing), confirmed_at=now(),
+                                 attribution="existing_pull_observed")
+                else:
+                    posted = True
+                    # The parent document ETag does not describe the new comment
+                    # collection; these platform POST endpoints do not promise
+                    # conditional writes. Preserve the explicit preflight above.
+                    editing = content["kind"] in {"edit", "state", "comment_edit"}
+                    method = ("PATCH" if target.kind == "github" else "PUT") if editing else "POST"
+                    data, _ = client.request(method, path, json=payload, expected=(200, 201))
+                    acknowledged = True
+                    if target.kind == "gitlab" and category == "anchor" and content["kind"] == "review":
+                        notes = data.get("notes") if isinstance(data, dict) else None
+                        data = notes[0] if isinstance(notes, list) and len(notes) == 1 else None
+                    result = client.normalize(data, category) if isinstance(data, dict) else None
+                    if result is not None and target.kind == "gitlab" and content.get("reference", {}).get("discussion_id"):
+                        result["discussion_id"] = content["reference"]["discussion_id"]
+                    if result is None or not _matches(result, saved, category):
+                        raise PlatformError("PUBLISH_PLATFORM_RESULT_UNCONFIRMED", ambiguous=True)
+                    if "head_repository" in content:
+                        result = client.document({"kind": "pull", "number": result["number"]})
+                        if not _matches(result, saved, category):
+                            raise PlatformError("PUBLISH_PLATFORM_RESULT_UNCONFIRMED", ambiguous=True)
+                    saved.update(state="sent", result=redact_for_persistence(result), confirmed_at=now(), attribution="command_acknowledged")
         except PlatformError as exc:
-            saved.update(state="unknown" if posted and exc.ambiguous else "blocked", reason=exc.code)
+            saved.update(state="unknown" if acknowledged or posted and exc.ambiguous else "blocked", reason=exc.code)
             # Malformed successful responses are uncertain even if a lower
             # normalization helper did not know a POST preceded its input.
             if posted and exc.code.startswith("PUBLISH_PLATFORM_RESPONSE"):

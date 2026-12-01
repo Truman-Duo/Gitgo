@@ -36,6 +36,8 @@ function mount(records = data(), workspace = tree(), initialView?: unknown, plat
     calls.push({name, args});
     if (name === "publish.items") return records;
     if (name === "publish.workspace") return workspace;
+    if (name === "publish.history") return {...workspace, relation: "git_parent", commits: workspace.commits.map(c => ({...c, author: {name: "Test", email: "", timestamp: 0}}))};
+    if (name === "publish.diff") return {text: "selected patch", base_oid: args.base_oid, head_oid: args.head_oid};
     if (name === "publish.get") return structuredClone(configuration);
     if(name==="publish.platform_read")return {schema_version:1,read_only:true,id:"repository-list",binding:"read_only",target:args.target,resource:args.resource,page:args.page,documents:[{id:"7",number:7,title:"Configured repository PR"}],more:false};
     if (name === "publish.set") {configuration[args.section] = structuredClone(args.value); return {ok: true};}
@@ -139,6 +141,21 @@ test("Workbench command discovery keeps the graph and only opens the operation a
   await io.send('formal');expect(io.calls).toHaveLength(reads);await io.send('\r');
   expect(io.text()).toContain('准备本地正式整理');expect(io.calls.some(call=>call.name==='publish.prepare')).toBe(false);
  }finally{io.close();}
+});
+
+test("opening a selected root compares its own tree and returns to the same node", async () => {
+  const workspace = tree(); workspace.commits[1]!.parents = [];
+  const io = mount(data(), workspace);
+  try {
+    await wait(); await io.send("\r"); await io.send("\x1b[C"); await io.send("\r");
+    expect(io.text()).toContain("iteration one");
+    await io.send("\r");
+    expect(io.calls.find(call => call.name === "publish.diff")?.args).toMatchObject({head_oid: oid("b"), base_oid: "", snapshot_id: "head"});
+    expect(io.text()).toContain("空树");
+    await io.send("\x1b"); await io.send("\x1b");
+    expect(io.text()).toContain("iteration one");
+    expect(io.calls.every(call => ["publish.items", "publish.workspace", "publish.history", "publish.diff"].includes(call.name))).toBe(true);
+  } finally {io.close();}
 });
 
 test("source graph selection pre-fills the formal draft, while Enter never creates a commit", async () => {

@@ -245,6 +245,99 @@ def test_pull_creation_checks_pinned_remote_branch_heads(kind):
     assert len(branches) == 2
 
 
+class ForkServer(Server):
+    source = "alice/renamed-fork"
+    branch = "feat/accept"
+
+    def __init__(self):
+        super().__init__()
+        self.base_oid = BASE
+        self.source_reads = []
+
+    def handle(self, request):
+        path = request.url.path
+        if path.startswith("/repos/" + self.source):
+            self.source_reads.append((request.method, path))
+            assert request.method == "GET"
+            if path == "/repos/" + self.source:
+                return httpx.Response(200, json={"id": 73, "full_name": self.source})
+            assert path.endswith("/branches/" + self.branch)
+            return httpx.Response(200, json={"commit": {"sha": HEAD}})
+        if path.endswith("/branches/" + self.branch):
+            return httpx.Response(200, json={"commit": {"sha": self.base_oid}})
+        if path.endswith("/pulls/10"):
+            return httpx.Response(200, json=self.rows[0])
+        if request.method == "POST":
+            data = json.loads(request.content)
+            assert path == "/repos/team/repo/pulls" and data["head"] == "alice:" + self.branch
+            assert data["head_repo"] == "renamed-fork" and data["base"] == self.branch
+            self.requests.append(request)
+            row = {**self.document(10), "body": data["body"], "title": data["title"],
+                   "head": {"ref": self.branch, "sha": HEAD, "repo": {"full_name": self.source}},
+                   "base": {"ref": self.branch, "sha": BASE, "repo": {"full_name": self.target.repository}}}
+            self.rows.append(row)
+            if self.lose_reply:
+                raise httpx.ReadTimeout("lost create response")
+            return httpx.Response(201, json=row)
+        return super().handle(request)
+
+
+def fork_draft(h):
+    h.repo.ledger["items"]["one"]["candidate"] = {"oid": HEAD}
+    return h.draft("pull", title="Review this change", head_repository=h.server.source,
+                   head=h.server.branch, base=h.server.branch, head_oid=HEAD, base_oid=BASE)
+
+
+def test_fork_pull_checks_each_repository_and_recovers_lost_response_without_posting_twice():
+    server = ForkServer()
+    h = Harness(server)
+    draft = fork_draft(h)
+    assert not server.source_reads and not server.rows
+    server.lose_reply = True
+    result = h.call("send", draft_id=draft["id"])["collaboration"]["drafts"][-1]
+    assert result["state"] == "unknown"
+    assert server.source_reads[-1] == ("GET", "/repos/alice/renamed-fork/branches/feat/accept")
+    # Reopen against the saved ledger. A lookalike from another fork cannot satisfy the request.
+    resumed = Harness(server)
+    resumed.repo, resumed.sequence = h.repo, h.sequence
+    refs = server.rows[0]["head"]["repo"]
+    refs["full_name"] = "other/renamed-fork"
+    assert resumed.call("reconcile", draft_id=draft["id"])["collaboration"]["drafts"][-1]["state"] == "unknown"
+    refs["full_name"] = server.source
+    result = resumed.call("reconcile", draft_id=draft["id"])["collaboration"]["drafts"][-1]
+    assert result["state"] == "sent" and result["result"]["number"] == 10
+    next_draft = fork_draft(resumed)
+    existing = resumed.call("send", draft_id=next_draft["id"])["collaboration"]["drafts"][-1]
+    assert existing["attribution"] == "existing_pull_observed"
+    assert existing["result"]["number"] == 10 and len(server.rows) == 1
+    assert sum(r.method == "POST" for r in server.requests) == 1
+
+
+def test_fork_pull_reads_numbered_result_after_create():
+    server = ForkServer()
+    h = Harness(server)
+    draft = fork_draft(h)
+    observed = []
+    original = server.handle
+    def record(request):
+        observed.append((request.method, request.url.path))
+        return original(request)
+    server.handle = record
+    result = h.call("send", draft_id=draft["id"])["collaboration"]["drafts"][-1]
+    assert result["state"] == "sent" and result["result"]["refs"]["head_repository"] == server.source
+    assert observed[-2:] == [("POST", "/repos/team/repo/pulls"), ("GET", "/repos/team/repo/pulls/10")]
+
+
+def test_fork_pull_refuses_moved_base_before_post():
+    server = ForkServer()
+    h = Harness(server)
+    draft = fork_draft(h)
+    server.base_oid = START
+    result = h.call("send", draft_id=draft["id"])["collaboration"]["drafts"][-1]
+    assert result["state"] == "blocked" and result["reason"] == "PUBLISH_PLATFORM_BRANCH_CHANGED"
+    assert not server.rows
+
+
 def test_http_redirect_and_oversized_read_are_rejected_without_following(monkeypatch):
     target_value = PlatformTarget.parse(target())
     calls = []

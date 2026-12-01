@@ -287,6 +287,12 @@ class PlatformClient:
                 result["refs"] = {"head_sha": _string(head.get("sha"), 64),
                     "base_sha": _string(base.get("sha"), 64),
                     "head": _string(head.get("ref"), 256), "base": _string(base.get("ref"), 256)}
+                for side, branch in (("head", head), ("base", base)):
+                    repo = branch.get("repo")
+                    if repo is not None:
+                        if not isinstance(repo, dict):
+                            raise PlatformError("PUBLISH_PLATFORM_RESPONSE_INVALID")
+                        result["refs"][side + "_repository"] = _string(repo.get("full_name"), 400)
             else:
                 refs = row.get("diff_refs") or {}
                 if not isinstance(refs, dict):

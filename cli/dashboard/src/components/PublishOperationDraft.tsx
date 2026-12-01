@@ -23,6 +23,7 @@ const labels: Record<string, Copy> = {
   decision: {en: "Review: COMMENT, APPROVE, REQUEST_CHANGES", zh: "审查：COMMENT、APPROVE、REQUEST_CHANGES"},
   path: {en: "Anchor file (blank for overall review)", zh: "锚点文件（整体审查留空）"}, line: {en: "Anchor line", zh: "锚点行号"},
   side: {en: "Anchor side: LEFT or RIGHT", zh: "锚点侧：LEFT 或 RIGHT"},
+  head_repository: {en: "Source repository (owner/name, blank for this repository)", zh: "来源仓库（所有者/名称，同仓可留空）"},
   head: {en: "Source branch", zh: "来源分支"}, base: {en: "Target branch", zh: "目标分支"},
   head_oid: {en: "Fixed source commit", zh: "固定来源提交号"}, base_oid: {en: "Expected target commit", zh: "预期目标提交号"},
   version: {en: "Version", zh: "版本号"}, entry: {en: "Build script (blank for source archive)", zh: "构建脚本（仅源码包时留空）"},
@@ -51,10 +52,12 @@ export function PublishOperationDraft({mode, item, busy, status, onFooter, onSub
   const t = useCopy(), {h} = usePanelSize({minWidth: 20, widthOffset: 4});
   const snapshot = initialValues?.platform_snapshot_id ? item?.collaboration?.snapshots.find(row => row.id === initialValues.platform_snapshot_id) : item?.collaboration?.snapshots.at(-1);
   const target = snapshot?.target;
+  const formalResult = mode === "pull" ? item?.operations?.findLast(op => op.kind === "formal" && op.state === "observed"
+    && op.binding === item.binding && op.integration_succeeded !== false && op.result_oid) : undefined;
   const defaults: Record<string, string> = {kind: target?.kind ?? "github", instance: target?.instance ?? "https://github.com",
     repository: target?.repository ?? "", account: target?.account ?? "", resource: mode === "search" ? "issues" : snapshot?.resource.kind ?? "issue",
     number: String(snapshot?.resource.number ?? ""), page: "1", token: "", body: mode === "edit" ? snapshot?.document?.body ?? "" : "", title: mode === "edit" ? snapshot?.document?.title ?? "" : "", decision: "COMMENT", path: "", line: "", side: "RIGHT",
-    head: "", base: "", head_oid: item?.candidate_oid ?? "", base_oid: item?.plan?.expected_target_oid ?? "",
+    head_repository: "", head: "", base: "", head_oid: formalResult?.result_oid ?? item?.candidate_oid ?? "", base_oid: item?.plan?.expected_target_oid ?? "",
     version: "", entry: "", outputs: "", timeout: "120", package_id: item?.packages?.at(-1)?.id ?? "", destination: "", remote: "",
     package_path: "", sha256: "", process_id: "", parent_process_id: "", decision_id: "", snapshot_id: "", anchor_id: "", note: "",
     action: "retain_source", branch: item?.target ?? "", owner: item?.owner ?? "", reason: "", remote_branch: "", merge_item_id: "",
@@ -81,7 +84,7 @@ export function PublishOperationDraft({mode, item, busy, status, onFooter, onSub
     : mode === "package" ? ["version", "entry", ...(values.entry ? ["outputs", "timeout"] : [])]
     : mode === "export" ? ["package_id", "destination"]
     : mode === "review" ? ["decision", "path", ...(values.path ? ["line", "side"] : []), "body"]
-    : mode === "pull" ? ["title", "head", "base", "head_oid", "base_oid", "body"]
+    : mode === "pull" ? ["title", ...(target?.kind === "github" ? ["head_repository"] : []), "head", "base", "head_oid", "base_oid", "body"]
     : mode === "issue" ? ["title", "body"] : ["body"]);
   const feedback = useFeedback({kind: "page", id: `publish/operation/${formKey}/${mode}/${item?.id ?? "new"}`}, {tone: "error"});
   const error = feedback.text, setError = feedback.show;
@@ -112,6 +115,7 @@ export function PublishOperationDraft({mode, item, busy, status, onFooter, onSub
     if (["issue", "pull", "edit"].includes(mode)) content.title = next.title;
     if (mode === "state") { content.state = next.state; content.body = ""; }
     if (["comment_edit", "reply"].includes(mode)) content.reference = reference;
+    if (mode === "pull" && target?.kind === "github" && next.head_repository?.trim()) content.head_repository = next.head_repository.trim();
     if (mode === "pull") for (const key of ["head", "base", "head_oid", "base_oid"]) content[key] = next[key];
     if (mode === "review") {
       content.decision = next.decision;

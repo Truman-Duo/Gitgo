@@ -66,7 +66,7 @@ export type PublishItem = {
   evidence?: {id: string; binding: string; kind: string; outcome: string; summary: string; scope: string; current?: boolean;
     checks?: PublishCheckResult[]; detail?: string;
     environment?: {digest: string; platform: string; file_count: number; packages: {name: string; version: string}[]}}[];
-  operations?: {id: string; state: string; result_oid?: string; attribution?: string}[];
+  operations?: {id: string; state: string; kind?: string; binding?: string; integration_succeeded?: boolean; result_oid?: string; attribution?: string}[];
   run?: {id: string; state: string; steps: string[]; next: number; stop_after: string; reason?: string;
     actor: string; task_id: string; current?: {operation: string} | null;
     observations: {operation: string; effect_state: string; error?: string}[]};
@@ -77,7 +77,8 @@ export type PublishItem = {
   shared_observations?: {id: string; remote: string; items: number; recorded_at: string}[];
   collaboration?: {snapshots: PublishPlatformSnapshot[]; drafts: {id: string; binding: string; state: string; reason?: string;
     target: PublishPlatformTarget; resource: {kind: string; number?: number}; content: {kind: string; body: string; title?: string; state?: string;
-      reference?: {kind: string; id: string}}; result?: PlatformRecord}[];
+      head_repository?: string; head?: string; base?: string; head_oid?: string; base_oid?: string;
+      reference?: {kind: string; id: string}}; attribution?: string; result?: PlatformRecord}[];
     followups?: {id: string; binding: string; target: PublishPlatformTarget; resource: {kind: string; number?: number};
       reference: {kind: string; id: string}; status: string; owner: string; note: string; recorded_at: string}[]};
   plugin_completion?: {state: string; git_result_oid: string; reason?: string};

@@ -9,7 +9,7 @@ import {SelectionRow, SelectionText} from "./Selection.js";
 import {HorizontalHeaderStrip} from "./HorizontalHeaderStrip.js";
 import {PublishItemPanel} from "./PublishItemPanel.js";
 import {PublishPanel} from "./PublishPanel.js";
-import {PublishHistoryPanel} from "./PublishHistoryPanel.js";
+import {PublishHistoryPanel, type HistoryEntry} from "./PublishHistoryPanel.js";
 import {createPublishStateStore} from "../state/publishLocalState.js";
 import {layoutCommitGraph, drawCommitGraph} from "./publishCommitGraph.js";
 import {workspaceGraphSvg, commitGraphSvg} from "./publishGraphSvg.js";
@@ -47,7 +47,7 @@ export function PublishWorkbench(props: Props) {
   const [source, setSource] = useState(saved?.source ?? ""), [formal, setFormal] = useState(saved?.formal ?? "");
   const [marked, setMarked] = useState<string[]>(saved?.marked ?? []);
   const [outgoing, setOutgoing] = useState<string[]>([]);
-  const [operation, setOperation] = useState<Operation | null>(null), [history, setHistory] = useState<{itemId: string; head: string} | null>(null);
+  const [operation, setOperation] = useState<Operation | null>(null), [history, setHistory] = useState<{itemId: string; head: string; entry: HistoryEntry} | null>(null);
   const [repositoryBrowser, setRepositoryBrowser] = useState(false);
   const [release, setRelease] = useState<{item: PublishItem; packageId: string} | null>(null);
   const [pr, setPr] = useState<{item: PublishItem; snapshot: PublishPlatformSnapshot; document: PlatformRecord} | null>(null);
@@ -114,9 +114,11 @@ export function PublishWorkbench(props: Props) {
   const selectedItem = items.find(item => item.id === (tab === 1 && sub === 0 ? semantic[row]?.item_id : selectedId.current)) ?? items.find(item => item.id === selectedId.current) ?? contributions[0] ?? items[0];
   const rows: Row[] = [];
   if (tab === 0) {
-    rows.push({id: "process", label: t({en: "Process Git", zh: "过程 Git"}), detail: sourceCommit ? `${sourceCommit.oid.slice(0, 8)}  ${sourceCommit.subject}` : t({en: "No local Git history available", zh: "尚无可读取的本地 Git 历史"}), run: () => setHistory({itemId: "", head: "workspace"})},
+    rows.push({id: "process", label: t({en: "Process Git", zh: "过程 Git"}), detail: sourceCommit ? `${sourceCommit.oid.slice(0, 8)}  ${sourceCommit.subject}` : t({en: "No local Git history available", zh: "尚无可读取的本地 Git 历史"}), run: () => {
+        if (sourceCommit && workspace) setHistory({itemId: "", head: "workspace", entry: {oid: sourceCommit.oid, cursor: cursor.current, snapshotId: workspace.snapshot_id}});
+      }},
       ...(sourceCommit ? [{id: "prepare", label: t({en: `Consolidate ${marked.length || 1} selected records`, zh: `整理所选 ${marked.length || 1} 条记录`}), run: prepare}] : []),
-      {id: "formal", label: t({en: `Local formal Git · ${workspace?.formal_total ?? 0}`, zh: `本地正式 Git · ${workspace?.formal_total ?? 0}`}), detail: formalCommit ? `${formalCommit.oid.slice(0, 8)}  ${formalCommit.subject}` : t({en: "No observed local formal commit yet", zh: "尚无已核对的本地正式提交"}), run: () => {if (formalCommit) setHistory({itemId: formalCommit.item_id, head: `formal_operation:${formalCommit.operation_id}`});}});
+      {id: "formal", label: t({en: `Local formal Git · ${workspace?.formal_total ?? 0}`, zh: `本地正式 Git · ${workspace?.formal_total ?? 0}`}), detail: formalCommit ? `${formalCommit.oid.slice(0, 8)}  ${formalCommit.subject}` : t({en: "No observed local formal commit yet", zh: "尚无已核对的本地正式提交"}), run: () => {if (formalCommit) setHistory({itemId: formalCommit.item_id, head: `formal_operation:${formalCommit.operation_id}`, entry: {oid: formalCommit.oid, cursor: ""}});}});
     for (const item of items.filter(i => i.plan?.destination === "formal" && i.status !== "integrated")) rows.push({id: item.id, label: item.title, detail: `${item.status} · ${item.plan?.target_role ?? "formal"} · ${item.target}`, run: () => setOperation({itemId: item.id})});
     if (workspace?.next_cursor) rows.push({id: "more-history", label: t({en: "Earlier process history", zh: "更早的过程记录"}), run: () => {setPageStack(v => [...v, cursor.current]); void read(workspace.next_cursor!);}});
     if (pageStack.length) rows.push({id: "previous-history", label: t({en: "Return to newer records", zh: "返回较新的记录"}), run: () => {const next = [...pageStack]; void read(next.pop() ?? ""); setPageStack(next);}});
@@ -212,7 +214,7 @@ export function PublishWorkbench(props: Props) {
     client={client} project={project} initialItem={release.item} packageId={release.packageId} localState={local} onFooter={onFooter}
     onDismiss={() => {setRelease(null); void read();}}/></Box>;
   if (operation) return <Box flexDirection="column" flexGrow={1} minHeight={0}>{header}<PublishItemPanel {...props} localState={local} initial={operation} onResult={returned} onDismiss={() => {setOperation(null); void read();}}/></Box>;
-  if (history) return <Box flexDirection="column" flexGrow={1} minHeight={0}>{header}<PublishHistoryPanel {...props} itemId={history.itemId} head={history.head} localState={local} onDismiss={() => setHistory(null)}/></Box>;
+  if (history) return <Box flexDirection="column" flexGrow={1} minHeight={0}>{header}<PublishHistoryPanel {...props} itemId={history.itemId} head={history.head} entry={history.entry} localState={local} onDismiss={() => setHistory(null)}/></Box>;
   if (repositoryBrowser) return <Box flexDirection="column" flexGrow={1} minHeight={0}>{header}<PublishRepositoryBrowser client={client} project={project} items={items} localState={local} onFooter={onFooter} onDismiss={() => setRepositoryBrowser(false)}
     onBind={(item, values) => {setRepositoryBrowser(false); open("/remote", item, values);}}/></Box>;
   if (pr) return <Box flexDirection="column" flexGrow={1} minHeight={0}>{header}<FeedbackMessage feedback={pageFeedback.message}/><PublishPrDetails {...pr} onFooter={onFooter} localState={local} onDismiss={() => {setPr(null); setError("");}}

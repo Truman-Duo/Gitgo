@@ -61,7 +61,7 @@ SCHEMAS = {
         "draft": {"type": "object", "additionalProperties": False, "properties": {
             "kind": {"type": "string", "enum": ["comment", "review", "issue", "pull", "edit", "state", "comment_edit", "reply"]},
             "reference": _PLATFORM_REFERENCE, "state": {"type": "string", "enum": ["open", "closed"]},
-            **{key: _STRING for key in ["body", "title", "head", "base", "head_oid", "base_oid", "decision"]},
+            **{key: _STRING for key in ["body", "title", "head", "head_repository", "base", "head_oid", "base_oid", "decision"]},
             "anchor": {"type": "object", "additionalProperties": False, "properties": {
                 "path": _STRING, "line": {"type": "integer", "minimum": 1}, "side": {"type": "string", "enum": ["LEFT", "RIGHT"]}, "commit_id": _STRING},
                 "required": ["path", "line", "side", "commit_id"]}}, "required": ["kind", "body"]}},
