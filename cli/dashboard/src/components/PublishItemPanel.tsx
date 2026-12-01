@@ -641,7 +641,7 @@ function PublishWorkspace(props: Props) {
               {draft.content.kind === "pull" ? <>
                 <Text>{plain(draft.content.head_repository ?? draft.target.repository)}:{plain(draft.content.head ?? "")} · {plain(draft.content.head_oid ?? "")}</Text>
                 <Text>→ {plain(draft.target.repository)}:{plain(draft.content.base ?? "")} · {plain(draft.content.base_oid ?? "")}</Text>
-                {draft.result?.number ? <Text>PR #{draft.result.number} · {plain(draft.result.url ?? "")}</Text> : null}
+                {draft.result?.number ? <Text>{t({en: "Pull request", zh: "拉取请求"})} #{draft.result.number} · {plain(draft.result.url ?? "")}</Text> : null}
                 {draft.attribution === "existing_pull_observed" ? <Text>{t({en: "Linked the existing open PR", zh: "已关联现有开放 PR"})}</Text> : null}
               </> : null}
               <Text>{plain(draft.content.title ?? "")}{"\n"}{plain(draft.content.body)}</Text>
