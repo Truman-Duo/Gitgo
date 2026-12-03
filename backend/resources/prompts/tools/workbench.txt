@@ -24,4 +24,6 @@ For a requested handoff to another session in the same project, the source main 
 
 compare_native accepts native_inputs.before and native_inputs.after, each with sheet_id, revision and cell_id for an imported inspect_native result. header_comparison lists the observed headers and the fields compared. Machine codes are comparable within the same format. Complete, comparable PE export inventories also return added and removed names. Different bytes at the same path or on the same recorded file object flag the previous target for recheck. Inspect the file again to establish its current version.
 
+For delivery checks based on inspect_native, identify the result as a historical snapshot of the inspected version. For an incomplete PE export inventory, report the observed rows and any file-declared named_export_count separately. A count or set of the retained rows cannot verify the complete export inventory.
+
 If the development capability exposes workbench_compute, use it for approved Python transforms and code-size scans. Import the returned result_locator here for aggregation or reuse it directly as a named computation input. Inspect snapshot state and coverage before relying on a value.

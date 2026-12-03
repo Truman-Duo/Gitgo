@@ -31,7 +31,8 @@ WORKBENCH_RECORDS = {"gitgo.workbench.python.v1", "gitgo.workbench.cloc.v1"}
 
 def applicable_as_declared(assessment, basis):
     return assessment["state"] == "current" or (
-        basis == "historical" and assessment["reason"] == "source_version_changed")
+        basis == "historical" and assessment["reason"] in {
+            "source_version_changed", "native_target_requires_reinspection"})
 
 
 class SourceWorkbench:
@@ -148,7 +149,9 @@ class SourceWorkbench:
         return {**committed, "cell_id": cell_id, "source_ref": locator, "applicability": self._assess_source(meta)}
 
     def native_record(self, cell):
-        source = cell["metadata"]["gitgo"]
+        return self._native_record(cell["metadata"]["gitgo"])
+
+    def _native_record(self, source):
         if source["kind"] != "tool_result_source" or source["redacted"]:
             raise InvalidData("An unredacted, imported inspect_native result is required")
         try:
@@ -247,9 +250,11 @@ class SourceWorkbench:
             storage = self._storage()
             try:
                 raw = self._read_result(storage, meta["ref"], meta["owner_process_id"])
-                if meta.get("workbench_record") and text_digest(raw) == meta["origin_digest"]:
-                    return self.assess_record(parse_json(raw), context=context,
-                                              owner_process_id=meta["owner_process_id"], depth=depth, budget=budget)
+                if text_digest(raw) == meta["origin_digest"]:
+                    if meta.get("workbench_record") or NATIVE_INVENTORY in raw:
+                        return self.assess_record(parse_json(raw), context=context,
+                                                  locator=meta["ref"],
+                                                  owner_process_id=meta["owner_process_id"], depth=depth, budget=budget)
             except (KeyError, ValueError, OSError):
                 return {"state": "needs_recheck", "reason": "tool_result_unavailable"}
             return {"state": "current" if text_digest(raw) == meta["origin_digest"] else "needs_recheck",
@@ -282,10 +287,31 @@ class SourceWorkbench:
             assessment = {"state": "needs_recheck", "reason": "source_metadata_changed"}
         return {**assessment, "scope_note": "Version/dependency applicability only; not semantic verification or proof of source freshness in the external world."}
 
-    def assess_record(self, record, *, context=None, owner_process_id=None, depth=0, budget=None):
+    def _assess_native_source(self, locator, owner):
+        if not locator or not owner:
+            return {"state": "needs_recheck", "reason": "tool_result_unavailable"}
+        try:
+            raw = self._read_result(self._storage(), locator, owner, tool_name="inspect_native")
+            inventory = json.loads(raw)["inventory"]
+        except (KeyError, ValueError, OSError):
+            return {"state": "needs_recheck", "reason": "tool_result_unavailable"}
+        assessment = {"state": "needs_recheck", "reason": "native_target_requires_reinspection",
+                      "scope_note": "Observation of the bytes read by inspect_native. Reinspect to check the current file."}
+        if "export_coverage" in inventory:
+            assessment["native_exports"] = {"coverage": inventory["export_coverage"],
+                                           "observed_count": len(inventory.get("named_exports", []))}
+            if "named_export_count" in inventory:
+                assessment["native_exports"]["declared_count"] = inventory["named_export_count"]
+        return assessment
+
+    def assess_record(self, record, *, context=None, locator=None, owner_process_id=None, depth=0, budget=None):
         current = {"state": "current", "reason": "stored_tool_result_identity",
                    "scope_note": "Recorded output and declared inputs only. Source semantics and completeness are separate."}
-        if not isinstance(record, dict) or not isinstance(record.get("kind"), str) or record["kind"] not in WORKBENCH_RECORDS:
+        if not isinstance(record, dict) or not isinstance(record.get("kind"), str):
+            return current
+        if record["kind"] == NATIVE_INVENTORY:
+            return self._assess_native_source(locator, owner_process_id)
+        if record["kind"] not in WORKBENCH_RECORDS:
             return current
         budget = [64] if budget is None else budget
         budget[0] -= 1
@@ -304,6 +330,7 @@ class SourceWorkbench:
             if latest and latest["state"] != "stable":
                 return {"state": "needs_recheck", "reason": "workbench_input_limited"}
             return current
+        native_observation = None
         try:
             for evidence in record["inputs"].values():
                 if evidence["redacted"]:
@@ -318,12 +345,17 @@ class SourceWorkbench:
                         raise SourceUnavailable("tool result owner is unavailable")
                     raw = self._read_result(self._storage(), evidence["locator"], owner)
                     assessment = self.assess_record(parse_json(raw), context=context,
-                                                    owner_process_id=owner_process_id, depth=depth + 1, budget=budget)
+                                                    locator=evidence["locator"], owner_process_id=owner,
+                                                    depth=depth + 1, budget=budget)
                 if not applicable_as_declared(assessment, evidence.get("basis", "current")):
                     return assessment
+                if assessment["reason"] == "native_target_requires_reinspection":
+                    coverage = assessment.get("native_exports", {}).get("coverage")
+                    if native_observation is None or coverage in {"prefix", "unavailable"}:
+                        native_observation = assessment
         except (AttributeError, KeyError, TypeError, ValueError, OSError):
             return {"state": "needs_recheck", "reason": "workbench_input_unavailable"}
-        return current
+        return native_observation or current
 
     def _pinned_cells(self, ref, documents):
         if not isinstance(ref, dict) or set(ref) != {"sheet_id", "revision", "cell_id"}:

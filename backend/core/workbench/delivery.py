@@ -7,6 +7,7 @@ from backend.core.loop.mechanism_lifecycle import fence
 from backend.core.loop.models import ProcessStatus
 from backend.core.storage.redaction import redact_for_persistence
 from .data import _scalar_identity, parse_json
+from .sources import applicable_as_declared
 
 
 CONTEXT_KEY = "workbench_delivery"
@@ -105,11 +106,14 @@ def _check(claim, candidate, result):
                      coverage=result["result"]["coverage"])
         if result["source"].get("redacted") or result["source"]["kind"] == "provided_data":
             check.update(status="insufficient", reason="the source is redacted or model-assembled")
+        elif applicability["reason"] == "native_target_requires_reinspection" and not historical:
+            check.update(status="stale", reason="native inventory only describes the inspected file version; reinspect and identify the observation as historical")
         elif applicability["reason"] == "source_version_changed" and not historical:
             check.update(status="stale", reason="a source version changed")
-        elif (applicability["state"] != "current"
-                and not (historical and applicability["reason"] == "source_version_changed")):
+        elif not applicable_as_declared(applicability, claim["basis"]):
             check.update(status="insufficient", reason=applicability["reason"])
+        elif (applicability.get("native_exports") or {}).get("coverage") in {"prefix", "unavailable"}:
+            check.update(status="insufficient", reason="the recorded PE export inventory is incomplete; report its observed rows and declared count separately")
         elif fragment == "unverified":
             check.update(status="uncertain", reason="the visible line explicitly leaves the claim unverified")
         else:
