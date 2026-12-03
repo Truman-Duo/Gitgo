@@ -42,7 +42,7 @@ def submit_material(sheets, sources, *, sheet_id, revision, cell_ids, purpose,
             if meta["kind"] != "computed_value" or not meta.get("input_result_ref"):
                 continue
             try:
-                source, _ = sources._lineage(cell, cells, documents)
+                source, _, _ = sources._lineage(cell, cells, documents)
             except (KeyError, ValueError, OSError):
                 continue
             if source["kind"] in {"context_source", "tool_result_source"} and source not in bindings:

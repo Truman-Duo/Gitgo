@@ -242,7 +242,7 @@ class SourceWorkbench:
                 "before_count": len(old_names), "after_count": len(new_names),
                 "added": sorted(new_names - old_names), "removed": sorted(old_names - new_names)}
 
-    def _assess_source(self, meta, *, context=None, reference_cache=None, depth=0, budget=None):
+    def _assess_source(self, meta, *, selector="", context=None, reference_cache=None, depth=0, budget=None):
         if meta.get("kind") == "provided_data":
             return {"state": "needs_recheck", "reason": "model_assembled_data",
                     "scope_note": "Exact calculation is conditional on this supplied data; transcription, classification and completeness were not independently checked."}
@@ -252,7 +252,7 @@ class SourceWorkbench:
                 raw = self._read_result(storage, meta["ref"], meta["owner_process_id"])
                 if text_digest(raw) == meta["origin_digest"]:
                     if meta.get("workbench_record") or NATIVE_INVENTORY in raw:
-                        return self.assess_record(parse_json(raw), context=context,
+                        return self.assess_record(parse_json(raw), context=context, selector=selector,
                                                   locator=meta["ref"],
                                                   owner_process_id=meta["owner_process_id"], depth=depth, budget=budget)
             except (KeyError, ValueError, OSError):
@@ -287,7 +287,7 @@ class SourceWorkbench:
             assessment = {"state": "needs_recheck", "reason": "source_metadata_changed"}
         return {**assessment, "scope_note": "Version/dependency applicability only; not semantic verification or proof of source freshness in the external world."}
 
-    def _assess_native_source(self, locator, owner):
+    def _assess_native_source(self, locator, owner, selector):
         if not locator or not owner:
             return {"state": "needs_recheck", "reason": "tool_result_unavailable"}
         try:
@@ -302,15 +302,22 @@ class SourceWorkbench:
                                            "observed_count": len(inventory.get("named_exports", []))}
             if "named_export_count" in inventory:
                 assessment["native_exports"]["declared_count"] = inventory["named_export_count"]
+            independent_fields = {"/engine", "/kind", "/scope", "/target", "/options",
+                                  "/inventory/format", "/inventory/header_offset", "/inventory/bits",
+                                  "/inventory/machine"}
+            independent = isinstance(selector, str) and (
+                selector in independent_fields or selector.startswith(("/target/", "/options/")))
+            if inventory["export_coverage"] != "complete" and not independent:
+                assessment["incomplete_native_input"] = True
         return assessment
 
-    def assess_record(self, record, *, context=None, locator=None, owner_process_id=None, depth=0, budget=None):
+    def assess_record(self, record, *, context=None, selector="", locator=None, owner_process_id=None, depth=0, budget=None):
         current = {"state": "current", "reason": "stored_tool_result_identity",
                    "scope_note": "Recorded output and declared inputs only. Source semantics and completeness are separate."}
         if not isinstance(record, dict) or not isinstance(record.get("kind"), str):
             return current
         if record["kind"] == NATIVE_INVENTORY:
-            return self._assess_native_source(locator, owner_process_id)
+            return self._assess_native_source(locator, owner_process_id, selector)
         if record["kind"] not in WORKBENCH_RECORDS:
             return current
         budget = [64] if budget is None else budget
@@ -344,14 +351,13 @@ class SourceWorkbench:
                     if not owner:
                         raise SourceUnavailable("tool result owner is unavailable")
                     raw = self._read_result(self._storage(), evidence["locator"], owner)
-                    assessment = self.assess_record(parse_json(raw), context=context,
+                    assessment = self.assess_record(parse_json(raw), context=context, selector=evidence.get("selector", ""),
                                                     locator=evidence["locator"], owner_process_id=owner,
                                                     depth=depth + 1, budget=budget)
                 if not applicable_as_declared(assessment, evidence.get("basis", "current")):
                     return assessment
                 if assessment["reason"] == "native_target_requires_reinspection":
-                    coverage = assessment.get("native_exports", {}).get("coverage")
-                    if native_observation is None or coverage in {"prefix", "unavailable"}:
+                    if native_observation is None or assessment.get("incomplete_native_input"):
                         native_observation = assessment
         except (AttributeError, KeyError, TypeError, ValueError, OSError):
             return {"state": "needs_recheck", "reason": "workbench_input_unavailable"}
@@ -371,10 +377,12 @@ class SourceWorkbench:
 
     def _lineage(self, cell, cells, documents):
         dependencies = []
+        first_calculation = None
         while cell["metadata"]["gitgo"]["kind"] == "computed_value":
             if len(dependencies) >= MAX_RESULT_DEPTH:
                 raise InvalidData("calculation dependency depth exceeds 16")
             meta = cell["metadata"]["gitgo"]
+            first_calculation = cell
             ref = meta.get("input_result_ref")
             if ref:
                 if ref in dependencies:
@@ -393,7 +401,9 @@ class SourceWorkbench:
         source = cell["metadata"]["gitgo"]
         if source["kind"] not in SOURCE_KINDS:
             raise InvalidData("calculation inputs must be observed data or computed values, not model notes")
-        return source, dependencies
+        # The last step traversed is the first calculation to read the source.
+        query = json.loads(first_calculation["source"]).get("query", {}) if first_calculation else {}
+        return source, dependencies, query.get("selector", "") if first_calculation else None
 
     def read_result(self, ref, *, context=None):
         """Resolve a pinned computed cell within the Runtime-bound owner scope."""
@@ -402,10 +412,10 @@ class SourceWorkbench:
         cell = cells.get(ref["cell_id"])
         if cell is None or cell["metadata"]["gitgo"]["kind"] != "computed_value":
             raise SourceUnavailable("result reference does not select a computed value")
-        source, dependencies = self._lineage(cell, cells, documents)
+        source, dependencies, root_selector = self._lineage(cell, cells, documents)
         return {**json.loads(cell["source"]), "result_ref": dict(ref),
                 "dependencies": deepcopy(dependencies), "source": deepcopy(source),
-                "applicability": self._assess_source(source, context=context)}
+                "applicability": self._assess_source(source, selector=root_selector, context=context)}
 
     def compute_input(self, ref, selector="", *, context=None, depth=0, budget=None):
         documents = {}
@@ -413,7 +423,7 @@ class SourceWorkbench:
         cell = cells.get(ref["cell_id"])
         if cell is None:
             raise SourceUnavailable("calculation input is missing")
-        source, dependencies = self._lineage(cell, cells, documents)
+        source, dependencies, root_selector = self._lineage(cell, cells, documents)
         if cell["metadata"]["gitgo"]["kind"] == "computed_value":
             result = json.loads(cell["source"])["result"]
             value = (parse_json(result["value"]) if result["value_type"] == "scalar_set_json"
@@ -423,7 +433,8 @@ class SourceWorkbench:
         encoded = encode_json(pointer(value, selector))
         return encoded, {"cell": dict(ref), "selector": selector, "sha256": text_digest(encoded),
                          "dependencies": dependencies, "redacted": source["redacted"],
-                         "applicability": self._assess_source(source, context=context, depth=depth, budget=budget)}
+                         "applicability": self._assess_source(source, selector=selector if root_selector is None else root_selector,
+                                                              context=context, depth=depth, budget=budget)}
 
     def assessments(self, document):
         cells = {c["id"]: c for c in document["cells"]}
@@ -433,11 +444,12 @@ class SourceWorkbench:
             if cell["metadata"]["gitgo"]["kind"] not in SOURCE_KINDS | {"computed_value"}:
                 continue
             try:
-                source, _ = self._lineage(cell, cells, documents)
+                source, _, root_selector = self._lineage(cell, cells, documents)
             except (KeyError, ValueError, OSError):
                 result[cell_id] = {"state": "needs_recheck", "reason": "calculation_input_not_present"}
             else:
-                result[cell_id] = self._assess_source(source, context=context, reference_cache=reference_cache)
+                result[cell_id] = self._assess_source(source, selector=root_selector or "",
+                                                       context=context, reference_cache=reference_cache)
         return result
 
     def check(self, sheet_id, revision=None):
@@ -461,7 +473,7 @@ class SourceWorkbench:
         source = cells.get(ref["cell_id"])
         if source is None:
             raise SourceUnavailable("calculation input is missing")
-        source_meta, dependencies = self._lineage(source, cells, documents)
+        source_meta, dependencies, root_selector = self._lineage(source, cells, documents)
         if len(dependencies) >= MAX_RESULT_DEPTH:
             raise InvalidData("calculation dependency depth exceeds 16")
         kind = source["metadata"]["gitgo"]["kind"]
@@ -498,4 +510,4 @@ class SourceWorkbench:
                 "result_ref": {"sheet_id": sheet_id, "revision": committed["revision"], "cell_id": cell_id},
                 "input": {**ref, "sha256": meta["input_sha256"],
                           "source_ref": meta["source_ref"], "redacted": source_meta["redacted"]},
-                "applicability": self._assess_source(source_meta)}
+                "applicability": self._assess_source(source_meta, selector=selector if root_selector is None else root_selector)}

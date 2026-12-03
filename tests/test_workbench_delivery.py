@@ -71,7 +71,7 @@ def _delivery(process):
 def test_native_export_claim_checks_require_a_historical_complete_inventory(workbench, coverage, declared):
     process, _, call = workbench
     storage = process.bound_storage
-    response = {"kind": RECORD_KIND, "engine": ENGINE, "inventory": {
+    response = {"kind": RECORD_KIND, "engine": ENGINE, "target": {"path": "fixture.dll", "size": 1024}, "inventory": {
         "format": "PE", "status": "observed" if coverage == "complete" else "partial",
         "export_coverage": coverage, "named_export_count": declared, "named_exports": [
             {"name": "one"}, {"name": "two"}]}}
@@ -107,6 +107,25 @@ def test_native_export_claim_checks_require_a_historical_complete_inventory(work
     sheet = call("import_result", sheet_id=sheet["sheet_id"], expected_revision=total["revision"],
                  cell_id="derived", locator=derived_locator)
     assert sheet["applicability"]["native_exports"] == total["applicability"]["native_exports"]
+
+    target = call("aggregate", sheet_id=sheet["sheet_id"], expected_revision=sheet["revision"],
+                  cell_id="target-fields", source_cell_id="inventory", selector="/target", reducer="key_count")
+    forwarded = _aggregate(call, target, "target-total", "sum", source_result=target["result_ref"])
+    candidate = _candidate("Target fields (historical snapshot): 2")
+    assert call("check_delivery", scope="Target fields", result_ref=forwarded["result_ref"],
+                candidate=candidate, basis="historical")["status"] == "match"
+
+    derived["inputs"] = {"target": {"locator": locator, "selector": "/target",
+                                    "basis": "historical", "redacted": False}}
+    derived_locator = storage.put_tool_result(json.dumps(derived), process_id=process.process_id,
+                                              task_id=process.active_task_id, tool_name="workbench_compute")["locator"]
+    sheet = call("import_result", sheet_id=sheet["sheet_id"], expected_revision=forwarded["revision"],
+                 cell_id="derived-target", locator=derived_locator)
+    computed = call("aggregate", sheet_id=sheet["sheet_id"], expected_revision=sheet["revision"],
+                    cell_id="derived-target-total", source_cell_id="derived-target",
+                    selector="/outputs/counts", reducer="sum")
+    assert call("check_delivery", scope="Target fields", result_ref=computed["result_ref"],
+                candidate=candidate, basis="historical")["status"] == "match"
 
 
 def test_pinned_set_reuse_across_sheets_and_visible_delivery_repair(workbench):
