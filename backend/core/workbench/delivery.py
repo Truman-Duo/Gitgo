@@ -113,7 +113,7 @@ def _check(claim, candidate, result):
         elif not applicable_as_declared(applicability, claim["basis"]):
             check.update(status="insufficient", reason=applicability["reason"])
         elif applicability.get("incomplete_native_input"):
-            check.update(status="insufficient", reason="the recorded PE export inventory is incomplete; report its observed rows and declared count separately")
+            check.update(status="insufficient", reason="the selected native table is incomplete; report its observed rows and any table-declared count separately")
         elif fragment == "unverified":
             check.update(status="uncertain", reason="the visible line explicitly leaves the claim unverified")
         else:

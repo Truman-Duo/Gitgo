@@ -14,6 +14,7 @@ from backend.core.loop.tool_pipeline import _maybe_truncate
 from backend.core.sandbox_read import ObjectIdentity
 from backend.core.storage import StorageRuntime
 from backend.core.tools import native_inventory
+from backend.core.tools import native_symbols
 from backend.core.tools.catalog import build_workspace_tools
 from backend.core.workbench.sheets import SheetStore
 from backend.core.workbench.sources import SourceWorkbench
@@ -35,6 +36,42 @@ def build_pe(names):
         struct.pack_into("<H", image, 0x280 + 2 * index, index)
         offset = 0x200 + rva - 0x1000
         image[offset:offset + len(name)] = name.encode()
+    return bytes(image)
+
+
+def build_elf(name, *, bits=64, endian="<", dynamic=False):
+    image = bytearray(1024)
+    image[:7] = b"\x7fELF" + bytes((1 if bits == 32 else 2, 1 if endian == "<" else 2, 1))
+    section = struct.Struct(endian + ("IIQQQQIIQQ" if bits == 64 else "IIIIIIIIII"))
+    symbol = struct.Struct(endian + ("IBBHQQ" if bits == 64 else "IIIBBH"))
+    struct.pack_into(endian + ("Q" if bits == 64 else "I"), image, 40 if bits == 64 else 32, 0x200)
+    struct.pack_into(endian + "HH", image, 58 if bits == 64 else 46, section.size, 4)
+    names = b"\0" + name.encode() + b"\0undefined\0local\0"
+    image[0x180:0x180 + len(names)] = names
+    for index, attributes in enumerate(((0,) * 10,
+            (0, 11 if dynamic else 2, 0, 0, 0x80, 4 * symbol.size, 2, 1, 1, symbol.size),
+            (0, 3, 0, 0, 0x180, len(names), 0, 0, 1, 0),
+            (0, 1, 0, 0, 0x100, 1, 0, 0, 1, 0))):
+        section.pack_into(image, 0x200 + index * section.size, *attributes)
+    for index, (name_index, binding, defined) in enumerate(
+            ((1, 0x12, 3), (len(name) + 2, 0x12, 0), (len(name) + 12, 0x02, 3)), 1):
+        fields = (name_index, binding, 0, defined, 0, 1) if bits == 64 else (name_index, 0, 1, binding, 0, defined)
+        symbol.pack_into(image, 0x80 + index * symbol.size, *fields)
+    return bytes(image)
+
+
+def build_macho(name, *, bits=64, endian="<"):
+    image = bytearray(512)
+    start = 32 if bits == 64 else 28
+    stride = 16 if bits == 64 else 12
+    struct.pack_into(endian + "I", image, 0, 0xfeedfacf if bits == 64 else 0xfeedface)
+    struct.pack_into(endian + "II", image, 16, 1, 24)
+    names = b"\0" + name.encode() + b"\0_undefined\0_private\0"
+    image[0x100:0x100 + len(names)] = names
+    struct.pack_into(endian + "6I", image, start, 2, 24, 0x80, 3, 0x100, len(names))
+    for index, (name_index, flags, section) in enumerate(
+            ((1, 0x0f, 1), (len(name) + 2, 1, 0), (len(name) + 13, 0x1f, 1))):
+        struct.pack_into(endian + "IBB", image, 0x80 + index * stride, name_index, flags, section)
     return bytes(image)
 
 
@@ -61,6 +98,32 @@ def test_pe_inventory_preserves_offsets_and_partial_prefix():
 def test_format_detection_distinguishes_coverage(data, fmt, status):
     result = native_inventory._inventory(data)
     assert (result["format"], result["status"]) == (fmt, status)
+
+
+@pytest.mark.parametrize("bits, endian", [(32, ">"), (64, "<")])
+@pytest.mark.parametrize("build, table, name", [(build_elf, "elf.symtab", "twice"),
+                                               (build_macho, "macho.symtab", "_twice")])
+def test_only_defined_external_symbols_and_byte_locations_are_reported(build, table, name, bits, endian):
+    image = build(name, bits=bits, endian=endian)
+    inventory = native_inventory._inventory(image)
+    symbols = inventory["symbols"]
+    assert inventory["status"] == "observed" and symbols["coverage"] == "complete"
+    assert symbols["table"] == table and symbols["scanned_rows"] == symbols["declared_rows"]
+    row, = symbols["defined_external"]
+    offset = row["name_offset"]
+    assert row["name"] == name and image[offset:offset + len(name)] == name.encode()
+    assert int.from_bytes(image[row["entry_offset"]:row["entry_offset"] + 4],
+                          "big" if endian == ">" else "little") == 1
+
+
+def test_symbol_limit_keeps_observed_prefix_and_header(monkeypatch):
+    monkeypatch.setattr(native_symbols, "MAX_SYMBOL_SCAN", 2)
+    inventory = native_inventory._inventory(build_elf("one", dynamic=True))
+    symbols = inventory["symbols"]
+    assert inventory["status"] == "partial" and symbols["coverage"] == "prefix"
+    assert symbols["table"] == "elf.dynsym"
+    assert symbols["declared_rows"] == 4 and symbols["scanned_rows"] == 2
+    assert [row["name"] for row in symbols["defined_external"]] == ["one"]
 
 
 def test_workbench_compares_owned_pinned_versions(tmp_path_factory, monkeypatch):
@@ -134,6 +197,18 @@ def test_workbench_compares_owned_pinned_versions(tmp_path_factory, monkeypatch)
         assert mixed["comparison"] == "unavailable"
         assert mixed["header_comparison"]["compared_fields"] == ["format", "bits"]
         assert mixed["header_comparison"]["changed_fields"] == ["format"]
+
+        elf_a = observe(build_elf("previous"), "elf_a")
+        elf_b = observe(build_elf("next"), "elf_b")
+        elf_dynamic = observe(build_elf("next", dynamic=True), "elf_dynamic")
+        compared = sources.compare_native(elf_a, elf_b)
+        assert compared["symbol_comparison"] == {"status": "defined_external_name_sets", "table": "elf.symtab",
+            "before_coverage": "complete", "after_coverage": "complete",
+            "before_count": 1, "after_count": 1, "added": ["next"], "removed": ["previous"]}
+        assert compared["comparison"] == "unavailable" and compared["before_target_recheck"]
+        assert sources.compare_native(elf_a, elf_dynamic)["symbol_comparison"]["status"] == "unavailable"
+        assert sources.compare_native(elf_x64, elf_a)["symbol_comparison"]["status"] == "unavailable"
+        assert sources.compare_native(elf_x64, elf_a)["header_comparison"]["status"] == "compared"
 
         partial_pe = bytearray(build_pe(["entry", "sum"]))
         struct.pack_into("<I", partial_pe, 0x244, 0x7777)

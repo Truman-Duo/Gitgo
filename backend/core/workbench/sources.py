@@ -29,6 +29,20 @@ MAX_RESULT_DEPTH = 16
 WORKBENCH_RECORDS = {"gitgo.workbench.python.v1", "gitgo.workbench.cloc.v1"}
 
 
+def _compare_symbol_tables(before, after, same_method):
+    result = {"status": "unavailable", "before_coverage": before.get("coverage", "unavailable"),
+              "after_coverage": after.get("coverage", "unavailable")}
+    table = before.get("table")
+    if not (same_method and table and table == after.get("table")
+            and result["before_coverage"] == result["after_coverage"] == "complete"):
+        return result
+    old = {row["name"] for row in before["defined_external"]}
+    new = {row["name"] for row in after["defined_external"]}
+    return {**result, "status": "defined_external_name_sets", "table": table,
+            "before_count": len(old), "after_count": len(new),
+            "added": sorted(new - old), "removed": sorted(old - new)}
+
+
 def applicable_as_declared(assessment, basis):
     return assessment["state"] == "current" or (
         basis == "historical" and assessment["reason"] in {
@@ -218,7 +232,8 @@ class SourceWorkbench:
             "before_target_recheck": changed and (same_path or same_object),
             "basis": "Two recorded file versions. Reinspect to establish present state.",
         }
-        same_method = before["engine"] == after["engine"] and before["options"] == after["options"]
+        same_engine = before["engine"] == after["engine"]
+        same_method = same_engine and before["options"] == after["options"]
         headers = {}
         header_fields = ("format", "bits", "machine", "header_offset")
         for side, inventory in (("before", old), ("after", new)):
@@ -226,7 +241,7 @@ class SourceWorkbench:
                     field in inventory for field in header_fields):
                 headers[side] = {field: inventory[field] for field in header_fields}
         header_comparison = {"status": "unavailable", **headers}
-        if same_method and len(headers) == 2:
+        if same_engine and len(headers) == 2:
             # Each file format defines its own machine-code namespace.
             fields = ["format", "bits"]
             if old["format"] == new["format"]:
@@ -234,6 +249,9 @@ class SourceWorkbench:
             header_comparison.update(status="compared", compared_fields=fields,
                                      changed_fields=[field for field in fields if old[field] != new[field]])
         result["header_comparison"] = header_comparison
+        if "symbols" in old or "symbols" in new:
+            result["symbol_comparison"] = _compare_symbol_tables(old.get("symbols", {}),
+                                                                  new.get("symbols", {}), same_method)
         if not same_method or old.get("export_coverage") != "complete" or new.get("export_coverage") != "complete":
             return {**result, "comparison": "unavailable"}
         old_names = {item["name"] for item in old["named_exports"]}
@@ -297,17 +315,24 @@ class SourceWorkbench:
             return {"state": "needs_recheck", "reason": "tool_result_unavailable"}
         assessment = {"state": "needs_recheck", "reason": "native_target_requires_reinspection",
                       "scope_note": "Observation of the bytes read by inspect_native. Reinspect to check the current file."}
-        if "export_coverage" in inventory:
+        export_coverage = inventory.get("export_coverage")
+        if export_coverage:
             assessment["native_exports"] = {"coverage": inventory["export_coverage"],
                                            "observed_count": len(inventory.get("named_exports", []))}
             if "named_export_count" in inventory:
                 assessment["native_exports"]["declared_count"] = inventory["named_export_count"]
+        symbols = inventory.get("symbols")
+        if symbols:
+            assessment["native_symbols"] = {key: symbols[key] for key in ("table", "coverage", "declared_rows", "scanned_rows")
+                                            if key in symbols}
+        coverage = symbols["coverage"] if symbols else export_coverage
+        if coverage and coverage != "complete":
             independent_fields = {"/engine", "/kind", "/scope", "/target", "/options",
                                   "/inventory/format", "/inventory/header_offset", "/inventory/bits",
                                   "/inventory/machine"}
             independent = isinstance(selector, str) and (
                 selector in independent_fields or selector.startswith(("/target/", "/options/")))
-            if inventory["export_coverage"] != "complete" and not independent:
+            if not independent:
                 assessment["incomplete_native_input"] = True
         return assessment
 

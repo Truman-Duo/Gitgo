@@ -6,6 +6,7 @@ import struct
 
 from backend.core.sandbox_read import ReadBoundaryError
 from backend.core.sandbox_read_plan import open_planned_read
+from .native_symbols import MAX_SYMBOL_NAMES, MAX_SYMBOL_NAME_BYTES, MAX_SYMBOL_SCAN, elf_symbols, macho_symbols
 from .workspace_tools import _read_failure, _read_target
 
 RECORD_KIND = "gitgo.native_inventory.v1"
@@ -69,6 +70,16 @@ def _exports(data, coff, optional_size, directories):
     return exports, name_count, detail
 
 
+def _with_symbols(header, read, *args):
+    try:
+        symbols = read(*args)
+    except (struct.error, ValueError) as error:
+        return {**header, "status": "header_only",
+                "symbols": {"coverage": "unavailable", "detail": str(error)}}
+    return {**header, "status": "partial" if symbols["coverage"] == "prefix" else "observed",
+            "symbols": symbols}
+
+
 def _inventory(data):
     magic = data[:4]
     if data.startswith(b"MZ"):
@@ -102,8 +113,10 @@ def _inventory(data):
         bits, minimum = (32, 52) if data[4] == 1 else (64, 64)
         if len(data) < minimum:
             return {"format": "ELF", "status": "invalid_header"}
-        machine = int.from_bytes(data[18:20], "little" if data[5] == 1 else "big")
-        return {"format": "ELF", "status": "header_only", "header_offset": 0, "bits": bits, "machine": machine}
+        endian = "<" if data[5] == 1 else ">"
+        machine = struct.unpack_from(endian + "H", data, 18)[0]
+        header = {"format": "ELF", "header_offset": 0, "bits": bits, "machine": machine}
+        return _with_symbols(header, elf_symbols, data, bits, endian)
     mach_headers = {
         b"\xfe\xed\xfa\xce": (28, "big"), b"\xce\xfa\xed\xfe": (28, "little"),
         b"\xfe\xed\xfa\xcf": (32, "big"), b"\xcf\xfa\xed\xfe": (32, "little"),
@@ -112,8 +125,9 @@ def _inventory(data):
         size, byteorder = mach_headers[magic]
         if len(data) < size:
             return {"format": "Mach-O", "status": "invalid_header"}
-        return {"format": "Mach-O", "status": "header_only", "header_offset": 0,
-                "bits": 32 if size == 28 else 64, "machine": int.from_bytes(data[4:8], byteorder)}
+        header = {"format": "Mach-O", "header_offset": 0, "bits": 32 if size == 28 else 64,
+                  "machine": int.from_bytes(data[4:8], byteorder)}
+        return _with_symbols(header, macho_symbols, data, size, "<" if byteorder == "little" else ">")
     return {"format": "unrecognized", "status": "unsupported_format"}
 
 
@@ -137,12 +151,17 @@ def inspect_native(args):
         return _read_failure("READ_ACCESS_DENIED", label, detail=str(exc))
     except OSError as exc:
         return _read_failure("READ_ERROR", label, detail=str(exc))
+    inventory = _inventory(data)
+    options = {"named_exports_limit": _MAX_EXPORTS, "name_bytes_limit": _MAX_NAME}
+    scope = "Recognized headers and PE named exports. No code or behavior observations."
+    if "symbols" in inventory:
+        options = {"symbol_method": 1, "scan_limit": MAX_SYMBOL_SCAN, "name_limit": MAX_SYMBOL_NAMES,
+                   "name_bytes_limit": MAX_SYMBOL_NAME_BYTES}
+        scope = "Defined external names in the selected symbol table. Runtime exports and behavior are outside this observation."
     return {"kind": RECORD_KIND, "engine": ENGINE,
             "target": {"path": label, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data),
                        "object_sha256": hashlib.sha256(object_key).hexdigest()},
-            "options": {"named_exports_limit": _MAX_EXPORTS, "name_bytes_limit": _MAX_NAME},
-            "scope": "Recognized headers and PE named exports. No code or behavior observations.",
-            "inventory": _inventory(data)}
+            "options": options, "scope": scope, "inventory": inventory}
 
 
 def model_inventory(_args, result):
@@ -152,5 +171,10 @@ def model_inventory(_args, result):
     preview = {key: value for key, value in inventory.items() if key != "named_exports"}
     if "named_exports" in inventory:
         preview["export_preview"] = inventory["named_exports"][:5]
+    if "symbols" in preview:
+        symbols = preview["symbols"]
+        preview["symbols"] = {key: value for key, value in symbols.items() if key != "defined_external"}
+        if "defined_external" in symbols:
+            preview["symbols"]["name_preview"] = symbols["defined_external"][:5]
     return {**result, "inventory": preview,
             "observation_basis": "File bytes acquired during this call. Reinspect after a possible change."}
