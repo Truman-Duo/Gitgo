@@ -9,7 +9,7 @@ import {displayWidth} from "../theme/typography.js";
 import instances from "../../vendor/ink/src/core/instances.js";
 import {cellAt} from "../../vendor/ink/src/core/screen.js";
 
-async function renderMarkdown(content: string, width: number, dimColor = false, streaming = false, raw = false): Promise<string> {
+async function renderMarkdown(content: string, width: number, dimColor = false, streaming = false, raw = false, inspect?: (ink: any) => void): Promise<string> {
   const stdin: any = new PassThrough(); stdin.isTTY = true; stdin.setRawMode = () => stdin;
   stdin.ref = () => stdin; stdin.unref = () => stdin;
   const stdout: any = new PassThrough(); stdout.isTTY = false; stdout.columns = width; stdout.rows = 80;
@@ -21,13 +21,15 @@ async function renderMarkdown(content: string, width: number, dimColor = false, 
     <Box width={width}><Component content={content} width={width} dimColor={dimColor}/></Box>,
     {stdin, stdout, stderr, patchConsole: false, exitOnCtrlC: false},
   );
-  await new Promise(resolve => setTimeout(resolve, 20));
-  const screen = (instances.get(stdout) as any).frontFrame.screen;
-  const frame = Array.from({length: screen.height}, (_, y) =>
-    Array.from({length: screen.width}, (_, x) => cellAt(screen, x, y)?.char ?? " ").join("").trimEnd(),
-  ).join("\n");
-  root.unmount(); root.cleanup(); stdin.destroy(); stdout.destroy(); stderr.destroy();
-  return raw ? output : frame;
+  try {
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const screen = (instances.get(stdout) as any).frontFrame.screen;
+    inspect?.(instances.get(stdout));
+    const frame = Array.from({length: screen.height}, (_, y) =>
+      Array.from({length: screen.width}, (_, x) => cellAt(screen, x, y)?.char ?? " ").join("").trimEnd(),
+    ).join("\n");
+    return raw ? output : frame;
+  } finally { root.unmount(); root.cleanup(); stdin.destroy(); stdout.destroy(); stderr.destroy(); }
 }
 
 // Inspect emitted terminal foregrounds, rather than asserting component props
@@ -66,6 +68,90 @@ const chineseTable = [
 ].join("\n");
 
 describe("terminal markdown tables", () => {
+  test("separates logical rows rather than wrapped lines", async () => {
+    const output = await renderMarkdown(chineseTable, 18);
+    expect(output.split("\n").filter(line => line.startsWith("├"))).toHaveLength(3);
+    const groups = output.split(/\n├[^\n]*\n/);
+    expect(groups[1]).toContain("型号");
+    const rowKey = (group: string) => group.split("\n").filter(line => line.startsWith("│")).map(line => line.split("│")[1]!.trim()).join("");
+    expect(rowKey(groups[2]!)).toBe("总高度");
+    expect(rowKey(groups[3]!)).toBe("兼容性");
+    expect(groups[1]!.split("\n").length).toBeGreaterThan(1);
+  });
+
+  test("retains nested cell styles and link destinations in actual Ink cells", async () => {
+    const previous = chalk.level;
+    chalk.level = 3;
+    try {
+      for (const streaming of [false, true]) {
+        const source = "| Key | Value |\n|---|---|\n| Row | **BOLD *ITALIC*** `CODE` [LINK](https://e.test) ~~GONE~~ |";
+        const output = await renderMarkdown(source, 80, false, streaming, true, ink => {
+          const screen = ink.frontFrame.screen;
+          const cells: {char: string; codes: string}[] = [];
+          for (let y = 0; y < screen.height; y++) for (let x = 0; x < screen.width; x++) {
+            const cell = cellAt(screen, x, y)!;
+            cells.push({char: cell.char, codes: ink.stylePool.get(cell.styleId).map((s: any) => s.code).join("")});
+          }
+          const text = cells.map(cell => cell.char).join("");
+          for (const [word, codes] of [["BOLD", [1]], ["ITALIC", [1, 3]], ["LINK", [4]], ["GONE", [9]]] as const) {
+            const offset = text.indexOf(word);
+            expect(offset).toBeGreaterThanOrEqual(0);
+            for (const code of codes) expect(cells[offset]!.codes).toContain(`\x1b[${code}m`);
+          }
+        });
+        expect(foregroundAt(output, "CODE")).toBe("203,168,127");
+        expect(stripAnsi(output)).toContain("https://e.test");
+      }
+    } finally { chalk.level = previous; }
+  });
+
+  test("preserves GFM literals and complete graphemes across narrow styled cells", async () => {
+    const source = "| Key | Value |\n|---|---|\n| A | **é👩‍💻中文** `a\\|b` \\*literal\\* |\n| B | [target](https://e.test/path) |";
+    for (const width of [8, 18, 40]) {
+      const output = await renderMarkdown(source, width);
+      const cells = output.split("\n").filter(line => line.startsWith("│")).map(line => line.split("│").at(-2)!.trim()).join("");
+      expect(cells).toContain("é👩‍💻中文");
+      expect(cells).toContain("*literal*");
+      expect(cells).toContain("https://e.test/path");
+      expect(output).not.toContain("�");
+      for (const line of output.split("\n")) expect(displayWidth(line)).toBeLessThanOrEqual(width);
+    }
+  });
+
+  test("matches completed frames as one mounted stream grows, completes, resets and resizes", async () => {
+    const stdin: any = new PassThrough(); stdin.isTTY = true; stdin.setRawMode = () => stdin;
+    stdin.ref = () => stdin; stdin.unref = () => stdin;
+    const stdout: any = new PassThrough(); stdout.isTTY = true; stdout.columns = 48; stdout.rows = 120;
+    const stderr: any = new PassThrough(); stdout.on("data", () => {});
+    const source = "Intro\n\n| Key | Value |\n|---|---|\n| One | **bold** `a\\|b` |\n| Two | [link](https://e.test) 中文👩‍💻 |\n\nAfter";
+    const draw = (content: string, width: number, complete = false) => <Box width={width}>{complete
+      ? <MarkdownText content={content} width={width}/>
+      : <StreamingMarkdownText content={content} width={width}/>}</Box>;
+    const root = renderSync(draw("", 48), {stdin, stdout, stderr, patchConsole: false, exitOnCtrlC: false});
+    try {
+      const states = Array.from({length: Math.ceil(source.length / 11)}, (_, index) => ({content: source.slice(0, (index + 1) * 11), width: 48}));
+      states.push(...[18, 8, 70, 48].map(width => ({content: source, width})), {content: "Replacement\n\n" + chineseTable, width: 48});
+      for (const {content, width} of states) {
+        stdout.columns = width; stdout.emit("resize");
+        root.rerender(draw(content, width));
+        await new Promise(resolve => setTimeout(resolve, 20));
+        const screen = (instances.get(stdout) as any).frontFrame.screen;
+        const frame = Array.from({length: screen.height}, (_, y) =>
+          Array.from({length: screen.width}, (_, x) => cellAt(screen, x, y)?.char ?? " ").join("").trimEnd(),
+        ).join("\n");
+        expect(frame).toBe(await renderMarkdown(content, width));
+      }
+      stdout.columns = 48; stdout.emit("resize");
+      root.rerender(draw(source, 48, true));
+      await new Promise(resolve => setTimeout(resolve, 20));
+      const screen = (instances.get(stdout) as any).frontFrame.screen;
+      const frame = Array.from({length: screen.height}, (_, y) =>
+        Array.from({length: screen.width}, (_, x) => cellAt(screen, x, y)?.char ?? " ").join("").trimEnd(),
+      ).join("\n");
+      expect(frame).toBe(await renderMarkdown(source, 48));
+    } finally { root.unmount(); root.cleanup(); stdin.destroy(); stdout.destroy(); stderr.destroy(); }
+  });
+
   test("uses the chat emphasis color for inline code in completed and streaming messages", async () => {
     const previous = chalk.level;
     chalk.level = 3;
