@@ -1,15 +1,15 @@
-import React from "react";
+import React, {createRef} from "react";
 import { describe, expect, test } from "bun:test";
 import { PassThrough } from "node:stream";
 import stripAnsi from "strip-ansi";
 import chalk from "chalk";
-import { Box, renderSync } from "@anthropic/ink";
+import { Box, ScrollBox, renderSync, type ScrollBoxHandle } from "@anthropic/ink";
 import { MarkdownText, StreamingMarkdownText } from "./MarkdownText.js";
 import {displayWidth} from "../theme/typography.js";
 import instances from "../../vendor/ink/src/core/instances.js";
 import {cellAt} from "../../vendor/ink/src/core/screen.js";
 
-async function renderMarkdown(content: string, width: number, dimColor = false, streaming = false, raw = false, inspect?: (ink: any) => void): Promise<string> {
+async function renderMarkdown(content: string, width: number, dimColor = false, streaming = false, raw = false, inspect?: (ink: any) => void, background = false): Promise<string> {
   const stdin: any = new PassThrough(); stdin.isTTY = true; stdin.setRawMode = () => stdin;
   stdin.ref = () => stdin; stdin.unref = () => stdin;
   const stdout: any = new PassThrough(); stdout.isTTY = false; stdout.columns = width; stdout.rows = 80;
@@ -18,7 +18,7 @@ async function renderMarkdown(content: string, width: number, dimColor = false, 
   stdout.on("data", (chunk: Buffer) => { output += chunk.toString("utf8"); });
   const Component = streaming ? StreamingMarkdownText : MarkdownText;
   const root = renderSync(
-    <Box width={width}><Component content={content} width={width} dimColor={dimColor}/></Box>,
+    <Box width={width} backgroundColor={background ? "#123456" : undefined}><Component content={content} width={width} dimColor={dimColor}/></Box>,
     {stdin, stdout, stderr, patchConsole: false, exitOnCtrlC: false},
   );
   try {
@@ -68,6 +68,49 @@ const chineseTable = [
 ].join("\n");
 
 describe("terminal markdown tables", () => {
+  test("table cells and rules inherit the surrounding message background", async () => {
+    const previous = chalk.level;
+    chalk.level = 3;
+    try {
+      await renderMarkdown("| Key | Value |\n|---|---|\n| **R** | `CODE` |", 32, false, false, false, ink => {
+        const screen = ink.frontFrame.screen;
+        for (let y = 0; y < screen.height; y++) for (let x = 0; x < 32; x++) {
+          const cell = cellAt(screen, x, y)!;
+          const codes = ink.stylePool.get(cell.styleId).map((s: any) => s.code).join("");
+          expect(codes).toContain("\x1b[48;2;18;52;86m");
+        }
+      }, true);
+    } finally {chalk.level = previous;}
+  });
+
+  test("prewrapped styled rows remain complete when clipped and scrolled by the outer viewport", async () => {
+    const source = "| Key | Value |\n|---|---|\n" + Array.from({length: 12}, (_, i) =>
+      `| **R${i}** | \`a\tb\` 中文👩‍💻 |`).join("\n");
+    const expected = (await renderMarkdown(source, 32)).split("\n");
+    const stdin: any = new PassThrough(); stdin.isTTY = true; stdin.setRawMode = () => stdin;
+    stdin.ref = () => stdin; stdin.unref = () => stdin;
+    const stdout: any = new PassThrough(); stdout.isTTY = true; stdout.columns = 32; stdout.rows = 6;
+    const stderr: any = new PassThrough(); stdout.on("data", () => {});
+    const scroll = createRef<ScrollBoxHandle>();
+    const root = renderSync(<Box width={32} height={6}><ScrollBox ref={scroll} flexDirection="column">
+      <MarkdownText content={source} width={32}/>
+    </ScrollBox></Box>, {stdin, stdout, stderr, patchConsole: false, exitOnCtrlC: false});
+    const settle = () => new Promise(resolve => setTimeout(resolve, 40));
+    try {
+      await settle();
+      for (const offset of [0, 3, expected.length - 6, 0]) {
+        scroll.current!.scrollTo(offset);
+        await settle();
+        const screen = (instances.get(stdout) as any).frontFrame.screen;
+        const actual = Array.from({length: 6}, (_, y) => Array.from({length: screen.width}, (_, x) =>
+          cellAt(screen, x, y)?.char ?? " ").join("").trimEnd());
+        expect(actual).toEqual(expected.slice(offset, offset + 6));
+      }
+      expect(expected.some(line => line.includes("a    b"))).toBe(true);
+      for (const line of expected) expect(displayWidth(line)).toBe(32);
+    } finally {root.unmount(); root.cleanup(); stdin.destroy(); stdout.destroy(); stderr.destroy();}
+  });
+
   test("separates logical rows rather than wrapped lines", async () => {
     const output = await renderMarkdown(chineseTable, 18);
     expect(output.split("\n").filter(line => line.startsWith("├"))).toHaveLength(3);

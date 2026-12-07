@@ -13,7 +13,11 @@ export type TableCell = {text: string; spans: CellSpan[]};
 /** Keep the same GFM inline semantics as Inline, including readable link targets. */
 export function tableCell(cell: any): TableCell {
   const spans: CellSpan[] = [];
-  const append = (text: string, style: CellStyle) => { if (text) spans.push({text, style}); };
+  const append = (text: string, style: CellStyle) => {
+    // Materialize the typography helper's four-cell tabs before handing the
+    // prewrapped grid to Ink, whose raw output otherwise uses eight-cell stops.
+    if (text) spans.push({text: text.replace(/\t/g, "    "), style});
+  };
   function visit(tokens: any[], style: CellStyle) {
     for (const token of tokens) {
       const nested = token.tokens || [];

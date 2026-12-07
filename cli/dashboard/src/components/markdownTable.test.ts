@@ -19,3 +19,9 @@ test("GFM escaped pipes, codespans and raw HTML keep inline semantics", () => {
   expect(cell.text).toBe("a|b <br> *literal*");
   expect(wrapTableCell(cell, 2).map(line => line.spans.map(span => span.text).join("")).join("")).toBe(cell.text);
 });
+
+test("literal tabs occupy the same four cells during layout and output", () => {
+  const cell = tableCell({tokens: [{type: "codespan", text: "a\tb"}]});
+  expect(cell.text).toBe("a    b");
+  expect(wrapTableCell(cell, 4).map(line => line.width)).toEqual([4, 2]);
+});
