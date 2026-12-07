@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./assets/brand/generated/gitgo-128.png" width="88" alt="Gitgo">
+  <img src="./assets/brand/readme/gitgo-logo.png" width="88" alt="Gitgo">
 </p>
 
 <h1 align="center">Gitgo</h1>
