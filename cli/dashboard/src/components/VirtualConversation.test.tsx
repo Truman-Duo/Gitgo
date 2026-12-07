@@ -91,7 +91,7 @@ test("conversation mounts a moving message window instead of the full history", 
   }
 });
 
-test("virtualized width reflow preserves a semantic mid-history anchor", async () => {
+for (const table of [false, true]) test(`virtualized width reflow preserves a semantic mid-history anchor (${table ? "table" : "prose"})`, async () => {
   const stdin: any = new PassThrough(); stdin.isTTY = true; stdin.setRawMode = () => stdin;
   stdin.ref = () => stdin; stdin.unref = () => stdin;
   const stdout: any = new PassThrough(); stdout.isTTY = true; stdout.columns = 100; stdout.rows = 18;
@@ -99,7 +99,9 @@ test("virtualized width reflow preserves a semantic mid-history anchor", async (
   const scrollRef = createRef<ScrollBoxHandle>();
   const messages: ChatMessage[] = Array.from({length: 180}, (_, index) => ({
     role: "assistant",
-    content: `REFLOW_ANCHOR_${index} ${"wrapping content ".repeat(5)}`,
+    content: `REFLOW_ANCHOR_${index} ${"wrapping content ".repeat(5)}` + (table
+      ? "\n\n| Key | Rule | Result |\n|---|---|---|\n| **A** | 使用 `actualEnd` 中文 | [evidence](https://e.test) |\n| **B** | 保持原定结束 | é👩‍💻 |"
+      : ""),
     timestamp: `2026-09-15T00:00:${String(index).padStart(2, "0")}Z`,
     message_id: `reflow-${index}`,
   }));

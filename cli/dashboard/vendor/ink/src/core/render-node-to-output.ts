@@ -492,7 +492,12 @@ function renderNodeToOutput(
       // style re-application — output.write() parses ANSI directly into cells.
       const text = node.attributes['rawText'] as string
       if (text) {
-        output.write(x, y, text)
+        // Raw rows still belong to their surrounding message/overlay. Use
+        // the same inherited background as ink-text; explicit ANSI backgrounds
+        // inside the rows remain authoritative and restore this color on reset.
+        output.write(x, y, inheritedBackgroundColor
+          ? applyTextStyles(text, { backgroundColor: inheritedBackgroundColor })
+          : text)
       }
     } else if (node.nodeName === 'ink-text') {
       const segments = squashTextNodesToSegments(
