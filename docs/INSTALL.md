@@ -1,6 +1,20 @@
 # 安装与启动
 
-## Windows 预览包
+## 当前公开预览
+
+[Alpha 3.2.1 发布页](https://github.com/Truman-Duo/Gitgo/releases/tag/v1.0.0-alpha.3.2.1)提供安装包、SHA-256 校验文件和各平台的切换说明。下载后按对应校验文件核对安装包。
+
+| 平台 | 安装方式 |
+| --- | --- |
+| Windows x64 | 运行 Setup 安装器，或使用发布页的 Portable 单文件。Setup 可选择复用现有配置或使用独立配置。 |
+| macOS 26 ARM64 | 解压对应归档，按发布页说明运行 `install.sh`。 |
+| Linux x86_64 与 ARM64 | 解压对应归档，按发布页说明运行 `install.sh`。 |
+
+从旧版切换时先退出 Gitgo，再按发布页的步骤操作。Alpha 3.2.1 默认保留配置。需要清理配置、凭据或项目元数据时，见[退出与卸载](#退出与卸载)。
+
+首次启动后在 `/config` 设置模型服务商和模型。原生执行与受保护 Git 的平台前提见[原生沙箱要求](NATIVE_SANDBOX.md)。
+
+## Alpha 3.1 Windows 受管 ZIP（历史说明）
 
 从 [Alpha 3.1 Release](https://github.com/Truman-Duo/Gitgo/releases/tag/v1.0.0-alpha.3.1) 下载 Windows x64 ZIP 和对应校验文件，核对 SHA256 后完整解压。不要单独复制主 EXE 或覆盖旧安装。Alpha 3 不能通过旧版 `/update` 直接升级到 3.1；本次使用独立管理安装，保留旧安装及数据备份。在解压目录打开 PowerShell，指定尚不存在的安装和命令目录，例如：
 
@@ -41,7 +55,7 @@ run_dashboard_native.bat
 
 ## 平台范围
 
-Alpha 3.1 的原生发行目标为 Windows x64、macOS 26 ARM64、Linux x86_64 和 Linux aarch64；各目标须分别完成最终包检查。macOS 通用执行沙箱和受保护 Git 后端尚未实现，相关操作明确拒绝。当前与历史验收边界见 [已知限制](KNOWN_ISSUES.md)。
+安装包覆盖的目标见[当前公开预览](#当前公开预览)。各平台的原生工具与受保护 Git 能力按其实际支持范围使用。平台前提和历史验收见[原生沙箱](NATIVE_SANDBOX.md)与[已知限制](KNOWN_ISSUES.md)。
 
 采用新启动器的 macOS 管理安装会在 Gitgo 正常退出后应用已确认的更新。安装结束后用同一个启动命令重新打开 Gitgo。签名、包完整性和新版启动检查仍会执行，启动检查失败时恢复旧版。其他仍持有安装使用权的实例会阻止替换。要从要求重启 macOS 的旧启动器切换到这一流程，请先手动安装一次包含新启动器的完整发行包。
 
