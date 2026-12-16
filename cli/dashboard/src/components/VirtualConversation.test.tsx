@@ -4,6 +4,7 @@ import {PassThrough} from "node:stream";
 import {Box, Text, ScrollBox, renderSync, useTerminalSize, useVirtualScroll} from "@anthropic/ink";
 import type {ScrollBoxHandle} from "@anthropic/ink";
 import instances from "../../vendor/ink/src/core/instances.js";
+import {cellAt} from "../../vendor/ink/src/core/screen.js";
 import type {ChatMessage} from "../types.js";
 import {VirtualConversation} from "./VirtualConversation.js";
 
@@ -136,6 +137,77 @@ for (const table of [false, true]) test(`virtualized width reflow preserves a se
     expect(scrollRef.current?.isSticky()).toBe(false);
   } finally {
     root.unmount(); root.cleanup(); stdin.destroy(); stdout.destroy(); stderr.destroy();
+  }
+});
+
+test("reading a table during streaming and repeated resize preserves visible rows on return", async () => {
+  const stdin: any = Object.assign(new PassThrough(), {isTTY: true, setRawMode() {}, ref() {}, unref() {}});
+  const stdout: any = Object.assign(new PassThrough(), {isTTY: true, columns: 100, rows: 18});
+  const stderr: any = new PassThrough();
+  stdout.resume();
+  stderr.resume();
+  const scroll = createRef<ScrollBoxHandle>();
+  const message = (index: number): ChatMessage => ({
+    role: "assistant", timestamp: "now", message_id: `table-${index}`,
+    content: [
+      "| ID | Rule | Result |", "|---|---|---|",
+      `| **A${index}** | 使用 \`actualEnd\` 中文 | [evidence](https://e.test) |`,
+      `| **B${index}** | 保持原定结束 | é👩‍💻 |`,
+    ].join("\n"),
+  });
+  const history = Array.from({length: 180}, (_, index) => message(index));
+  const reply = message(180);
+  function Fixture({length = 0, complete = false}) {
+    const {columns, rows} = useTerminalSize();
+    const streaming = length ? {
+      text: reply.content.slice(0, length), reasoning: "", visibility: "public" as const, tools: [], notices: [],
+      timestamp: "2026-12-16T00:00:00Z",
+    } : null;
+    return <Box flexDirection="column" width="100%" height={rows}>
+      <VirtualConversation messages={complete ? [...history, {...reply, status: "completed"}] : history}
+        streaming={streaming} contentWidth={columns - 4} scrollRef={scroll}/>
+    </Box>;
+  }
+  const root = renderSync(<Fixture/>, {stdin, stdout, stderr, patchConsole: false, exitOnCtrlC: false});
+  const visible = async () => {
+    await new Promise(resolve => setTimeout(resolve, 120));
+    const screen = (instances.get(stdout) as any).frontFrame.screen;
+    return Array.from({length: screen.height}, (_, y) => {
+      const line = Array.from({length: screen.width}, (_, x) => cellAt(screen, x, y)?.char ?? " ").join("");
+      return line.match(/[AB]\d+/)?.[0] ?? "";
+    });
+  };
+  try {
+    await visible();
+    scroll.current!.scrollTo(360);
+    const before = await visible();
+    const middle = before.filter(Boolean)[2];
+    expect(middle).toBeDefined();
+    for (const length of [30, 80, reply.content.length]) {
+      root.rerender(<Fixture length={length}/>);
+      expect(await visible()).toEqual(before);
+    }
+    root.rerender(<Fixture complete/>);
+    expect(await visible()).toEqual(before);
+    for (let cycle = 0; cycle < 3; cycle++) {
+      for (const [columns, rows] of [[56, 18], [56, 12], [100, 18]]) {
+        Object.assign(stdout, {columns, rows});
+        stdout.emit("resize");
+        const frame = await visible();
+        expect(frame).toContain(middle);
+        expect(scroll.current!.isSticky()).toBe(false);
+        if (columns === 100) expect(frame).toEqual(before);
+      }
+    }
+    scroll.current!.scrollToBottom();
+    expect(await visible()).toContain("B180");
+    expect(scroll.current!.isSticky()).toBe(true);
+  } finally {
+    root.unmount();
+    root.cleanup();
+    stdin.destroy();
+    stdout.destroy();
+    stderr.destroy();
   }
 });
 
