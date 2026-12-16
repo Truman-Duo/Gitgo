@@ -5,5 +5,7 @@ export function reflowOffset(offset: number, previousRows: number, nextRows: num
   if (offset <= 0) return offset; // Preserve whitespace before the block too.
   const before = Math.max(1, previousRows);
   const after = Math.max(1, nextRows);
-  return Math.min(Math.ceil(after) - 1, Math.floor(Math.min(offset, before - 1) * after / before));
+  // Flooring in both directions loses a row on each narrow/wide cycle.
+  const projected = Math.min(offset, before - 1) * after / before;
+  return Math.min(Math.ceil(after) - 1, Math.round(projected));
 }

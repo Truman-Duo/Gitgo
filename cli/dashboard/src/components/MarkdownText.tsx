@@ -1,9 +1,11 @@
 import React, {useContext, useMemo, useRef} from "react";
-import {Ansi, Box, Text as InkText, type TextProps} from "@anthropic/ink";
+import {Ansi, Box, RawAnsi, Text as InkText, type TextProps} from "@anthropic/ink";
 import {marked} from "marked";
+import tableChalk from "chalk";
 import {highlightCode} from "../theme/syntax.js";
-import {colors, displayWidth, padEndWidth, wrap} from "../theme/index.js";
+import {colors, displayWidth} from "../theme/index.js";
 import {VirtualContent} from "./VirtualContent.js";
+import {tableCell, wrapTableCell, type TableCell} from "./markdownTable.js";
 
 type Props = {content: string; width: number; dimColor?: boolean};
 
@@ -97,18 +99,22 @@ function Table({token, width}: {token: any; width: number}) {
 }
 
 function TableGrid({token, width}: {token: any; width: number}) {
+  const foreground = useContext(MarkdownForeground);
+  const body = tableChalk.hex(foreground);
+  const muted = tableChalk.hex(colors.chat.reasoningFg);
   const header = token.header || [];
   const rows = token.rows || [];
   const columns = Math.max(1, header.length, ...rows.map((row: any[]) => row.length));
-  const matrix = [header, ...rows];
+  const matrix: TableCell[][] = [header, ...rows].map((row: any[]) =>
+    Array.from({length: columns}, (_, column) => tableCell(row[column])));
   const minimum = 2; // one complete CJK/emoji grapheme must fit
   const padding = width >= columns * 5 + 1 ? 1 : 0;
   const frameWidth = columns * (1 + padding * 2) + 1;
   const available = Math.max(columns * minimum, Math.floor(width) - frameWidth);
-  const widths = Array.from({length: columns}, (_, column) => Math.max(
-    minimum,
-    Math.min(40, Math.max(...matrix.map((row: any[]) => displayWidth(plain(row[column])) || 0))),
+  const weights = Array.from({length: columns}, (_, column) => Math.max(
+    1, ...matrix.map(row => displayWidth(row[column]!.text)),
   ));
+  const widths = weights.map(weight => Math.max(minimum, Math.min(40, weight)));
   while (widths.reduce((sum, value) => sum + value, 0) > available) {
     const widest = widths.reduce((best, value, index) => value > widths[best]! ? index : best, 0);
     if (widths[widest]! <= minimum) break;
@@ -118,10 +124,6 @@ function TableGrid({token, width}: {token: any; width: number}) {
   // the shortest cell contents. Distribute spare cells by the columns'
   // natural demand so a label column stays compact while prose columns grow.
   let spare = Math.max(0, available - widths.reduce((sum, value) => sum + value, 0));
-  const weights = Array.from({length: columns}, (_, column) => Math.max(
-    1,
-    ...matrix.map((row: any[]) => displayWidth(plain(row[column])) || 0),
-  ));
   const totalWeight = weights.reduce((sum, value) => sum + value, 0);
   if (spare > 0) {
     const grants = weights.map(weight => Math.floor(spare * weight / totalWeight));
@@ -132,30 +134,41 @@ function TableGrid({token, width}: {token: any; width: number}) {
       spare -= 1;
     }
   }
-  const lines = (cells: any[]) => {
+  const lines = (cells: TableCell[], heading = false) => {
     const wrapped = Array.from({length: columns}, (_, column) =>
-      wrap(plain(cells[column]), widths[column]!),
+      wrapTableCell(cells[column]!, widths[column]!),
     );
     const height = Math.max(1, ...wrapped.map(cell => cell.length));
-    return Array.from({length: height}, (_, lineIndex) => "│" + wrapped.map((cell, column) => {
-      const value = cell[lineIndex] || "";
-      const spare = Math.max(0, widths[column]! - displayWidth(value));
+    const base = heading ? body.bold : body;
+    return Array.from({length: height}, (_, lineIndex) => base("│") + wrapped.map((cell, column) => {
+      const value = cell[lineIndex];
+      const spare = Math.max(0, widths[column]! - (value?.width || 0));
       const align = token.align?.[column];
       const left = align === "right" ? spare : align === "center" ? Math.floor(spare / 2) : 0;
-      return " ".repeat(padding + left) + padEndWidth(value, widths[column]! - left) + " ".repeat(padding);
-    }).join("│") + "│");
+      const content = (value?.spans || []).map(({text, style}) => {
+        let paint = style.code ? tableChalk.hex(colors.chat.emphasis) : body;
+        if (heading || style.bold) paint = paint.bold;
+        if (style.italic) paint = paint.italic;
+        if (style.strikethrough) paint = paint.strikethrough;
+        if (style.underline) paint = paint.underline;
+        return paint(text);
+      }).join("");
+      return base(" ".repeat(padding + left)) + content
+        + base(" ".repeat(padding + spare - left) + "│");
+    }).join(""));
   };
-  const rule = (left: string, middle: string, right: string) => left
-    + widths.map(value => "─".repeat(value + padding * 2)).join(middle) + right;
-  return <Box flexDirection="column">
-    <Text dimColor>{rule("┌", "┬", "┐")}</Text>
-    {header.length ? lines(header).map((line, index) => <Text key={`h${index}`} bold>{line}</Text>) : null}
-    {header.length ? <Text dimColor>{rule("├", "┼", "┤")}</Text> : null}
-    {rows.flatMap((row: any[], rowIndex: number) => lines(row).map((line, lineIndex) =>
-      <Text key={`${rowIndex}:${lineIndex}`}>{line}</Text>,
-    ))}
-    <Text dimColor>{rule("└", "┴", "┘")}</Text>
-  </Box>;
+  const rule = (left: string, middle: string, right: string) => muted(left
+    + widths.map(value => "─".repeat(value + padding * 2)).join(middle) + right);
+  const rendered = [rule("┌", "┬", "┐")];
+  if (header.length) rendered.push(...lines(matrix[0]!, true), rule("├", "┼", "┤"));
+  matrix.slice(1).forEach((row, index) => {
+    if (index) rendered.push(rule("├", "┼", "┤"));
+    rendered.push(...lines(row));
+  });
+  rendered.push(rule("└", "┴", "┘"));
+  // Reuse Ink's existing leaf for terminal-ready rows. The cell layout already
+  // fixes every row's width; rebuilding a React/Yoga tree per span repeats it.
+  return <RawAnsi lines={rendered} width={widths.reduce((sum, value) => sum + value, frameWidth)}/>;
 }
 
 function Blocks({tokens, width, dimColor}: {tokens: any[]; width: number; dimColor?: boolean}) {
@@ -190,14 +203,16 @@ function Blocks({tokens, width, dimColor}: {tokens: any[]; width: number; dimCol
   })}</>;
 }
 
-export function MarkdownText({content, width, dimColor}: Props) {
+// Stable streaming prefixes keep their layout until content, width or tone changes.
+// Context updates (including the existing viewport) still reach descendants.
+export const MarkdownText = React.memo(function MarkdownText({content, width, dimColor}: Props) {
   const tokens = useMemo(() => largePlainText(content) ? null : lex(content), [content]);
   return <MarkdownForeground.Provider value={dimColor ? colors.chat.reasoningFg : colors.chat.assistantFg}>
     <Box flexDirection="column" width={Math.max(8, width)}>{tokens
       ? <Blocks tokens={tokens} width={width} dimColor={dimColor}/>
       : <PlainLines content={content.replace(/\r?\n$/, "")} width={width} dimColor={dimColor}/>}</Box>
   </MarkdownForeground.Provider>;
-}
+});
 
 /** Reparse only the growing final top-level block during token streaming. */
 export function StreamingMarkdownText({content, width, dimColor}: Props) {
