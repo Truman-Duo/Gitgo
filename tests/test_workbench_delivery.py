@@ -1,4 +1,5 @@
 from copy import deepcopy
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +18,7 @@ from backend.core.loop.tool_outcome_runtime import ToolOutcomeRuntime
 from backend.core.loop.tool_pipeline import ToolPipeline
 from backend.core.loop.tools import ToolRegistry
 from backend.core.storage import StorageRuntime
+from backend.core.tools.native_inventory import ENGINE, RECORD_KIND
 
 
 @pytest.fixture
@@ -63,6 +65,67 @@ def _delivery(process):
     return DeliveryRuntime(process, process.session, LoopGuard(), None, emit=lambda _: None,
         apply_mailbox=lambda: None, pause_blocked=lambda *_: None, capture_recovery=lambda _: None,
         increment_nudge=increment, nudge_count=lambda p, key: p._nudge_counters.get(key, 0))
+
+
+@pytest.mark.parametrize("coverage, declared", [("complete", 2), ("prefix", 3)])
+def test_native_export_claim_checks_require_a_historical_complete_inventory(workbench, coverage, declared):
+    process, _, call = workbench
+    storage = process.bound_storage
+    response = {"kind": RECORD_KIND, "engine": ENGINE, "target": {"path": "fixture.dll", "size": 1024}, "inventory": {
+        "format": "PE", "status": "observed" if coverage == "complete" else "partial",
+        "export_coverage": coverage, "named_export_count": declared, "named_exports": [
+            {"name": "one"}, {"name": "two"}]}}
+    locator = storage.put_tool_result(json.dumps(response), process_id=process.process_id,
+                                      task_id=process.active_task_id, tool_name="inspect_native")["locator"]
+    sheet = call("create_sheet", title="Native evidence")
+    sheet = call("import_result", sheet_id=sheet["sheet_id"], expected_revision=sheet["revision"],
+                 cell_id="inventory", locator=locator)
+    total = call("aggregate", sheet_id=sheet["sheet_id"], expected_revision=sheet["revision"],
+                 cell_id="total", source_cell_id="inventory", selector="/inventory/named_exports", reducer="count")
+    assert total["result"]["value"] == 2
+    assert total["applicability"]["native_exports"] == {
+        "coverage": coverage, "observed_count": 2, "declared_count": declared}
+    current = _candidate("Named exports: 2")
+    assert call("check_delivery", scope="Named exports", result_ref=total["result_ref"], candidate=current)["status"] == "stale"
+    assert not HostCompletionEvaluator.evaluate(process, current).allowed
+
+    historic = "Named exports (historical snapshot)"
+    correct = _candidate(f"{historic}: 2")
+    wrong = _candidate(f"{historic}: 1")
+    for candidate, expected in [(correct, "match"), (wrong, "contradiction")]:
+        check = call("check_delivery", scope="Named exports", result_ref=total["result_ref"],
+                     candidate=candidate, basis="historical")
+        assert check["status"] == (expected if coverage == "complete" else "insufficient")
+    assert HostCompletionEvaluator.evaluate(process, correct).allowed == (coverage == "complete")
+
+    # Old computation records can reuse a native source directly by locator.
+    derived = {"kind": "gitgo.workbench.python.v1", "snapshot_state": "recorded",
+               "inputs": {"exports": {"locator": locator, "basis": "historical", "redacted": False}},
+               "outputs": {"counts": [2]}}
+    derived_locator = storage.put_tool_result(json.dumps(derived), process_id=process.process_id,
+                                              task_id=process.active_task_id, tool_name="workbench_compute")["locator"]
+    sheet = call("import_result", sheet_id=sheet["sheet_id"], expected_revision=total["revision"],
+                 cell_id="derived", locator=derived_locator)
+    assert sheet["applicability"]["native_exports"] == total["applicability"]["native_exports"]
+
+    target = call("aggregate", sheet_id=sheet["sheet_id"], expected_revision=sheet["revision"],
+                  cell_id="target-fields", source_cell_id="inventory", selector="/target", reducer="key_count")
+    forwarded = _aggregate(call, target, "target-total", "sum", source_result=target["result_ref"])
+    candidate = _candidate("Target fields (historical snapshot): 2")
+    assert call("check_delivery", scope="Target fields", result_ref=forwarded["result_ref"],
+                candidate=candidate, basis="historical")["status"] == "match"
+
+    derived["inputs"] = {"target": {"locator": locator, "selector": "/target",
+                                    "basis": "historical", "redacted": False}}
+    derived_locator = storage.put_tool_result(json.dumps(derived), process_id=process.process_id,
+                                              task_id=process.active_task_id, tool_name="workbench_compute")["locator"]
+    sheet = call("import_result", sheet_id=sheet["sheet_id"], expected_revision=forwarded["revision"],
+                 cell_id="derived-target", locator=derived_locator)
+    computed = call("aggregate", sheet_id=sheet["sheet_id"], expected_revision=sheet["revision"],
+                    cell_id="derived-target-total", source_cell_id="derived-target",
+                    selector="/outputs/counts", reducer="sum")
+    assert call("check_delivery", scope="Target fields", result_ref=computed["result_ref"],
+                candidate=candidate, basis="historical")["status"] == "match"
 
 
 def test_pinned_set_reuse_across_sheets_and_visible_delivery_repair(workbench):

@@ -36,7 +36,9 @@ class WorkbenchComputeRuntime(WorkspaceCandidateRuntime):
                 parsed = parse_json(snapshot)
                 value = encode_json(pointer(parsed, selector))
                 evidence = {"locator": locator, "selector": selector, "sha256": text_digest(value),
-                            "redacted": redacted, "applicability": sources.assess_record(parsed)}
+                            "redacted": redacted,
+                            "applicability": sources.assess_record(parsed, selector=selector, locator=locator,
+                                                                    owner_process_id=self.owner[0])}
             values[name], provenance[name] = value, {**evidence, "basis": entry.get("basis", "current")}
         if len(encode_json(values).encode("utf-8")) > MAX_INPUT_BYTES:
             raise ValueError("Combined workbench inputs exceed 120000 bytes")

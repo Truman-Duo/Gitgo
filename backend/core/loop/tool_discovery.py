@@ -19,7 +19,7 @@ ESSENTIAL = ('capability_status', 'request_user_decision', 'complete_task', 'rea
              'run_test', 'declare_task_contract', 'report_progress')
 GROUPS = {
     'files': ('Inspect and change workspace files and documents.',
-              'read_file list_files search_text document_open document_create edit_file write_file delete_file apply_patch'),
+              'read_file list_files search_text document_open inspect_native document_create edit_file write_file delete_file apply_patch'),
     'web': ('Search and read external web evidence.', 'web_search web_fetch'),
     'context': ('Retrieve project context, artifacts, dependency and lesson evidence.',
                 'scan status recall_grep recall_semantic recall_rag assemble_context return_context context_open context_search dependency_query artifact_read tool_result_open decompose_task contract_detect_drift contract_get_impact contract_get_changed_symbols lesson_search lesson_list lesson_checker privacy_scan code_dossier decision_evidence'),

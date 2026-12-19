@@ -413,14 +413,16 @@ def save_harvest_signal_records(self: KnowledgePort, records: list[dict], *, cre
     return changed
 
 
-def load_harvest_signal_records(self, *, with_version: bool = False) -> list[dict]:
+def load_harvest_signal_records(self, *, with_version: bool = False, signal_id: str | None = None) -> list[dict]:
     self._ensure_open()
+    condition = "signal_id LIKE 'hs_%'" if signal_id is None else "signal_id=? AND signal_id LIKE 'hs_%'"
+    parameters = (self.paths.project_id,) if signal_id is None else (self.paths.project_id, signal_id)
     with self._state_lock:
         rows = self._state.execute(
-            """SELECT payload_ref FROM governance_signals
-               WHERE project_id=? AND signal_id LIKE 'hs_%'
+            f"""SELECT payload_ref FROM governance_signals
+               WHERE project_id=? AND {condition}
                ORDER BY created_at, signal_id""",
-            (self.paths.project_id,),
+            parameters,
         ).fetchall()
     result = []
     for row in rows:
