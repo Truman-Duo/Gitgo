@@ -63,6 +63,17 @@ def reader_python_roots(prefix, handler, target, *, executable=None):
     extensions = prefix / 'DLLs'
     if extensions.is_dir():
         selected.append(checked(extensions))
+    conda_bin = prefix / 'Library' / 'bin'
+    if (prefix / 'conda-meta').is_dir() and conda_bin.is_dir():
+        # Conda supplies _ctypes (native reads) and _sqlite3 (registration)
+        # with separate DLLs. The loader needs access to the directory itself.
+        checked(conda_bin.parent)
+        checked(conda_bin)
+        dependencies = [conda_bin / name for name in ('ffi.dll', 'sqlite3.dll')]
+        linked = [checked(path) for path in dependencies if path.is_file()]
+        if linked:
+            selected.extend(linked)
+            shallow.append(conda_bin)
     modules = _DOCUMENT_MODULES.get(Path(target).suffix.lower(), ()) if handler == 'document_open' else ()
     for name in modules:
         spec = find_spec(name)

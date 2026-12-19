@@ -82,6 +82,21 @@ def request(fixture):
         'resource': 'capability://read_file', 'purpose': 'Read this note'}, {tool.name: tool}, str(root))
 
 
+@pytest.mark.parametrize('automatic', [True, False])
+def test_only_host_generated_permission_purpose_is_translatable(fixture, automatic):
+    from backend.core.loop.permission_broker import automatic_permission_request
+    process, tool, root, args, _ = fixture
+    purpose = 'use read_file to continue the current task'
+    if automatic:
+        automatic_permission_request(process, tool, args, str(root))
+    else:
+        create_permission_request(process, {'tool_name': tool.name, 'arguments': args, 'purpose': purpose,
+            'purpose_template': 'use_tool'}, {tool.name: tool}, str(root))
+    decision = process.pending_decision
+    assert decision['display_context'].get('purpose_template') == ('use_tool' if automatic else None)
+    assert decision['permission_request']['purpose'] == purpose
+
+
 def approve(fixture, scope='allow_once'):
     process, _, _, _, _ = fixture
     request(fixture)

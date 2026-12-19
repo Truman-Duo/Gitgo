@@ -39,7 +39,12 @@ for(const verbose of [false,true])test(`full App scrolling survives empty-to-hyd
   // Initial history now opens at the latest reply. Read back to its start
   // before exercising the original down/up reversal through real wheel input.
   const initial=viewport(),rewind=Math.ceil((initial.scrollHeight-initial.scrollViewportHeight)/3)+1;
-  stdin.write('\x1b[<64;40;9M'.repeat(rewind));await wait(180);
+  stdin.write('\x1b[<64;40;9M'.repeat(rewind));
+  // Ink drains this full-history wheel burst across multiple rendered frames.
+  const rewindDeadline = performance.now() + 1500;
+  while (viewport().renderedScrollTop >= 2 && performance.now() < rewindDeadline) {
+    await wait(16);
+  }
   expect(viewport().renderedScrollTop).toBeLessThan(2);
   let previous=performance.now();pulse=setInterval(()=>{const now=performance.now();gaps.push(now-previous);previous=now;},10);
   for(let i=0;i<50;i++){stdin.write("\x1b[<65;40;9M");await wait(5);}

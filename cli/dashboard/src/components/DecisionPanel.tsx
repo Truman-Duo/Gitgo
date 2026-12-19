@@ -65,7 +65,7 @@ export function DecisionPanel({
           {q.recommendation?<Text dimColor>{t({en:"Suggestion: ",zh:"建议："})}{q.recommendation}</Text>:null}
         </Box>) : !answered ? <Text bold>
           {decision.round_position ? `${decision.round_position} · ` : ""}
-          {manual ? t({en:"Run the next work unit?",zh:"执行下一步工作？"}) : decision.question}
+          {decision.question}
         </Text> : null}
         {!answered && !independentGroup && decision.questions &&
         decision.questions.length > 1 &&
@@ -120,7 +120,7 @@ export function DecisionPanel({
                 marginBottom={1}
               >
                 <SelectionText selected={selected} variant="block">
-                  {index + 1}. {active && index<9 && applicationBindings.label("decision.option"+(index+1))!==String(index+1) ? "["+applicationBindings.label("decision.option"+(index+1))+"] " : ""}{manual ? index === 0 ? t({en:"Run once",zh:"执行这一步"}) : t({en:"Skip this invocation",zh:"跳过本次调用"}) : option.label}
+                  {index + 1}. {active && index<9 && applicationBindings.label("decision.option"+(index+1))!==String(index+1) ? "["+applicationBindings.label("decision.option"+(index+1))+"] " : ""}{option.label}
                   {option.recommended ? t({en:" · recommended",zh:" · 建议"}) : ""}
                 </SelectionText>
                 {manual ? null : permission ? (

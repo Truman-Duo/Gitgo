@@ -143,6 +143,8 @@ def propose(process, change, catalog):
         before = "No active rules" if original.get("status") in {"disabled", "deleted"} else lines(original)
         visible_rules = [rule for rule in candidate["rules"]
             if candidate["allow_only"] is None or rule["tool"] in candidate["allow_only"]]
+        named_read = any(rule["tool"] == "read_file" and "path" in rule.get("arguments", {})
+                         for rule in visible_rules)
         sample_rule = next((rule for rule in visible_rules if rule.get("arguments")),
                            visible_rules[0] if visible_rules else None)
         example = ({"tool": sample_rule["tool"], "arguments": sample_rule.get("arguments") or None} if sample_rule else None)
@@ -150,6 +152,13 @@ def propose(process, change, catalog):
         if example:
             match = json.dumps(example["arguments"], ensure_ascii=False) if example["arguments"] else "(any arguments)"
             question += f'\nExample matching one rule: {example["tool"]} {match}'
+            if named_read:
+                question += ("\nA path rule for read_file covers only this tool with the exact path spelling and other "
+                             "listed values. Other tools and other spellings for the same file follow their own permissions. "
+                             "Apply the displayed scope?")
+            elif example["arguments"]:
+                question += ("\nThis rule matches calls to the named tool when every listed argument has the exact value shown. "
+                             "Other calls follow their own rules and permissions.")
         if not_mounted:
             question += ("\nUnavailable on the current process: " + ", ".join(not_mounted)
                 + ". These rules apply if the tool is mounted in the selected task scope.")
@@ -160,7 +169,7 @@ def propose(process, change, catalog):
             "options": [labels, cancel], "allow_free_form": False}, display_template="task_execution_policy",
             display_context={"task_id": process.active_task_id, "revision": previous["revision"],
                 "parameters": candidate, "previous_parameters": original,
-                "not_mounted_tools": not_mounted, "match_example": example})
+                "not_mounted_tools": not_mounted, "match_example": example, "has_named_read_rule": named_read})
         return {"status": "awaiting_user", "decision_id": decision["decision_id"], "changed": False}
 
 

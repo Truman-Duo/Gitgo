@@ -155,7 +155,9 @@ class ToolBatchRuntime:
         result.diagnostics["details"]["approval_before_policy_denial"] = facts
         payload = json.loads(result.formatted)
         payload["message"] = ("The user approved this queued invocation. The current task execution policy "
-                              "then denied it before it started.")
+                              "then denied it before it started. Keep the current rules in effect and continue "
+                              "any permitted work. If the user asks about changes, an effective ask rule requests "
+                              "per-call approval. Removing a rule leaves the remaining policy in control.")
         payload["error_info"]["message"] = payload["message"]
         payload["error_info"]["details"] = result.diagnostics["details"]
         result.diagnostics["error_info"] = payload["error_info"]

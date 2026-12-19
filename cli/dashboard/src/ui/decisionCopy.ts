@@ -5,6 +5,18 @@ type TextField = "label" | "description" | "principle" | "immediate_effect" | "d
 type Fields = Partial<Record<TextField, Copy>>;
 type Translate = (copy: Copy) => string;
 
+const permissionReasons: Record<string, Copy> = {
+  task_rule: {en:"The current task execution rules require approval for this call.",zh:"当前任务的执行规则要求对本次调用作出授权决定。"},
+  file_read: {en:"This tool requires approval for the displayed file read.",zh:"该工具读取所示文件需要你的授权。"},
+  resource_scope: {en:"The target is outside the current project scope and requires explicit approval.",zh:"所示目标超出当前项目范围，需要你的明确授权。"},
+  tool_contract: {en:"The tool contract requires approval for the displayed operation.",zh:"该工具要求你对所示操作作出授权决定。"},
+  explicit_request: {en:"Gitgo is asking for your approval for the displayed operation.",zh:"Gitgo 请求你授权所示操作。"},
+};
+const genericPermissionReason: Copy = {
+  en:"This operation requires your explicit approval for the displayed tool, resource and scope.",
+  zh:"此操作需要你对所示工具、资源和访问范围作出明确授权。",
+};
+
 /** Runtime explicitly identifies its fixed templates. A legacy permission
  * contract has a typed request plus its complete known action set. Other
  * ordinary model/user text and unknown evidence remain verbatim. This projection
@@ -24,6 +36,16 @@ export function projectRuntimeDecision(source: PendingDecision, t: Translate): P
     for (const field of Object.keys(fields) as TextField[]) result[field] = t(fields[field]!);
     return result;
   });
+  // The Host's manual decision predates display_template. Recognize its full
+  // fixed contract so historical questions and custom option labels survive.
+  if (source.kind === "manual_execution" && !source.display_template && source.question === "Run the next work unit?"
+    && source.options.length === 2
+    && source.options.some(option => option.action === "run_once" && option.label === "Run once")
+    && source.options.some(option => option.action === "skip" && option.label === "Skip")) {
+    return {...source, question:t({en:"Run the next work unit?",zh:"执行下一步工作？"}), options:options({
+      run_once:{label:{en:"Run once",zh:"执行这一步"}}, skip:{label:{en:"Skip this invocation",zh:"跳过本次调用"}},
+    })};
+  }
   if (source.display_template === "task_execution_policy" && source.display_context?.parameters) {
     const summarize = (policy: any) => {
       if (!policy || policy.status === "disabled" || policy.status === "deleted") return t({en:"No active rules",zh:"没有生效规则"});
@@ -42,11 +64,19 @@ export function projectRuntimeDecision(source: PendingDecision, t: Translate): P
       : `${example.tool} ${t({en:"(any arguments)",zh:"（任意参数）"})}`;
     const unavailable = (source.display_context.not_mounted_tools as string[] | undefined)?.join(", ");
     const exampleLine = match ? t({en:`\nMatching example · ${match}`,zh:`\n匹配示例 · ${match}`}) : "";
+    const namedRead = source.display_context.has_named_read_rule ?? (example?.tool === "read_file" && typeof example.arguments?.path === "string");
+    const matchScope = namedRead ? t({
+      en:"\nA path rule for read_file covers only this tool with the exact path spelling and other listed values. Other tools and other spellings for the same file follow their own permissions. Apply the displayed scope?",
+      zh:"\n这条文件路径规则只匹配 read_file，路径写法和列出的其他参数值都须相同。通过其他工具或用另一种路径写法读取同一文件时，仍按各自的权限处理。是否接受所示范围？",
+    }) : example?.arguments && Object.keys(example.arguments).length ? t({
+      en:"\nThis rule matches calls to the named tool when every listed argument has the exact value shown. Other calls follow their own rules and permissions.",
+      zh:"\n调用所示工具时，列出的每个参数值都相同就匹配这条规则。其他调用按各自的规则和权限处理。",
+    }) : "";
     const availabilityLine = unavailable ? t({
       en:`\nUnavailable on the current process · ${unavailable}. Applies if mounted in the selected task scope.`,
       zh:`\n当前进程未挂载 · ${unavailable}。在所选任务范围内挂载后适用。`,
     }) : "";
-    const preview = next + exampleLine + availabilityLine;
+    const preview = next + exampleLine + matchScope + availabilityLine;
     return {...source, question:t({en:`Apply these execution rules?\n\nCurrent\n${before}\n\nProposed\n${preview}`,
       zh:`是否应用这组执行规则？\n\n当前\n${before}\n\n拟生效\n${preview}`}),
       why_user_must_decide:t({en:"Confirm how your request applies to these tools.",zh:"确认对话里的要求如何落实到这些工具。"}),
@@ -55,14 +85,23 @@ export function projectRuntimeDecision(source: PendingDecision, t: Translate): P
   if ((source.display_template === "permission" || legacyPermission) && source.permission_request) {
     const permission = source.permission_request;
     const tool = permission.tool_name || "", target = permission.resource || "", effect = permission.effect || "";
+    const originalPurpose = permission.purpose || "";
+    const context = source.display_context;
+    let purpose = originalPurpose;
+    if (context?.purpose_template === "use_tool") {
+      purpose = t({en:originalPurpose, zh:`使用 ${tool} 继续当前任务`});
+    } else if (context?.purpose_template === "web_search" && typeof context.purpose_query === "string") {
+      purpose = t({en:originalPurpose, zh:`在公开网络中搜索“${context.purpose_query}”以继续当前任务`});
+    } else if (context?.purpose_template === "publish_changes") {
+      purpose = t({en:originalPurpose, zh:"将选定的子任务更改发布到你的项目"});
+    }
     const pinned = permission.approval_scope === "exact_read_object_and_arguments";
+    const reason = permission.task_approval ? "task_rule"
+      : String(source.display_context?.approval_reason ?? (source.display_context?.read_approval ? "file_read" : ""));
     return {...source,
-      question: t({en:`Allow Gitgo to ${permission.purpose || ""}?`,zh:`是否允许 Gitgo ${permission.purpose || ""}？`}),
-      why_user_must_decide: legacyPermission
-        ? t({en:"This operation requires your explicit approval for the displayed tool, resource and scope.",zh:"此操作需要你对所示工具、资源和访问范围作出明确授权。"})
-        : source.display_context?.read_approval
-        ? t({en:"This tool requires approval for the displayed file read.",zh:"该工具读取所示文件需要你的授权。"})
-        : t({en:"This operation reaches beyond the Agent's current project scope. Gitgo cannot expand that scope without your explicit approval.",zh:"此操作超出 Agent 当前项目范围，Gitgo 需要你的明确授权才能扩大访问范围。"}),
+      permission_request: purpose === originalPurpose ? permission : {...permission, purpose},
+      question: t({en:`Allow Gitgo to ${purpose}?`,zh:`是否允许 Gitgo ${purpose}？`}),
+      why_user_must_decide: t(Object.hasOwn(permissionReasons, reason) ? permissionReasons[reason]! : genericPermissionReason),
       options: options({
         allow_once: {
           label:{en:"Allow once",zh:"仅允许一次"},

@@ -6,6 +6,66 @@ import instances from "../../vendor/ink/src/core/instances.js";
 import {cellAt} from "../../vendor/ink/src/core/screen.js";
 import {DecisionSummary,formatRecordedAnswer} from "./DecisionSummary.js";
 import {LanguageContext} from "../ui/PageFrame.js";
+import {projectRuntimeDecision} from "../ui/decisionCopy.js";
+import type {PendingDecision} from "../types.js";
+
+function option(label:string,action?:string) {
+  return {label,action,principle:"",immediate_effect:"",downstream_effect:"",risks:"",reversibility:"",recommended:false};
+}
+
+function manualDecision(): PendingDecision {
+  return {task_id:"t",process_id:"p",decision_id:"manual",kind:"manual_execution",question:"Run the next work unit?",
+    why_user_must_decide:"Manual advancement",allow_free_form:false,
+    options:[option("Run once","run_once"),option("Skip","skip")]};
+}
+
+test.each(["zh","en"] as const)("%s transcript summaries preserve all four decision types", async language => {
+  const manual = manualDecision();
+  const cards = [
+    {decision:{...manual,decision_id:"business",kind:"clarification",question:"Which team?",
+      options:[option("设计组")]}, answer:"Choose option 1: 设计组", question:"Which team?", reply:"设计组"},
+    {decision:manual, answer:"Choose option 2: Skip", question:language==="zh" ? "执行下一步工作？" : "Run the next work unit?",
+      reply:language==="zh" ? "跳过本次调用" : "Skip this invocation"},
+    {decision:{...manual,decision_id:"policy",kind:"execution_policy",display_template:"task_execution_policy",
+      display_context:{parameters:{allow_only:null,rules:[]}},options:[option("Apply rules","apply")]},
+      answer:"Choose option 1: Apply rules", question:language==="zh" ? "是否应用这组执行规则？" : "Apply these execution rules?",
+      reply:language==="zh" ? "应用规则" : "Apply rules"},
+    {decision:{...manual,decision_id:"permission",kind:"permission",display_template:"permission",
+      permission_request:{purpose:"Review notes"},options:[option("Deny","deny")]},
+      answer:"Choose option 1: Deny", question:language==="zh" ? "是否允许 Gitgo Review notes？" : "Allow Gitgo to Review notes?",
+      reply:language==="zh" ? "拒绝" : "Deny"},
+  ];
+  const stdin:any=Object.assign(new PassThrough(),{isTTY:false});
+  const stdout:any=Object.assign(new PassThrough(),{isTTY:false,columns:60,rows:24});stdout.on("data",()=>{});
+  const root=renderSync(<LanguageContext.Provider value={language}><Box flexDirection="column" width={60}>
+    {cards.map(({decision,answer})=><DecisionSummary key={decision.decision_id} decision={decision} answer={answer}/>)}
+  </Box></LanguageContext.Provider>,{stdin,stdout,stderr:stdout,patchConsole:false,exitOnCtrlC:false});
+  try {
+    await new Promise(resolve=>setTimeout(resolve,60));
+    const text=(node:any):string=>node.nodeValue ?? (node.childNodes ?? []).map(text).join("");
+    const ink:any=instances.get(stdout);
+    const rendered=text(ink.rootNode);
+    for (const {question,reply} of cards) {
+      expect(rendered).toContain(question);
+      expect(rendered).toContain(` › ${reply}`);
+    }
+  } finally {root.unmount();root.cleanup();stdin.destroy();stdout.destroy();}
+});
+
+test("manual summaries keep original answer binding, free replies, and unrecognized historical text",()=>{
+  const source=manualDecision();
+  source.options.reverse();
+  const shown=projectRuntimeDecision(source,copy=>copy.zh);
+  expect(shown.decision_id).toBe(source.decision_id);
+  expect(shown.options.map(option=>option.action)).toEqual(["skip","run_once"]);
+  expect(formatRecordedAnswer("Choose option 2: Run once",source,shown)).toBe("执行这一步");
+  expect(formatRecordedAnswer("Choose option 2: Skip",source,shown)).toBe("Choose option 2: Skip");
+  expect(formatRecordedAnswer("保留我的选择",source,shown)).toBe("保留我的选择");
+  for (const old of [{...source,question:"Original custom question"},{...source,display_template:"future"},
+    {...source,options:[option("用户的标签","skip"),source.options[1]!]}]) {
+    expect(projectRuntimeDecision(old,copy=>copy.zh)).toBe(old);
+  }
+});
 
 test("structured multi-question replies preserve every recorded user value",()=>{
   const reply=JSON.stringify({answers:{first:"Original 中文",second:"More input\nNEXT LINE"}});
