@@ -8,7 +8,8 @@ import type { UseTextInputReturn } from "../../hooks/useTextInput.js";
 import type { FooterConfig } from "../CommandBar.js";
 import type {Copy} from "../../ui/pageContract.js";
 
-export type ConfigTabId = "general" | "providers" | "keybindings";
+export type SettingsSection = "display" | "work";
+export type ConfigTabId = SettingsSection | "providers" | "keybindings";
 
 /** Navigation + coordination callbacks the shell hands to each tab. */
 export type ShellControls = {
@@ -17,6 +18,7 @@ export type ShellControls = {
   tabPrev: () => void;
   tabNext: () => void;
   leaveContent: () => void;
+  focusContent?: () => void;
 };
 
 /** Sub-tab / fullscreen state a tab reports up to the shell (for the tab bar). */
@@ -35,6 +37,7 @@ export type ConfigTabProps = {
   report: (r: TabReport) => void;
   shell: ShellControls;
   contentFocused: boolean;
+  section?: SettingsSection;
   initialSetting?: string;
   onSettingSaved?: (key: string) => Promise<string | void>;
 };

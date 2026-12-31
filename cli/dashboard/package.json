@@ -1,6 +1,6 @@
 {
   "name": "gitgo-dashboard",
-  "version": "1.0.0-alpha.3.2.1",
+  "version": "1.0.0-alpha.3.3",
   "module": "index.ts",
   "type": "module",
   "private": true,
@@ -24,6 +24,7 @@
   },
   "dependencies": {
     "@alcalzone/ansi-tokenize": "^0.3.0",
+    "@cto.af/linebreak": "5.0.0",
     "@resvg/resvg-wasm": "2.6.2",
     "auto-bind": "^5.0.1",
     "bidi-js": "^1.0.3",

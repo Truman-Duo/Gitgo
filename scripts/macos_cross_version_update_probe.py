@@ -210,10 +210,12 @@ def check_update_observation(before, after, result, expected):
 
 def ui(args, artifacts):
     from backend.core.update.deferred import boot_session
+    from backend.core.update.version import Version
     from backend.core.update.installation import open_managed
     reader = terminal_reader(args.terminal_reader)
     boot = boot_session()
     before = inspect_store(args.root)
+    legacy = Version.parse(before["current"]["version"]) < Version.parse("1.0.0-alpha.3.3")
     require(before["strategy"] == "immediate", "This test needs the already-fixed macOS quit updater")
     config_path = Path(os.environ["GITGO_CONFIG_PATH"])
     config_before = config_path.read_bytes() if config_path.exists() else None
@@ -262,7 +264,7 @@ def ui(args, artifacts):
         deadline = time.monotonic() + 90
         while True:
             text = screen.text()
-            if "Providers" in text and "General" in text:
+            if "Providers" in text and ("General" in text or not legacy):
                 send("\x1b")
                 screen.forget_history()
             if "Type / for commands" in screen.text():
@@ -274,7 +276,7 @@ def ui(args, artifacts):
         send("/")
         wait_for("/archive", after=start)
         prefix = "/"
-        for letter in "update":
+        for letter in ("update" if legacy else "version"):
             start = len(output)
             send(letter)
             prefix += letter
@@ -282,7 +284,7 @@ def ui(args, artifacts):
         require(not termios.tcgetattr(master)[0] & termios.ICRNL, "PTY still translates Enter to newline")
         start = len(output)
         send("\r")
-        wait_for("Gitgo Software Update", after=start)
+        wait_for("Gitgo Software Update" if legacy else "Gitgo Version & updates", after=start)
         if args.action == "apply":
             wait_for("Downloaded and verified")
             reader.activate_menu_item(screen, "Review restart / update", send, pump)

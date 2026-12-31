@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from backend.core.loop.execution_contract import data_broker
 
-import difflib
 import hashlib
 import json
 import os
@@ -17,6 +16,7 @@ from typing import Any
 
 from backend.core.loop.agent_tool import AgentTool, ToolEffect
 from backend.core.prompt_templates import load_prompt
+from backend.core.text_diff import unified_diff
 from backend.core.unicode_safety import normalize_unicode_text, normalize_unicode_value
 
 
@@ -292,7 +292,7 @@ class ContextObjectStore:
                 base = self.resolve(
                     f"context:{item.logical_name}@sha256:{latest['digest']}"
                 )
-                diff = "\n".join(difflib.unified_diff(
+                diff = "\n".join(unified_diff(
                     base.content.splitlines(), item.content.splitlines(),
                     fromfile=base.digest, tofile=item.digest, lineterm="",
                 ))
@@ -520,8 +520,13 @@ def build_context_tools(process, workspace_path: str) -> dict[str, AgentTool]:
                 review_page = read_review_evidence(process, args)
                 if review_page is not None:
                     return review_page
+                # A locator identifies content. Only the scoped reviewer path
+                # above may read another process's retained result.
+                owner_id = getattr(process, "process_id", None)
+                if not isinstance(owner_id, str) or not owner_id.strip():
+                    raise PermissionError("Missing tool result owner")
                 return runtime_storage.read_tool_result(
-                    str(args.get("locator", "")),
+                    str(args.get("locator", "")), owner_process_id=owner_id,
                     offset=int(args.get("offset", 0) or 0),
                     max_chars=int(args.get("max_chars", 24000) or 24000),
                     json_pointer=str(args.get("json_pointer", "") or ""),

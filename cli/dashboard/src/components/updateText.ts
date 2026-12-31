@@ -4,7 +4,7 @@ export const updateChinese = {
   "↑/↓ browse · PgUp/PgDn page · Enter refresh · Esc close": "↑/↓ 浏览 · PgUp/PgDn 翻页 · Enter 刷新 · Esc 关闭",
   "←/→ choose · Enter save · Esc cancel": "←/→ 选择 · Enter 保存 · Esc 取消",
   "↑/↓ select · Enter open · Esc close": "↑/↓ 选择 · Enter 打开 · Esc 关闭",
-  "Gitgo Software Update": "Gitgo 软件更新",
+  "Gitgo Version & updates": "Gitgo 版本与更新",
   "Reading local update status…": "正在读取本地更新状态…",
   "Checking publisher-signed release metadata…": "正在检查发行方签名信息…",
   "Saving update settings…": "正在保存更新设置…",

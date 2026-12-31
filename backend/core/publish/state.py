@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 
 from backend.core.storage.runtime import read_existing_state_blob
@@ -11,6 +12,11 @@ from backend.core.storage.runtime import read_existing_state_blob
 NAMESPACE = "governance.publish.v1"
 MAX_BYTES = 4_000_000
 PAGE_BYTES = 512 * 1024
+
+
+def now() -> str:
+    """UTC timestamp shared by the Publish ledger and its runtime queue."""
+    return datetime.now(timezone.utc).isoformat()
 
 
 class PublishError(ValueError):

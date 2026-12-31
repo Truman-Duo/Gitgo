@@ -42,7 +42,7 @@ test("public progress belongs to the completed capsule and appears once on expan
   } finally {root.unmount(); root.cleanup(); stdin.destroy(); stdout.destroy(); stderr.destroy();}
 });
 
-test("failed round keeps its error and reads cleanup evidence through the existing trace client", async () => {
+test("cancelled round retains its receipt and cleanup evidence inside the existing trace disclosure", async () => {
   const stdin: any = new PassThrough(); stdin.isTTY = true; stdin.setRawMode = () => stdin;
   stdin.ref = () => stdin; stdin.unref = () => stdin;
   const stdout: any = new PassThrough(); stdout.isTTY = false; stdout.columns = 100; stdout.rows = 40;
@@ -66,18 +66,21 @@ test("failed round keeps its error and reads cleanup evidence through the existi
   }} as unknown as BackendClient;
   const root = renderSync(<Box width={100}><MessageRow msg={{
     role: "assistant", content: "[Error: cancelled]", timestamp: "now", kind: "error",
-    status: "cancelled", trace_id: "trace", process_id: "p",
+    status: "cancelled", duration_ms: 0, trace_id: "trace", process_id: "p",
   }} contentWidth={96} project="fixture" client={client} expanded/></Box>,
   {stdin, stdout, stderr: stderr as unknown as NodeJS.WriteStream, patchConsole: false, exitOnCtrlC: false});
   try {
     for(let attempt=0;attempt<100&&!stripAnsi(output).includes("Cleanup remains unknown");attempt++)await new Promise(resolve=>setTimeout(resolve,20));
     const plain = stripAnsi(output);
-    expect(plain).toContain("Failed");
+    expect(plain).toContain("Cancelled");
+    expect(plain).not.toContain("Cancelled · 0.00s");
+    expect(plain).not.toContain("Failed");
     expect(plain).toContain("[Error: cancelled]");
     expect(plain).toContain("read_file");
     expect(plain).toContain("Cleanup remains unknown");
     expect(plain).not.toContain("Completed");
-    expect(calls.map(call=>call.args.action)).toEqual(["summary","index","block"]);
+    expect(calls.slice(0,2).map(call=>call.args.action)).toEqual(["summary","index"]);
+    expect(calls.slice(2).map(call=>call.args.body_ref.first_seq).sort()).toEqual([1,2]);
     expect(calls[0].name).toBe("runtime.trace");
     expect(calls[0].args.trace_id).toBe("trace");
     expect(calls[0].args.process_id).toBe("p");

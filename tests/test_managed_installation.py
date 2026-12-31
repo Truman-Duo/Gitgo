@@ -295,6 +295,20 @@ def test_protection_does_not_treat_remote_paths_as_local_but_retains_local_ssh_k
     with pytest.raises(UpdateError): installation._local_repository_paths({"workspace": {"file_access": {"kind": "unknown", "path": "relative-local"}}})
 
 
+def _check_installer_home(home, root, stage):
+    # OS launch entries are expected in HOME. Gitgo's separate profile stays protected.
+    expected = set()
+    if (stage / "native-entry.json").is_file():
+        owner = json.loads((root / "native-entry/owner.json").read_text(encoding="utf-8"))
+        assert owner["state"] == "ready" and owner["entries"]
+        for entry in owner["entries"]:
+            path = Path(entry["path"])
+            assert path.is_relative_to(home / ("Applications" if sys.platform == "darwin" else ".local/share"))
+            expected.add(path)
+            expected.update(parent for parent in path.parents if parent != home and parent.is_relative_to(home))
+    assert set(home.rglob("*")) == expected
+
+
 @pytest.mark.skipif(not os.environ.get("GITGO_MANAGED_TEST_STAGE"), reason="Requires an explicitly built new managed-capable Unix package")
 def test_actual_frozen_managed_install_can_boot_without_source_or_python(tmp_path_factory):
     base = tmp_path_factory.resolve()
@@ -302,15 +316,17 @@ def test_actual_frozen_managed_install_can_boot_without_source_or_python(tmp_pat
     (protected / "sentinel").write_bytes(b"keep")
     root = base / "managed"
     bins = base / "commands"
+    home = base / "home"; home.mkdir(mode=0o700)
     profile = base / "profile"; profile.mkdir(mode=0o700)
     stage = Path(os.environ["GITGO_MANAGED_TEST_STAGE"]).resolve(strict=True)
-    env = {"PATH": "/usr/bin:/bin", "TMPDIR": str(base), "HOME": str(profile),
+    env = {"PATH": "/usr/bin:/bin", "TMPDIR": str(base), "HOME": str(home),
            "GITGO_CONFIG_PATH": str(profile / "config.json"), "GITGO_STATE_HOME": str(profile / "state"),
            "GITGO_LLM_CONFIG_PATH": str(profile / "providers.json"), "GITGO_LLM_SECRET_PATH": str(profile / "secrets.json")}
     result = subprocess.run(["/bin/bash", str(stage / "install.sh"), "--managed", "--no-path-update",
         "--install-root", str(root), "--bin-dir", str(bins)], capture_output=True, text=True, timeout=120, env=env)
     assert result.returncode == 0, result.stderr + result.stdout
     store = open_managed(root)
+    _check_installer_home(home, root, stage)
     assert not list(profile.iterdir())
     # Actual stable bootstrap -> actual installed Dashboard -> explicit version.
     result = subprocess.run([str(bins / "gitgo"), "--version"], capture_output=True, text=True, timeout=60, env=env)
@@ -364,6 +380,8 @@ def test_actual_frozen_managed_install_can_boot_without_source_or_python(tmp_pat
     finally: atomic_control(root / "control/registration.json", registration)
     assert store.recover().status == "idle"
 
+    _check_installer_home(home, root, stage)
+
     # Actual ordinary Host initialization also retains the installation lease.
     # Only local, read-only product/status operations; never a model request.
     host = subprocess.Popen([str(root / "active/internal/gitgo-host/gitgo-host")],
@@ -407,6 +425,7 @@ def test_actual_frozen_managed_install_can_boot_without_source_or_python(tmp_pat
 @pytest.mark.skipif(not os.environ.get("GITGO_MANAGED_TEST_STAGE"), reason="Requires an explicitly built new managed-capable Unix package")
 def test_actual_frozen_installer_preserves_modern_registered_projects_and_profile(tmp_path_factory):
     base = tmp_path_factory.resolve()
+    home = base / "home"; home.mkdir(mode=0o700)
     profile = base / "profile"; profile.mkdir(mode=0o700)
     work, release, trial = (base / name for name in ("work", "release", "trial"))
     for path in (work, release, trial):
@@ -417,7 +436,7 @@ def test_actual_frozen_installer_preserves_modern_registered_projects_and_profil
         for name, path in (("workspace", work), ("release", release), ("trial", trial))}}]}))
     config.chmod(0o600)
     before = config.read_bytes()
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(profile), "TMPDIR": str(base),
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "TMPDIR": str(base),
         "GITGO_CONFIG_PATH": str(config), "GITGO_STATE_HOME": str(profile / "state"),
         "GITGO_LLM_CONFIG_PATH": str(profile / "providers.json"), "GITGO_LLM_SECRET_PATH": str(profile / "secrets.json")}
     stage = Path(os.environ["GITGO_MANAGED_TEST_STAGE"]).resolve(strict=True)
@@ -432,9 +451,11 @@ def test_actual_frozen_installer_preserves_modern_registered_projects_and_profil
         "--install-root", str(root), "--bin-dir", str(bins)], capture_output=True, text=True, timeout=120, env=env)
     assert result.returncode == 0, result.stderr + result.stdout
     store = open_managed(root)
+    _check_installer_home(home, root, stage)
     assert all(str(path) in store.registration["protected_paths"] for path in (work, release, trial))
     result = subprocess.run([str(root / "active/gitgo"), "--runtime-diagnostics"], capture_output=True, text=True, timeout=60, env=env)
     assert result.returncode == 0, result.stderr
     assert config.read_bytes() == before
+    _check_installer_home(home, root, stage)
     assert sorted(path.name for path in profile.iterdir()) == ["config.json"]
     assert all((path / "sentinel").read_bytes() == b"existing project data" for path in (work, release, trial))

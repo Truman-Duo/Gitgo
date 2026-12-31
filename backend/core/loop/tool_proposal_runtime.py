@@ -19,7 +19,12 @@ class ToolProposalRuntime:
         # A tool boundary makes prior public text commentary, not an
         # uninterrupted deliverable. A subsequent answer must stand alone.
         clear_answer_fragments(process)
-        from .tool_context import required_tool_context, provide_tool_context
+        from .tool_context import required_tool_context, provide_tool_context, mixed_policy_proposal
+        from .task_execution_policy import misplaced_read_rule
+        if mixed_policy_proposal(tool_calls) or any(map(misplaced_read_rule, tool_calls)):
+            # Let the batch controller pair every call with its rejection.
+            # A sibling's detail lookup must not hide the failed proposal.
+            return DeliveryBoundary()
         required = required_tool_context(process, tool_calls, tools_dict)
         if required:
             provide_tool_context(process, tool_calls, required, self.emit)

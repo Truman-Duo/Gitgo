@@ -1,7 +1,24 @@
 """Logical read/edit round trips retain exact byte-version and uniqueness gates."""
 import hashlib
-from backend.core.tools.workspace_tools import read_file, project_file_mutation
+import pytest
+
+from backend.core.tools.workspace_tools import _text_diff, read_file, project_file_mutation
 from backend.core.tools.file_mutation import FileMutation
+
+
+@pytest.mark.parametrize("old_end", ["", "\n", "\r\n"])
+@pytest.mark.parametrize("new_end", ["", "\n", "\r\n"])
+def test_diff_keeps_both_records_when_the_last_line_lacks_a_terminator(old_end, new_end):
+    marker = "\n\\ No newline at end of file\n"
+    assert _text_diff("counter.ts", "before" + old_end, "after" + new_end) == (
+        "--- a/counter.ts\n+++ b/counter.ts\n@@ -1 +1 @@\n"
+        "-before" + (old_end or marker) + "+after" + (new_end or marker))
+
+
+def test_diff_emits_one_marker_for_shared_unterminated_context():
+    patch = _text_diff("counter.ts", "--index;\nkeep();", "++index;\nkeep();")
+    assert patch.endswith("\n---index;\n+++index;\n keep();\n\\ No newline at end of file\n")
+    assert _text_diff("counter.ts", "keep();", "keep();") == ""
 
 
 def test_read_content_can_be_used_as_crlf_edit_anchor_without_touching_file(tmp_path_factory):

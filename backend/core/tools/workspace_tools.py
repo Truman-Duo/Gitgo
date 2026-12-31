@@ -8,7 +8,6 @@ injected by the host and is intentionally absent from model-visible schemas.
 from __future__ import annotations
 
 import hashlib
-import difflib
 import json
 import os
 import re
@@ -18,6 +17,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from backend.core.storage.paths import memory_file_roots
+from backend.core.text_diff import LineDiff
 from .file_operations import metadata_mutation_error
 
 
@@ -32,6 +33,10 @@ class WorkspaceScopeError(PermissionError):
     """A pre-operation path selection escaped the Host-approved roots."""
 
 
+class MemoryFileScopeError(WorkspaceScopeError):
+    """Managed memory files require their own versioned model-read grant."""
+
+
 _DENIED_EXECUTABLES = {
     "curl", "wget", "ssh", "scp", "sftp", "ftp", "nc", "ncat", "telnet",
     "rm", "rmdir", "del", "erase", "format", "diskpart", "shutdown",
@@ -44,25 +49,39 @@ _DENIED_GIT_SUBCOMMANDS = {
 
 def _text_diff(path: str, before: str, after: str) -> str:
     """Return a bounded unified diff for the shared Trace/UI projection."""
-    rendered = "".join(difflib.unified_diff(
-        before.splitlines(keepends=True),
-        after.splitlines(keepends=True),
-        fromfile=f"a/{path}", tofile=f"b/{path}",
-    ))
-    if len(rendered) <= 100_000:
-        return rendered
-    return rendered[:100_000] + "\n[diff truncated by Host]\n"
+    return _edit_projection(path, before, after)[0]
+
+
+def _edit_projection(path: str, before: str, after: str) -> tuple[str, LineDiff]:
+    comparison = LineDiff.from_text(before, after)
+    records = comparison.records(f"a/{path}", f"b/{path}")
+    # difflib preserves a missing final newline on each side. Terminate the
+    # patch record itself so a following addition cannot join a removal.
+    rendered = "".join(record if record.endswith("\n") else record + "\n\\ No newline at end of file\n"
+                       for record in records)
+    if len(rendered) > 100_000:
+        rendered = rendered[:100_000] + "\n[diff truncated by Host]\n"
+    return rendered, comparison
 
 
 def file_read_ranges(args):
     if "ranges" not in args:
-        return [(max(0, int(args.get("offset", 0) or 0)),
-                 max(1, min(int(args.get("limit", 2000) or 2000), 5000)))]
+        offset, limit = args.get("offset", 0), args.get("limit", 2000)
+        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 5000:
+            raise ValueError("Use a nonnegative integer offset and an integer limit from 1 to 5000 lines.")
+        return [(offset, limit)]
     ranges = args["ranges"]
     if "offset" in args or "limit" in args:
-        raise ValueError("Use ranges by itself, or use offset and limit for a single window.")
+        raise ValueError(
+            'Use ranges by itself, or use offset and limit for a single window. '
+            'For a single window remove the ranges key entirely, even if empty. '
+            'For a default read send only {"path":"file.txt"} with the intended path.'
+        )
     if not isinstance(ranges, list) or not 1 <= len(ranges) <= 8:
-        raise ValueError("ranges must contain one to eight line windows.")
+        raise ValueError(
+            'ranges must contain one to eight line windows. '
+            'For a default read omit ranges and send only {"path":"file.txt"} with the intended path.'
+        )
     for item in ranges:
         if (not isinstance(item, dict) or set(item) != {"offset", "limit"}
                 or type(item["offset"]) is not int or item["offset"] < 0
@@ -90,6 +109,8 @@ def read_file(args: dict) -> dict:
         workspace, path, root, relative = _read_target(args)
     except FileNotFoundError:
         return _read_failure("FILE_NOT_FOUND", str(args.get("path", "")))
+    except MemoryFileScopeError as exc:
+        return _read_failure("READ_ACCESS_DENIED", str(args.get("path", "")), detail=str(exc))
     label = str(path.relative_to(workspace)).replace("\\", "/") if path.is_relative_to(workspace) else str(path)
     try:
         # Reading the workspace itself is a directory request. Validate that
@@ -178,7 +199,7 @@ def list_files(args: dict) -> dict:
     if not stat.S_ISDIR(mode):
         return _read_failure("NOT_A_DIRECTORY", _rel(workspace, root))
     from .workspace_search import search
-    return search(args, workspace, root, _IGNORED_DIRS, listing=True)
+    return search(args, workspace, root, _IGNORED_DIRS, listing=True, protected_roots=memory_file_roots(workspace).values())
 
 
 def search_text(args: dict) -> dict:
@@ -195,7 +216,7 @@ def search_text(args: dict) -> dict:
     except OSError as exc:
         return _read_failure("READ_ERROR", str(args.get("path", ".")), detail=str(exc))
     from .workspace_search import search
-    return search(args, workspace, root, _IGNORED_DIRS)
+    return search(args, workspace, root, _IGNORED_DIRS, protected_roots=memory_file_roots(workspace).values())
 
 
 def edit_file(args: dict) -> dict:
@@ -452,6 +473,20 @@ def exec_command(args: dict) -> dict:
     denial = _command_denial(argv, workspace)
     if denial:
         return {"error": "COMMAND_DENIED", "detail": denial, "argv": argv}
+    if "_git_inventory" in args:
+        # Bound by the native invocation. Do not run Git in the private copy:
+        # it has no index and could discover an unrelated ancestor checkout.
+        inventory = args["_git_inventory"]
+        def row(name):
+            if inventory["nul"]:
+                return name + "\0"
+            if any(ord(c) < 32 or c in '"\\\x7f' for c in name):
+                name = json.dumps(name, ensure_ascii=False)
+            return name + "\n"
+        stdout = "".join(row(name) for name in inventory["names"])
+        return {"argv": argv, "cwd": _rel(workspace, cwd), "stdout": stdout[:_MAX_OUTPUT],
+                "stderr": "", "exit_code": 0, "success": True, "truncated": len(stdout) > _MAX_OUTPUT,
+                "host_shortcut": "protected_git_inventory"}
     if len(argv) == 1 and argv[0].casefold() == "pwd":
         relative_cwd = _rel(workspace, cwd) or "."
         return {
@@ -738,6 +773,8 @@ def _read_target(args: dict) -> tuple[Path, Path, Path, str]:
     if ".." in requested.parts or (requested.anchor and not requested.is_absolute()):
         raise ReadBoundaryError("File path escapes the read boundary")
     path = requested if requested.is_absolute() else workspace / requested
+    if any(path.is_relative_to(domain) for domain in memory_file_roots(workspace).values()):
+        raise MemoryFileScopeError("Use experience_recall to read an approved memory file version.")
     roots = [workspace, *(Path(str(item)) for item in args.get("_allowed_roots", []))]
     for root in roots:
         if path.is_relative_to(root):

@@ -329,6 +329,10 @@ def test_event_backfilled_below_last_sequence_refuses_stale_publication(runtime,
     {"session_metadata": {"context_epoch": 1 << 63}},
     {"result": {"duration_ms": float("nan")}},
     {"result": {"duration_ms": float("inf")}},
+    {"result": {"duration_ms": float("-inf")}},
+    {"result": {"duration_ms": "NaN"}},
+    {"result": {"duration_ms": "1e1000"}},
+    {"result": {"duration_ms": "not-a-duration"}},
     {"result": {"metadata": {"task_tree_budget": {"used": {"provider_calls": 1 << 63}}}}},
     {"causation_id": "invalid-\ud800"},
     {"session_created_at": "invalid-\ud800"},
@@ -459,3 +463,10 @@ def test_sql_only_bytes_participate_in_existing_write_budget(runtime, monkeypatc
     monkeypatch.setattr(runtime, "_write_blob_file", forbidden)
     with pytest.raises(StorageBlocked, match="global_sqlite_write_rate_exceeded"):
         runtime.save_agent_checkpoint(checkpoint(task_id="", causation_id="x" * (32 * 1024)))
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), "nan", "not-a-duration"])
+def test_legacy_invalid_duration_stays_unavailable_on_read(value):
+    from backend.core.storage.support import outcome_duration_fields
+
+    assert outcome_duration_fields({"duration_ms": value}) == {}

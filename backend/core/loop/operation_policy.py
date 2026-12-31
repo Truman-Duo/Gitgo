@@ -101,3 +101,8 @@ def is_observation_effect(effect: ToolEffect | str) -> bool:
 def is_effectful_mutation(effect: ToolEffect | str) -> bool:
     """Whether an operation changes workspace, process, or external state."""
     return not is_observation_effect(effect)
+
+
+def is_task_action(tool_name: str, effect: ToolEffect | str) -> bool:
+    """Whether an effect can count as work performed for the task deliverable."""
+    return tool_name != "experience_nominate" and is_effectful_mutation(effect)

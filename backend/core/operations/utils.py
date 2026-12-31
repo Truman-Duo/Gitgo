@@ -1,25 +1,14 @@
 """工具函数 — 哈希 / 二进制检测 / glob 匹配 / 序列化"""
 from __future__ import annotations
 
-import hashlib
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from backend.adapters import FileAdapter, LocalFileAdapter
+from backend.adapters.file_adapter import _hash_file as _hash_file
 
 from .models import CommitInfo, FileEntry
-
-
-def _hash_file(filepath: str | Path) -> str:
-    h = hashlib.sha256()
-    with open(filepath, "rb") as f:
-        while True:
-            chunk = f.read(8192 * 1024)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def _is_binary(filepath: str | Path) -> bool:
@@ -82,17 +71,44 @@ def _match_glob(pattern: str, path: str) -> bool:
     return any(fnmatch.fnmatch(p, pattern) for p in parts) or fnmatch.fnmatch(path, pattern)
 
 
-def _is_excluded(rel_path: str, patterns: list[str]) -> bool:
-    excluded = False
-    for raw in patterns:
+def _compile_excludes(patterns: list[str]) -> Callable[[str], bool]:
+    """Prepare one ordered rule set per walk. Last matching rule wins."""
+    literals: dict[str, tuple[int, bool]] = {}
+    globs = []
+    for position, raw in enumerate(patterns):
         pattern = str(raw or "").strip()
         if not pattern:
             continue
         negated = pattern.startswith("!")
         candidate = pattern[1:] if negated else pattern
-        if _match_glob(candidate, rel_path):
-            excluded = not negated
+        # Only plain component names can skip fnmatch. Keep anchored paths,
+        # directory prefixes, wildcards and platform separators in _match_glob.
+        name = candidate.rstrip("/")
+        if name and not any(c in name for c in "*/?[\\"):
+            literals[os.path.normcase(name)] = (position, not negated)
+        else:
+            globs.append((position, candidate, not negated))
+    globs.reverse()
+
+    def excluded(path: str) -> bool:
+        last, decision = -1, False
+        if literals:
+            for part in path.split("/"):
+                match = literals.get(os.path.normcase(part))
+                if match and match[0] > last:
+                    last, decision = match
+        for position, candidate, value in globs:
+            if position <= last:
+                break
+            if _match_glob(candidate, path):
+                return value
+        return decision
+
     return excluded
+
+
+def _is_excluded(rel_path: str, patterns: list[str]) -> bool:
+    return _compile_excludes(patterns)(rel_path)
 
 
 def _entry_to_dict(e: FileEntry) -> dict:

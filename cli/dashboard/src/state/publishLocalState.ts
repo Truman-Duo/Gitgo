@@ -15,6 +15,21 @@ export interface PublishStateStore { scope(project: string, workspace?: string):
 const MAX_BYTES = 1_048_576;
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 
+// Scope a prefilled form to the chosen commits, branch or PR. Keep the revision
+// in the form's existing stale check so changed evidence still requires review.
+export function publishFormKey(state: PublishLocalState, base: string, values?: Record<string,string>) {
+  if (!base || !values) return base;
+  const inputs = JSON.stringify(values);
+  const previous = state.get<{context?: string}>(base);
+  if (previous?.context) {
+    try {
+      const context = JSON.parse(previous.context);
+      if (Array.isArray(context) && JSON.stringify(context.at(-1)) === inputs) return base;
+    } catch { /* An older draft with no verifiable source stays under its original key. */ }
+  }
+  return base + "/" + hash(inputs);
+}
+
 export function createPublishStateStore(directory?: string): PublishStateStore {
   const scopes = new Map<string, PublishLocalState>();
   return {scope(project, workspace = "") {

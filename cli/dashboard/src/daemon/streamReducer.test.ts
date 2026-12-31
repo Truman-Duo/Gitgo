@@ -4,6 +4,33 @@ import type {StreamEvent} from "./streamEvents.js";
 import {timelineRows} from "../chat/timelineRows.js";
 import {toolArgumentSummary} from "../chat/toolResult.js";
 
+import {timelineFromTrace} from "../chat/turnTimeline.js";
+
+const approvalStop = {
+  event:"tool_result" as const, seq:2, time:"", process_id:"worker", task_id:"task-a",
+  tool_name:"read_file", tool_call_id:"second", is_error:true,
+  receipt:{tool_name:"read_file", succeeded:false, error_code:"TASK_EXECUTION_POLICY_DENIED",
+    execution_state:"not_started", approval_before_policy_denial:{
+      tool_call_id:"second", task_id:"task-a", decision_id:"grant", user_action:"allow_once",
+      execution_state:"not_started", policy_revision:2}},
+};
+
+test("late authorization does not attach to a different call with the same tool name", () => {
+  const start={event:"toolcall_start" as const,seq:1,time:"",process_id:"worker",
+    tool_name:"read_file",tool_call_id:"first",target:"keep.txt"};
+  const live=reduceStreamEvent(reduceStreamEvent(initStreamState(),start),approvalStop);
+  const saved=timelineFromTrace([start,approvalStop]);
+  for(const tools of [live.tools,saved.tools]){
+    expect(tools).toHaveLength(2);
+    expect(tools[0]?.target).toBe("keep.txt");
+    expect(tools[0]?.approval).toBeUndefined();
+    expect(tools[1]).toMatchObject({tool_call_id:"second",approval:"approved_then_blocked",allowed:false});
+  }
+  const retried=reduceStreamEvent(live,{...approvalStop,is_error:false,receipt:{succeeded:true}});
+  expect(retried.tools[1]?.approval).toBeUndefined();
+  expect(retried.tools[1]?.status_label).toBe("OK");
+});
+
 describe("native stream reducer", () => {
   test("tool-context preparation is hidden while the refined real invocation remains visible", () => {
     let state=initStreamState();
@@ -77,7 +104,14 @@ describe("native stream reducer", () => {
       tool_name: "read_file", is_error: false, result_preview: "first",
     });
     expect(state.tools[0]?.result_text).toBe("first");
-    expect(state.tools[1]?.is_running).toBe(true);
+    expect(state.tools[1]?.state).toBe("pending");
+    state = reduceStreamEvent(state, {
+      event:"tool_result",process_id:"p1",tool_call_id:"later",tool_name:"read_file",is_error:true,
+      receipt:{error_code:"TOOL_CANCELLED"},
+    });
+    expect(state.tools.map(tool=>[tool.tool_call_id,tool.state])).toEqual([
+      ["call-1","completed"],["call-2","pending"],["later","cancelled"],
+    ]);
   });
 
   test("finalization cannot leave running cards behind", () => {
@@ -176,7 +210,7 @@ describe("native stream reducer", () => {
       event: "tool_result", process_id: "b", tool_call_id: "call-1",
       tool_name: "read_file", is_error: false, result_preview: "B result",
     });
-    expect(state.tools[0]?.is_running).toBe(true);
+    expect(state.tools[0]?.state).toBe("pending");
     expect(state.tools[1]?.result_text).toBe("B result");
   });
 

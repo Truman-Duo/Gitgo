@@ -1,6 +1,7 @@
 """发布推理 — 从 push 记录构建发布历史，支持 release note 注释。"""
 from __future__ import annotations
 
+from backend.core.activity_time import activity_time_key
 from backend.core.history import HistoryManager
 
 
@@ -19,7 +20,7 @@ def list_releases(project_name: str) -> dict:
         })
 
     # 按时间倒序：最新发布在前
-    releases.sort(key=lambda r: r["pushed_at"], reverse=True)
+    releases.sort(key=lambda r: activity_time_key(r["pushed_at"]), reverse=True)
     return {"project": project_name, "releases": releases}
 
 
@@ -34,7 +35,7 @@ def add_release_note(project_name: str, message: str) -> bool:
         return False
 
     # 按 timestamp 排序，找到最新的 push 记录
-    push_pairs.sort(key=lambda x: x[1].timestamp, reverse=True)
+    push_pairs.sort(key=lambda x: activity_time_key(x[1].timestamp), reverse=True)
     idx, entry = push_pairs[0]
 
     # 更新 detail（add_release_note 的 "note" 操作名将内容写入 release_note 字段）

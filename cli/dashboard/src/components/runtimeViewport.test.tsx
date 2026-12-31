@@ -21,7 +21,7 @@ test("runtime header and divider occupy separate rows across child changes and r
   const input=useTextInput();
   return <LanguageContext.Provider value="zh"><InputProvider><Box width={width} height={height} flexDirection="column">
    <Box flexGrow={1} minHeight={0}><RuntimeMenu cols={width} rows={height} client={client} project="demo" processes={{a:process}}
-    cmdInput={input} onFooter={()=>{}} onSelect={()=>{}} onDismiss={()=>{}}/></Box><Text>STATUS</Text>
+    cmdInput={input} onFooter={()=>{}} onDismiss={()=>{}}/></Box><Text>STATUS</Text>
   </Box></InputProvider></LanguageContext.Provider>;
  }
  const root=renderSync(<Fixture width={120} height={24}/>,{stdin,stdout,stderr,patchConsole:false,exitOnCtrlC:false});

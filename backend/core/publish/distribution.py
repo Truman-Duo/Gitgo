@@ -204,29 +204,54 @@ class DistributionMixin:
             reason="PUBLISH_EXPORT_VERIFIED" if observed == "matching" else "PUBLISH_EXPORT_" + observed.upper())
         return self._distribution_checkpoint(item_id, operation)
 
-    def _tag(self, *, item_id, expected_revision, package_id, remote=""):
+    def _tag(self, *, item_id, expected_revision, package_id, remote="", source_only=False, version="", notes=""):
         from .remote_git import RemoteGit
         ledger, ref, item = self._distribution_item(item_id, expected_revision)
-        package = _package(item, package_id)
+        from .service import text
+        from backend.core.storage.redaction import redact_for_persistence
+        if type(source_only) is not bool or (source_only and package_id != "") or (not source_only and (version or notes)):
+            raise PublishError("PUBLISH_INVALID_ARGUMENTS")
         git, oid = self._accepted_source(item)
-        if oid != package["source_oid"]:
-            raise PublishError("PUBLISH_PACKAGE_STALE")
-        tag = "refs/tags/" + version_name(package["version"])
+        annotation = None
+        if source_only:
+            version = version_name(version)
+            notes = text(notes, 8000)
+            outbound = {"outbound_policy": self.project.outbound_policy or {}}
+            if (redact_for_persistence({"notes":notes})["notes"] != notes
+                    or formal.privacy([], outbound, version + "\n" + notes)["outcome"] != "passed"):
+                raise PublishError("PUBLISH_OUTBOUND_PRIVACY_FAILED")
+            # The automation identity and source timestamp make a retry with
+            # identical, approved notes refer to exactly the same tag object.
+            stamp = git.binary(["show", "-s", "--format=%ct", oid, "--"]).decode().strip()
+            if not stamp.isdecimal():
+                raise PublishError("PUBLISH_INVALID_SOURCE")
+            annotation = (f"object {oid}\ntype commit\ntag {version}\n"
+                          f"tagger Gitgo Publish <publish@gitgo.invalid> {stamp} +0000\n\n{notes}\n").encode()
+            tag_oid = git.binary(["hash-object", "-t", "tag", "--stdin"], annotation).decode().strip()
+        else:
+            package = _package(item, package_id)
+            if oid != package["source_oid"]:
+                raise PublishError("PUBLISH_PACKAGE_STALE")
+            version, tag_oid = version_name(package["version"]), oid
+        tag = "refs/tags/" + version
         existing = git.target(tag)
-        if existing and (existing["symbolic"] or existing["oid"] != oid):
+        if existing and (existing["symbolic"] or existing["oid"] != tag_oid):
             raise PublishError("PUBLISH_TAG_CONFLICT")
         observed = RemoteGit(git.workspace, remote).observe(tag) if remote else None
-        if observed and observed["oid"] not in (None, oid):
+        if observed and observed["oid"] not in (None, tag_oid):
             raise PublishError("PUBLISH_TAG_CONFLICT")
         operation = self._distribution_start(ledger, ref, item, "tag", package_id=package_id,
-            repository=git.workspace, tag=tag, source_oid=oid, remote=observed)
+            repository=git.workspace, tag=tag, source_oid=oid, remote=observed,
+            **({"source_only": True, "tag_oid": tag_oid, "notes": notes} if source_only else {}))
         try:
+            if annotation is not None and git.binary(["hash-object", "-t", "tag", "-w", "--stdin"], annotation).decode().strip() != tag_oid:
+                raise PublishError("PUBLISH_TAG_UNVERIFIED")
             if existing is None:
-                changed = git.run(["update-ref", "--no-deref", "-m", "gitgo publish version", tag, oid, "0" * len(oid)])
+                changed = git.run(["update-ref", "--no-deref", "-m", "gitgo publish version", tag, tag_oid, "0" * len(tag_oid)])
                 if changed.returncode:
                     raise PublishError("PUBLISH_TAG_CONFLICT")
-            if observed and observed["oid"] != oid:
-                result = RemoteGit(git.workspace, remote).update(observed, oid)
+            if observed and observed["oid"] != tag_oid:
+                result = RemoteGit(git.workspace, remote).update(observed, tag_oid)
                 if result.returncode:
                     raise PublishError("PUBLISH_TAG_PUSH_UNCERTAIN")
             return self._observe_tag(item_id, operation)
@@ -235,12 +260,18 @@ class DistributionMixin:
 
     def _observe_tag(self, item_id, operation):
         from .remote_git import RemoteGit
-        local = CandidateGit(operation["repository"]).target(operation["tag"])
-        matching = bool(local and not local["symbolic"] and local["oid"] == operation["source_oid"])
+        git = CandidateGit(operation["repository"])
+        local = git.target(operation["tag"])
+        expected = operation.get("tag_oid", operation["source_oid"])
+        matching = bool(local and not local["symbolic"] and local["oid"] == expected)
+        if matching and operation.get("source_only"):
+            content = git.binary(["cat-file", "tag", expected])
+            matching = (git.oid(expected) == operation["source_oid"] and
+                        content.partition(b"\n\n")[2] == (operation["notes"] + "\n").encode())
         if operation["remote"]:
             remote = operation["remote"]
             actual = RemoteGit(operation["repository"], remote["remote"]).observe(operation["tag"], identity=remote["identity"])
-            matching = matching and actual["oid"] == operation["source_oid"]
+            matching = matching and actual["oid"] == expected
         operation.update(state="observed" if matching else "failed", reason="PUBLISH_TAG_VERIFIED" if matching else "PUBLISH_TAG_UNVERIFIED")
         return self._distribution_checkpoint(item_id, operation)
 

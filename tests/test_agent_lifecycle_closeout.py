@@ -751,6 +751,8 @@ def test_user_withdrawal_reassigns_only_retained_snapshot_and_obligations(tmp_pa
     owner, tools = _supervisor(repo)
     manager = owner._manager
     store = manager.session_store = SessionStore(str(repo), state_home=tmp_path_factory / 'state')
+    # Bind the same project storage as the daemon before rebuilding the result reader.
+    manager.storage = store._storage
     manager.worktree_manager = AgentWorktreeManager(repo, store._storage)
     keep, remove = 'Complete the application', 'Write the legacy notes in legacy.txt'
     app = {'kind': 'workspace_file', 'path': 'app.txt'}
@@ -1060,6 +1062,7 @@ def test_user_withdrawal_reassigns_only_retained_snapshot_and_obligations(tmp_pa
                 surface = ToolSurfaceRuntime(owner, SimpleNamespace(_executors={}), object(), str(repo), None)
                 surface.ctx = context
                 assert not surface.rebuild()
+                assert "tool_result_open" in surface.tools
                 surface.synchronize()
                 tool = surface.tools[tool.name]
                 owner.steps_used = 1
@@ -1106,9 +1109,9 @@ def test_user_withdrawal_reassigns_only_retained_snapshot_and_obligations(tmp_pa
                     context, str(repo), time.time(), noop).commit_results([call], [result], rolled_back=False)
                 _apply_pending_instructions(owner, owner.session)
                 delivery = DeliveryRuntime(owner, owner.session, loop_guard, None, emit=events.append,
-                    apply_mailbox=noop, pause_blocked=noop, capture_recovery=noop, increment_nudge=noop,
+                    apply_mailbox=noop, pause_blocked=noop, increment_nudge=noop,
                     nudge_count=lambda *_: 0)
-                outcome_runtime = ToolOutcomeRuntime(owner, owner.session, delivery, events.append, noop, noop)
+                outcome_runtime = ToolOutcomeRuntime(owner, owner.session, delivery, events.append, noop)
                 completed = outcome_runtime.evaluate([result], '', 1, {'action': 'keep', 'usage_ratio': 0}, [])
                 assert owner.completion_claim.result == combined['completion_result']
                 assert completed.result and completed.result['status'] == 'completed', events

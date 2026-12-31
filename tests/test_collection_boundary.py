@@ -217,7 +217,7 @@ def test_editing_all_candidates_to_discard_leaves_no_accepted_receipt(tmp_path_f
         assert LessonManager.load_pending(tmp_path_factory, "p") == []
 
 
-def test_legacy_discovery_and_repeated_user_corrections_do_not_save_lessons(tmp_path_factory):
+def test_legacy_discovery_does_not_save_lessons(tmp_path_factory):
     ws = tmp_path_factory
     (ws / "CLAUDE.md").write_text("## Rules\n- Please use a much shorter response style\n", encoding="utf-8")
     with HistoryManager.workspace_scope(str(ws)):
@@ -228,85 +228,22 @@ def test_legacy_discovery_and_repeated_user_corrections_do_not_save_lessons(tmp_
         observations = harvest.get_unprocessed_signals("p")
         assert any(item["signal_type"] == "document_observation" for item in observations)
         assert all(item.get("lesson_ids") is None for item in observations)
-        from backend.core.daemon.policy_helpers import _harvest_from_rejection_chain
-        corrections = [SimpleNamespace(detail={"reason": "change scope", "instruction": "remove a deliverable"},
-                        timestamp=f"time-{i}", correlation_id=f"decision-{i}") for i in range(3)]
-        _harvest_from_rejection_chain("p", corrections, SimpleNamespace(workspace_path=str(ws)))
-        assert LessonManager.load_pending(ws, "p") == []
-        assert len(harvest.get_unprocessed_signals("p", "user_task_revision")) == 3
         assert harvest.auto_verify_high_confidence(ws, "p") == 0
         assert harvest.auto_discard_invalid(ws, "p") == 0
 
 
-def test_task_closure_samples_real_incident_but_not_greeting_child_or_cancel(tmp_path_factory):
-    from backend.core.daemon import _observe_task_closure
-    from backend.core.loop.models import AgentProcess, RingLevel
-    from backend.core.loop.session import AgentSession
-    ws = tmp_path_factory
-    process = AgentProcess("proc", "worker", RingLevel.RING_3, session=AgentSession(),
-                           active_task_id="task", task_description="Fix private adapter behavior")
-    process.update_context_snapshot(lambda old: {**old, "task_contract": {
-        "revision": 2, "goal": "adapter", "acceptance_criteria": ["same behavior"]}})
-    event = {"task_id": "task", "outcome": {"status": "completed"}}
-    assert not _observe_task_closure(event, process, workspace_path=str(ws), project_name="p")
-    with HistoryManager.workspace_scope(str(ws)):
-        harvest.capture_signal("execution_failure", {"task_id": "task"}, "p", source_event_id="failed")
-    process.parent_id = "parent"
-    assert not _observe_task_closure(event, process, workspace_path=str(ws), project_name="p")
-    process.parent_id = None
-    process.cancel_requested = True
-    assert not _observe_task_closure(event, process, workspace_path=str(ws), project_name="p")
-    process.cancel_requested = False
-    assert _observe_task_closure(event, process, workspace_path=str(ws), project_name="p")
-    assert _observe_task_closure(event, process, workspace_path=str(ws), project_name="p")
-    with HistoryManager.workspace_scope(str(ws)):
-        closure = harvest.get_unprocessed_signals("p", "task_closed")
-        assert len(closure) == 1 and closure[0]["task_context"]["revision"] == 2
-
-
-
-class ImmediateThread:
-    def __init__(self, *, target, **kwargs):
-        self.target = target
-    def start(self):
-        self.target()
-
-
-@pytest.mark.parametrize("knowledge", [True, False])
-def test_background_worker_stages_or_closes_only_the_selected_task(tmp_path_factory, knowledge):
-    import queue
-    from backend.core.daemon import _start_background_harvest
-    ws = tmp_path_factory
-    with HistoryManager.workspace_scope(str(ws)):
-        first = harvest.capture_signal("execution_failure", {"task_id": "first", "observation": {"error": "bad token"}},
-            "p", source_event_id="first-failure")
-        closed = harvest.capture_signal("task_closed", {"task_id": "first", "outcome_status": "completed"},
-            "p", source_event_id="first-closed")
-        other = harvest.capture_signal("execution_failure", {"task_id": "second"}, "p", source_event_id="second")
-    class SummaryProvider:
-        max_output_tokens = 8192
-        def chat(self, messages, **kwargs):
-            # Native IDs: unrelated task facts must not become evidence.
-            content = messages[0]["content"]
-            assert first in content and closed in content and other not in content
-            return json.dumps([qualified(source_signal_ids=[first])] if knowledge else [
-                {"information_kind": "component_fix", "source_signal_ids": [first],
-                 "reason": "The defect belongs to the tool implementation"}])
-    events = queue.Queue()
-    assert _start_background_harvest({}, event_queue=events, provider=SummaryProvider(),
-        workspace_path=str(ws), project_name="p", signal_type="task_closed", task_id="first",
-        thread_factory=ImmediateThread)
-    result = events.get_nowait()
-    with HistoryManager.workspace_scope(str(ws)):
-        assert LessonManager.load_pending(ws, "p") == []
-        assert recall_grep("adapter", "p", workspace=str(ws))["lessons"] == []
-        if knowledge:
-            assert result["status"] == "awaiting_confirmation"
-            assert harvest.get_harvest_proposal("p", result["proposal"]["proposal_id"])
-        else:
-            assert result["status"] == "no_knowledge"
-            assert result["summary"]["classifications"][0]["information_kind"] == "component_fix"
-        assert [item["signal_id"] for item in harvest.get_unprocessed_signals("p")] == [other]
+def test_retired_manual_capture_keeps_existing_proposal_reviewable(tmp_path_factory, app):
+    with HistoryManager.workspace_scope(str(tmp_path_factory)):
+        proposal = prepare(tmp_path_factory)
+        signal_count = len(HistoryManager._storage().load_harvest_signal_records())
+        with pytest.raises(OperationError) as denied:
+            app.invoke("lesson.harvest.preview", {"project": "p", "observation": "A new fixture observation."})
+        assert denied.value.code == "LESSON_HARVEST_RETIRED"
+        assert len(HistoryManager._storage().load_harvest_signal_records()) == signal_count
+        assert app.lesson_harvest_list("p")["proposals"][0]["proposal_id"] == proposal["proposal_id"]
+        result = app.lesson_harvest_resolve("p", proposal["proposal_id"], "accept",
+                                           expected_version=proposal["proposal_version"])
+        assert result["status"] == "accepted"
 
 
 def test_committed_proposal_remains_available_when_secondary_audit_fails(tmp_path_factory, monkeypatch):

@@ -1,3 +1,4 @@
+import {workbenchRun} from "./toolResult.js";
 import type {StreamActivity} from "../types.js";
 import type {TraceBodyRef} from "./traceSource.js";
 
@@ -17,7 +18,7 @@ export function updatePublicProgress(activity: StreamActivity[], event: {
   event: string; process_id?: string; update_id?: string; actor_label?: string;
   delta?: unknown; message?: unknown; progress_status?: unknown;
   task_id?: unknown;
-  phase?: unknown;
+  phase?: unknown; tool_name?: unknown; code?: unknown; execution_id?: unknown;
   trace_refs?: TraceBodyRef[];
   stage_id?:string;
 }, indices?: Map<string, number>, mutable = false): StreamActivity[] {
@@ -39,10 +40,13 @@ export function updatePublicProgress(activity: StreamActivity[], event: {
       progress_status: String(event.progress_status || (delta ? "streaming" : "completed"))};
     return result;
   }
+  const snapshotRun = event.phase === "tool_notice" && event.code === "WORKBENCH_SOURCE_RECHECK"
+    && !event.update_id && !delta ? workbenchRun(event) : undefined;
   const last = activity.at(-1);
   if (!event.update_id && last?.kind === "progress" && last.text === text
-      && last.process_id === event.process_id && last.stage_id === event.stage_id) return activity;
+      && last.process_id === event.process_id && last.stage_id === event.stage_id && last.snapshotRun === snapshotRun) return activity;
   const item: StreamActivity = {kind: "progress", text, visibility: "public",
+    ...(snapshotRun ? {snapshotRun} : {}),
     ...(event.stage_id?{stage_id:event.stage_id}:{}),
     ...(event.trace_refs?.length ? {trace_refs: event.trace_refs} : {}),
     process_id: event.process_id, actor_label: event.actor_label,

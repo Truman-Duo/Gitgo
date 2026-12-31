@@ -1,4 +1,4 @@
-name: Build sandbox native ABI
+name: Build sandbox and diff native ABIs
 description: Compile locked Rust code before any source or packaged execution
 runs:
   using: composite
@@ -7,4 +7,5 @@ runs:
       run: |
         set -euo pipefail
         rustup toolchain install 1.90.0 --profile minimal
+        cargo +1.90.0 test --locked --manifest-path native/diff/Cargo.toml
         python -B scripts/build_sandbox_native.py

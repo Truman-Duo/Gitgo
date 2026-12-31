@@ -11,6 +11,7 @@ from backend.core.operations import (
     build_commit_template,
     validate_commit_message,
 )
+from backend.core.operations.git import parse_commit_type_and_scope
 
 from backend.core.sync_session.models import SessionStage, FormalCommit
 from backend.core.publish.legacy import legacy_mutation
@@ -99,8 +100,10 @@ class CommitMixin:
         self.formal_commits.append(fc)
         self._last_op = {"op": "formalize", "status": "success",
                          "timestamp": datetime.now().isoformat()}
+        commit_type, commit_scope = parse_commit_type_and_scope(fc.message)
         self._publish_metadata(f"正式 Commit 已创建: [{prefix}-{fc.number}]", [
             ("formalize", {"commit": f"[{prefix}-{fc.number}]",
+             "commit_type": commit_type, "commit_scope": commit_scope,
              "source_indices": sorted(selected_indices),
              "files_changed": [{"path": e.rel_path, "status": e.status}
                                for e in self.entries if e.selected]})])
@@ -207,18 +210,17 @@ class CommitMixin:
         self._publish_metadata(f"已清除 [{fc.prefix}-{fc.number}] 的来源引用", [])
         return True
 
+    def _append_incoming_formal(self, message: str, *, synced: bool) -> FormalCommit:
+        fc = FormalCommit(
+            message=message, number=0, prefix=self.project.commit_format.get("prefix", "PROJ"),
+            is_incoming=True, synced=synced, created_at=datetime.now().strftime("%Y-%m-%d %H:%M"),
+        )
+        self.formal_commits.append(fc)
+        return fc
+
     def step_add_incoming_formal(self, message: str) -> FormalCommit:
         """从 incoming accept 创建 formal commit（is_incoming=True）。"""
-        prefix = self.project.commit_format.get("prefix", "PROJ")
-        fc = FormalCommit(
-            message=message,
-            number=0,
-            prefix=prefix,
-            source_indices=set(),
-            created_at=datetime.now().strftime("%Y-%m-%d %H:%M"),
-        )
-        fc.is_incoming = True
-        self.formal_commits.append(fc)
+        fc = self._append_incoming_formal(message, synced=False)
         self._last_op = {"op": "add_incoming", "status": "success",
                          "timestamp": datetime.now().isoformat()}
         self._publish_metadata(f"Incoming formal commit 已创建: [{fc.prefix}-{fc.number}]", [])

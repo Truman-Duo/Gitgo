@@ -1,5 +1,6 @@
 import {useLocalHelpCommand} from "../../hooks/useLocalHelpCommand.js";
-import {SelectionText} from "../Selection.js";
+import {ConfirmAction} from "../ConfirmBox.js";
+import {SelectionRow,SelectionText} from "../Selection.js";
 import React, {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from "react";
 import {Box, ScrollBox, Text, type DOMElement, type ScrollBoxHandle} from "@anthropic/ink";
 import {useManagedInput as useInput, useScrollInput, useEffectiveBindings, useConfigureBindings, useBindingRevision} from "../../input/runtime.js";
@@ -13,13 +14,14 @@ import {useFeedback} from "../../hooks/useFeedback.js";
 import {colors, usePanelSize} from "../../theme/index.js";
 import type {ConfigTabProps} from "./types.js";
 
-const BindingRow = memo(function BindingRow({label, width, selected, selectedRow}: {
+const BindingRow = memo(function BindingRow({label, width, selected, selectedRow, index, onSelect, onActivate}: {
+  index:number; onSelect?:(index:number)=>void; onActivate:(index:number)=>void;
   label:string; width:number; selected:boolean;
   selectedRow:React.RefObject<DOMElement|null>;
 }) {
-  return <Box ref={selected?selectedRow:undefined} flexDirection="row" width={width} flexShrink={0}>
+  return <SelectionRow ref={selected?selectedRow:undefined} width={width} selected={selected} onSelect={onSelect ? ()=>onSelect(index) : undefined} onActivate={()=>onActivate(index)}>
     <SelectionText selected={selected} wrap="truncate-end">{label}</SelectionText>
-  </Box>;
+  </SelectionRow>;
 });
 
 /** Reads the dispatcher registry. No parallel display map or invented presets. */
@@ -29,14 +31,14 @@ export const KeybindingsTab = memo(function KeybindingsTab({client, report, onFo
   const labels = useMemo(()=>BINDING_DEFINITIONS.map(item=>t(item.label)+" · "+registry.displayLabel(item.id)),[t,registry,revision]);
   const [settings, setSettings] = useState<BindingSettings>({version:1,overrides:{}});
   const [loaded,setLoaded] = useState(false), [saving,setSaving] = useState(false), [row,setRow] = useState(0);
-  const [mode,setMode] = useState<"list"|"capture">("list");
+  const [mode,setMode] = useState<"list"|"capture"|"reset">("list");
   const [sawInput,setSawInput] = useState(false);
   const [candidate,setCandidate] = useState<BindingSpec|null>(null);
   const feedback = useFeedback({kind: "page", id: "config/keybindings"});
   const message = feedback.text, setMessage = feedback.show;
   const alive = useRef(true), mutation = useRef(false), scroll = useRef<ScrollBoxHandle>(null);
   const selectedRow = useRef<DOMElement>(null);
-  const action = BINDING_DEFINITIONS[row-1];
+  const action = BINDING_DEFINITIONS[row];
   useScrollInput(scroll, contentFocused && mode === "list");
   useLayoutEffect(()=>{
     if(!contentFocused)return;
@@ -54,12 +56,12 @@ export const KeybindingsTab = memo(function KeybindingsTab({client, report, onFo
     }).catch(error=>{if(alive.current)setMessage(t({en:`Could not load bindings: ${error}`,zh:`无法读取绑键：${error}`}));});
     return ()=>{alive.current=false;};
   },[client,t]);
-  useEffect(()=>{report({sub:mode!=="list",fullscreen:false});},[mode,report]);
+  useEffect(()=>{report({sub:mode!=="list"||menuHelp.active,fullscreen:false});},[mode,menuHelp.active,report]);
   useEffect(()=>{
     if(menuHelp.active)return;onFooter({hidden:true});return ()=>onFooter(null);},[onFooter,menuHelp.active]);
   useEffect(()=>{onStatusUpdate?.(message);},[message,onStatusUpdate]);
   useEffect(()=>{
-    if(mode==="list" || sawInput)return;
+    if(mode!=="capture" || sawInput)return;
     const timer=setTimeout(()=>setMessage(t({en:"No key detected yet. The terminal or OS may intercept it. Esc cancels.",zh:"尚未检测到按键；终端或系统可能截获了组合键。Esc 取消。"})),5000);
     return ()=>clearTimeout(timer);
   },[mode,sawInput,t]);
@@ -102,7 +104,12 @@ export const KeybindingsTab = memo(function KeybindingsTab({client, report, onFo
     }
     setCandidate(detected);
     setMessage(t({en:`Received ${bindingLabel(detected)}`,zh:`实际收到 ${bindingLabel(detected)}`}));
-  },{isActive:contentFocused && mode!=="list",raw:true,clipboard:false,priority:20000});
+  },{isActive:contentFocused && mode==="capture",raw:true,clipboard:false,priority:20000});
+  const selectRow = useCallback((value:number)=>{shell.focusContent?.();setRow(value);},[shell.focusContent]);
+  const begin = useCallback((index:number) => {
+    if(index===labels.length){setMessage("");setMode("reset");return;}
+    setCandidate(null);setSawInput(false);setMessage(t({en:"Press the replacement key. Esc cancels.",zh:"请按新的绑定键，Esc 取消。"}));setMode("capture");
+  },[labels.length,t,setMessage]);
   useInput((input,key)=>{
     if(menuHelp.handle(input,key))return;
     if(!contentFocused || mode!=="list")return false;
@@ -122,17 +129,18 @@ export const KeybindingsTab = memo(function KeybindingsTab({client, report, onFo
       }else setRow(v=>Math.min(BINDING_DEFINITIONS.length,v+1));
     }
     else if(matchChord("delete",input,key) && action){const overrides={...settings.overrides};delete overrides[action.id];void save({version:1,overrides});}
-    else if(matchChord("enterNoShift",input,key)){
-      if(row===0)void save({version:1,overrides:{}});
-      else {setCandidate(null);setSawInput(false);setMessage(t({en:"Press the replacement key. Esc cancels.",zh:"请按新的绑定键；Esc 取消。"}));setMode("capture");}
-    }
-  });
+    else if(matchChord("enterNoShift",input,key))begin(row);
+  },{isActive:contentFocused && mode==="list"});
+  if(mode==="reset")return <ConfirmAction title={t({en:"Restore all default keys?",zh:"恢复全部默认按键？"})}
+    danger={t({en:`Custom bindings to remove · ${Object.keys(settings.overrides).length}`,zh:`将清除 ${Object.keys(settings.overrides).length} 项自定义按键`})}
+    onDecide={ok=>{cancel();if(ok)void save({version:1,overrides:{}});}}/>;
+  const interactive = loaded && (contentFocused || shell.focusContent) && mode==="list" && !saving && !menuHelp.active;
   return <Box flexDirection="column" flexGrow={1} minHeight={0}>
-    <SelectionText selected={contentFocused&&row===0} highlight={false}>{t({en:"Restore all defaults",zh:"恢复全部默认绑键"})}</SelectionText>
-
     <ScrollBox ref={scroll} flexDirection="column" flexGrow={1} flexBasis={0} minHeight={0}>
-      {BINDING_DEFINITIONS.map((item,index)=><BindingRow key={item.id} label={labels[index]}
-        width={w} selected={contentFocused&&row===index+1} selectedRow={selectedRow}/>)}
+      {[...labels,t({en:"Restore all defaults",zh:"恢复全部默认绑键"})].map((label,index)=>
+        <BindingRow key={BINDING_DEFINITIONS[index]?.id ?? "reset"} label={label}
+          index={index} onSelect={interactive ? selectRow : undefined} onActivate={begin}
+          width={w} selected={contentFocused&&row===index} selectedRow={selectedRow}/>)}
     </ScrollBox>
     {message?<Text color={colors.warning}>{message}</Text>:null}
 

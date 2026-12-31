@@ -40,6 +40,18 @@ type Options = {
 }
 
 type CachedSize = { layoutKey: string | number; rows: number }
+function rememberMeasuredSize(cache: Map<string, CachedSize>, key: string, element: DOMElement | undefined,
+  layoutKey: string | number): boolean {
+  const height = element?.yogaNode?.getComputedHeight() ?? 0
+  // Hidden readers can have zero Yoga height. Preserve their last real sizes.
+  if (!Number.isFinite(height) || height <= 0) return false
+  const rows = Math.ceil(height)
+  const previous = cache.get(key)
+  if (previous?.layoutKey === layoutKey && previous.rows === rows) return false
+  cache.set(key, { layoutKey, rows })
+  return true
+}
+
 type LayoutAnchor = { key: string; offset: number; rows: number; layoutKey: string | number }
 // Descendant layout effects precede their ancestors. Within one commit the
 // deepest restored span owns the precise position; an ancestor must not replace
@@ -143,6 +155,7 @@ export function useVirtualScroll({
   const elementsRef = useRef(new Map<string, DOMElement>())
   const callbacksRef = useRef(new Map<string, (element: DOMElement | null) => void>())
   const lastLayoutKeyRef = useRef<string | number>(layoutKey)
+  const paintedLayout = useRef({layoutKey, nested: Boolean(containerRef)})
   const pendingLayoutAnchorRef = useRef<LayoutAnchor | null>(null)
   const previousSizesRef = useRef(new Map<string, number>())
   const subscriptionRef = useRef<{handle: ScrollBoxHandle; unsubscribe: () => void} | null>(null)
@@ -183,7 +196,18 @@ export function useVirtualScroll({
       const stopMetrics=handle.subscribeMetrics(()=>{
         const height=handle.getScrollHeight(),viewport=handle.getViewportHeight()
         if(height===previousHeight&&viewport===previousViewport)return
-        previousHeight=height;previousViewport=viewport;invalidate()
+        previousHeight=height;previousViewport=viewport
+        // A child can finish revealing between commits of its virtual parent.
+        // Cache that painted extent before a scroll jump can evict the row
+        // using its old clipped height. Nested spans keep their layout-effect
+        // pass, which also restores the reading anchor for lazy content.
+        const painted = paintedLayout.current
+        if (!painted.nested) {
+          for (const [key, element] of elementsRef.current) {
+            rememberMeasuredSize(sizesRef.current, key, element, painted.layoutKey)
+          }
+        }
+        invalidate()
       })
       subscriptionRef.current = {handle, unsubscribe:()=>{stopScroll();stopMetrics();}}
       invalidate()
@@ -274,6 +298,7 @@ export function useVirtualScroll({
   }, [])
 
   useLayoutEffect(() => {
+    paintedLayout.current = {layoutKey, nested: Boolean(containerRef)}
     let changed = false
     // A lazy body above the reading position may grow without a width change.
     // Retain the first visible key and its line offset, rather than its old
@@ -294,16 +319,7 @@ export function useVirtualScroll({
     for (let index = window.start; index < window.end; index += 1) {
       const key = itemKeys[index]
       if (!key) continue
-      const height = elementsRef.current.get(key)?.yogaNode?.getComputedHeight() ?? 0
-      // A retained conversation underneath a full-screen overlay has zero
-      // Yoga height. It was not remeasured as one line: preserve its cache.
-      if (!Number.isFinite(height) || height <= 0) continue
-      const measured = Math.max(1, Math.ceil(height))
-      const previous = sizesRef.current.get(key)
-      if (!previous || previous.layoutKey !== layoutKey || previous.rows !== measured) {
-        sizesRef.current.set(key, { layoutKey, rows: measured })
-        changed = true
-      }
+      if (rememberMeasuredSize(sizesRef.current, key, elementsRef.current.get(key), layoutKey)) changed = true
     }
 
     const live = new Set(itemKeys)

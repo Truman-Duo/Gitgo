@@ -78,20 +78,20 @@ class FileAdapter(ABC):
 
 
 def _hash_file(filepath: str | Path, normalize_eol: bool = False) -> str:
-    """计算文件的 SHA-256 哈希（8MB 分块读取避免内存爆炸）。
+    """计算文件的 SHA-256 哈希，直接哈希时复用标准库的读取缓冲区。
 
     normalize_eol=True 时先将 \\r\\n 替换为 \\n 再计算哈希，
     避免 Windows/Linux 换行符差异导致误报。
     """
-    h = hashlib.sha256()
     with open(filepath, "rb") as f:
+        if not normalize_eol:
+            return hashlib.file_digest(f, "sha256").hexdigest()
+        h = hashlib.sha256()
         while True:
             chunk = f.read(8192 * 1024)
             if not chunk:
                 break
-            if normalize_eol:
-                chunk = chunk.replace(b"\r\n", b"\n")
-            h.update(chunk)
+            h.update(chunk.replace(b"\r\n", b"\n"))
     return h.hexdigest()
 
 

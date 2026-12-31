@@ -69,6 +69,8 @@ class SyncSessionBase:
 
         # ── Trial 三叉缓存 ──
         self.incoming_changes: list[IncomingChange] = []
+        self._trial_review: dict = {}
+        self._trial_review_head = ""
         self.trial_adapter: Optional[FileAdapter] = None
         self.trial_git_runner: Optional[GitRunner] = None
 
@@ -253,6 +255,7 @@ class SyncSessionBase:
         self.commits = []
         self.selected_workspace = set()
         self.incoming_changes = []
+        self._trial_review_head = ""
         self.trial_adapter = None
         self.trial_git_runner = None
         self.on_stage_changed(self.stage)

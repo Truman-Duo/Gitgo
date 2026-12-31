@@ -3,7 +3,7 @@
  */
 
 import { Buffer } from 'buffer'
-import { execFile as nodeExecFile } from 'child_process'
+import { execFile as nodeExecFile, spawn } from 'child_process'
 import { BEL, ESC, ESC_TYPE, SEP } from './ansi.js'
 
 /** Promise-based wrapper around child_process.execFile */
@@ -26,10 +26,9 @@ function execFileNoThrow(
         })
       },
     )
-    if (input && proc.stdin) {
-      proc.stdin.write(input)
-      proc.stdin.end()
-    }
+    // A missing or exiting clipboard helper may close its pipe before stdin drains.
+    proc.stdin?.on('error', () => resolve({code: 1, stdout: '', stderr: ''}))
+    proc.stdin?.end(input)
   })
 }
 import type { Action, Color, TabStatusAction } from './types.js'
@@ -155,26 +154,26 @@ export async function tmuxLoadBuffer(text: string): Promise<boolean> {
  * Local (no SSH_CONNECTION): also shell out to a native clipboard utility.
  * OSC 52 and tmux -w both depend on terminal settings — iTerm2 disables
  * OSC 52 by default, VS Code shows a permission prompt on first use. Native
- * utilities (pbcopy/wl-copy/xclip/xsel/clip.exe) always work locally. Over
+ * utilities can also confirm local delivery. Over
  * SSH these would write to the remote clipboard — OSC 52 is the right path there.
  *
  * Returns the sequence for the caller to write to stdout (raw OSC 52
  * outside tmux, DCS-wrapped inside).
  */
-export async function setClipboard(text: string): Promise<string> {
+export function setClipboard(text: string): Promise<string> {
+  return clipboardTransfer(text).sequence
+}
+
+/** Start the native path before the tmux await. OSC 52 has no acknowledgement.
+ * A caller that shows a success message can separately await the native result. */
+export function clipboardTransfer(text: string) {
+  const native = process.env['SSH_CONNECTION'] ? Promise.resolve(false) : copyNative(text).catch(() => false)
+  return {native, sequence: terminalSequence(text)}
+}
+
+async function terminalSequence(text: string) {
   const b64 = Buffer.from(text, 'utf8').toString('base64')
   const raw = osc(OSC.CLIPBOARD, 'c', b64)
-
-  // Native safety net — fire FIRST, before the tmux await, so a quick
-  // focus-switch after selecting doesn't race pbcopy. Previously this ran
-  // AFTER awaiting tmux load-buffer, adding ~50-100ms of subprocess latency
-  // before pbcopy even started — fast cmd+tab → paste would beat it
-  // (https://anthropic.slack.com/archives/C07VBSHV7EV/p1773943921788829).
-  // Gated on SSH_CONNECTION (not SSH_TTY) since tmux panes inherit SSH_TTY
-  // forever but SSH_CONNECTION is in tmux's default update-environment and
-  // clears on local attach. Fire-and-forget.
-  if (!process.env['SSH_CONNECTION']) copyNative(text)
-
   const tmuxBufferLoaded = await tmuxLoadBuffer(text)
 
   // Inner OSC uses BEL directly (not osc()) — ST's ESC would need doubling
@@ -183,66 +182,90 @@ export async function setClipboard(text: string): Promise<string> {
   return raw
 }
 
-// Linux clipboard tool: undefined = not yet probed, null = none available.
-// Probe order: wl-copy (Wayland) → xclip (X11) → xsel (X11 fallback).
-// Cached after first attempt so repeated mouse-ups skip the probe chain.
-let linuxCopy: 'wl-copy' | 'xclip' | 'xsel' | null | undefined
+const linuxTools = [
+  {write: 'wl-copy', flags: [], read: 'wl-paste', options: ['--no-newline']},
+  {write: 'xclip', flags: ['-selection', 'clipboard'], read: 'xclip', options: ['-o', '-selection', 'clipboard']},
+  {write: 'xsel', flags: ['--clipboard', '--input'], read: 'xsel', options: ['--clipboard', '--output']},
+] as const
+type LinuxTool = typeof linuxTools[number]
+let linuxCopy: LinuxTool | undefined
+
+// Prefer the service that accepted the last copy. A transient failure must
+// neither disable future attempts nor rule out another installed helper.
+export function linuxClipboardTools(): readonly LinuxTool[] {
+  const env = process.env
+  const tools: readonly LinuxTool[] = env.DISPLAY && !env.WAYLAND_DISPLAY && !env.WAYLAND_SOCKET
+    ? linuxTools.filter(tool => tool.write !== 'wl-copy') : linuxTools
+  return linuxCopy && tools.includes(linuxCopy)
+    ? [linuxCopy, ...tools.filter(tool => tool !== linuxCopy)] : tools
+}
+
+function writeLinuxClipboard(tool: LinuxTool, text: string, timeout: number): Promise<boolean> {
+  return new Promise<boolean>(resolve => {
+    // X11 selection owners fork to serve future pastes. Captured stdout or
+    // stderr can stay open until the next owner takes over. Wait for the
+    // writer's own exit and a successful stdin flush, never the owner's EOF.
+    const child = spawn(tool.write, tool.flags, {stdio: ['pipe', 'ignore', 'ignore'], timeout})
+    let flushed = false
+    let exited = false
+    child.once('error', () => resolve(false))
+    child.stdin.once('error', () => resolve(false))
+    child.stdin.once('finish', () => {
+      flushed = true
+      if (exited) resolve(true)
+    })
+    child.once('exit', code => {
+      if (code !== 0) return resolve(false)
+      exited = true
+      if (flushed) resolve(true)
+    })
+    child.stdin.once('close', () => { if (!flushed) resolve(false) })
+    child.stdin.end(text)
+  }).catch(() => false)
+}
 
 /**
  * Shell out to a native clipboard utility as a safety net for OSC 52.
  * Only called when not in an SSH session (over SSH, these would write to
  * the remote machine's clipboard — OSC 52 is the right path there).
- * Fire-and-forget: failures are silent since OSC 52 may have succeeded.
+ * Report only a native helper's successful exit. OSC 52 remains available.
  */
-function copyNative(text: string): void {
-  const opts = { input: text, useCwd: false, timeout: 2000 }
+async function copyNative(text: string): Promise<boolean> {
+  const opts = {input: text, useCwd: false, timeout: 2000}
   switch (process.platform) {
     case 'darwin':
-      void execFileNoThrow('pbcopy', [], opts)
-      return
+      return (await execFileNoThrow('pbcopy', [], opts)).code === 0
     case 'linux': {
-      if (linuxCopy === null) return
-      if (linuxCopy === 'wl-copy') {
-        void execFileNoThrow('wl-copy', [], opts)
-        return
-      }
-      if (linuxCopy === 'xclip') {
-        void execFileNoThrow('xclip', ['-selection', 'clipboard'], opts)
-        return
-      }
-      if (linuxCopy === 'xsel') {
-        void execFileNoThrow('xsel', ['--clipboard', '--input'], opts)
-        return
-      }
-      // First call: probe wl-copy (Wayland) then xclip/xsel (X11), cache winner.
-      void execFileNoThrow('wl-copy', [], opts).then(r => {
-        if (r.code === 0) {
-          linuxCopy = 'wl-copy'
-          return
+      const deadline = Date.now() + opts.timeout
+      for (const tool of linuxClipboardTools()) {
+        const left = deadline - Date.now()
+        if (left <= 0) break
+        if (await writeLinuxClipboard(tool, text, left)) {
+          linuxCopy = tool
+          return true
         }
-        void execFileNoThrow('xclip', ['-selection', 'clipboard'], opts).then(
-          r2 => {
-            if (r2.code === 0) {
-              linuxCopy = 'xclip'
-              return
-            }
-            void execFileNoThrow('xsel', ['--clipboard', '--input'], opts).then(
-              r3 => {
-                linuxCopy = r3.code === 0 ? 'xsel' : null
-              },
-            )
-          },
-        )
-      })
-      return
+      }
+      linuxCopy = undefined
+      return false
     }
-    case 'win32':
-      // BOM-tagged UTF-16 avoids the system ANSI/OEM code page destroying
-      // Chinese text. This fallback is hidden and has no UI animation.
-      void execFileNoThrow('clip', [], {...opts, input: Buffer.concat([
-        Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le'),
-      ])})
-      return
+    case 'win32': {
+      // clip.exe preserves a UTF-16 BOM in the pasted text. Without the BOM
+      // it guesses the encoding. Use an explicit UTF-8 pipe instead. Never
+      // interpolate the copied content into a command or a command argument.
+      const root = process.env['SystemRoot']
+      if (!root) return false
+      const shell = root + '\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+      const script = [
+        "$ErrorActionPreference = 'Stop'",
+        '[Console]::InputEncoding = [Text.UTF8Encoding]::new($false, $true)',
+        'Set-Clipboard -Value ([Console]::In.ReadToEnd())',
+      ].join('; ')
+      return (await execFileNoThrow(shell,
+        ['-NoLogo', '-NoProfile', '-NonInteractive', '-STA', '-Command', script],
+        {...opts, timeout: 3000})).code === 0
+    }
+    default:
+      return false
   }
 }
 

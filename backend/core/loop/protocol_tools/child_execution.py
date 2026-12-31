@@ -44,6 +44,7 @@ def install(ctx):
         max_steps: int,
         target_files: list[str],
         acceptance_criteria: list[str],
+        criteria_line: int | None = None,
         allowed_tools: list[str] | None = None,
         tool_scope_mode: str = "profile",
         required_test_ids: list[str] | None = None,
@@ -76,6 +77,7 @@ def install(ctx):
             raise RuntimeError("AgentProcessManager is unavailable")
         if llm_provider is None or dispatcher is None:
             raise RuntimeError("delegate runtime is missing provider or tool dispatcher")
+        headings = [] if criteria_line is None else [{"line": criteria_line, "kind": "acceptance"}]
         dependency_ids = list(dict.fromkeys(
             str(item) for item in (depends_on or []) if str(item)
         ))
@@ -285,8 +287,10 @@ def install(ctx):
                     raise PermissionError("retained depends_on must reference an owned sibling task")
             interface_contract = retained["interface_contract"]
             if continuation_info["retained_obligations"] and not continuation_info.get("scope_change_id"):
+                headings.append({"line": task_description.count("\n") + 2, "kind": "retained"})
                 task_description += "\n\nRetained unfinished assignment:\n" + continuation_info["retained_assignment"]
             if continuation_info["retained_obligations"] and acceptance_criteria:
+                headings.append({"line": task_description.count("\n") + 2, "kind": "effective_acceptance"})
                 task_description += "\n\nEffective acceptance criteria:\n- " + "\n- ".join(acceptance_criteria)
         if task_kind == "action" and continuation_info.get("retained_obligations"):
             from backend.core.loop.task_maintenance import retained_execution_block
@@ -373,7 +377,7 @@ def install(ctx):
                 "read_file", "search_text", "artifact_read", "dependency_query", "run_subagent", "read_child_artifact",
                 "context_open", "context_search", "contract_detect_drift",
                 "contract_get_impact", "contract_get_changed_symbols",
-                "lesson_search", "lesson_list", "workbench", "decision_evidence",
+                "lesson_search", "lesson_list", "workbench", "decision_evidence", "experience_recall", "experience_nominate",
             }
             effective_tools = [
                 name for name in profile_tools if name in bounded_observe
@@ -502,6 +506,8 @@ def install(ctx):
             child_budget_request=dict(budget_request or {}),
             session=asset_session or (continuation.session if continuation is not None else None),
         )
+        if headings:
+            child.instruction_headings = (child.active_task_id, headings)
         if asset_binding:
             child.runtime_preferences["asset_execution"] = dict(asset_binding)
         if display_name:

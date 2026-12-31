@@ -6,8 +6,9 @@ import React, { memo, useEffect, useLayoutEffect, useRef, useState } from "react
 import { Box, Text } from "@anthropic/ink";
 import type { ScrollBoxHandle } from "@anthropic/ink";
 import type { BackendClient } from "../backend/client.js";
-import type { LoopData, ProcessInfo, ToolEvent } from "../hooks/useLoopData.js";
-import type { ChatMessage, StreamingRow, ChatScrollHandle, PendingDecision } from "../types.js";
+import {ConversationReadWarning} from "./ConversationReadWarning.js";
+import {conversationReadFailed,type LoopData, type ProcessInfo, type ToolEvent } from "../hooks/useLoopData.js";
+import type { DecisionFocus, ChatMessage, StreamingRow, ChatScrollHandle, PendingDecision } from "../types.js";
 import { colors, truncate, usePanelSize } from "../theme/index.js";
 import { sendRuntimeFeedback } from "../backend/tools.js";
 import { publishProcessStreamEvent, useProcessStream } from "../daemon/processStreams.js";
@@ -15,7 +16,8 @@ import type { StreamEvent } from "../daemon/streamEvents.js";
 import { useScrollInput } from "../input/runtime.js";
 import { agentLabel } from "../daemon/agentLabels.js";
 import { sendChat } from "../chat/sendChat.js";
-import { VirtualConversation } from "./VirtualConversation.js";
+import { isTerminalRound } from "../chat/conversationRounds.js";
+import { DecisionScrollHint, VirtualConversation } from "./VirtualConversation.js";
 
 // ── AgentDetail component ──────────────────────────────────
 
@@ -28,6 +30,7 @@ type Props = {
   rows: number;
   scrollChatRef: React.MutableRefObject<ChatScrollHandle | null>;
   feedbackStatus?: string;
+  historyUnavailable?: boolean;
   verbose?: boolean;
   client?: BackendClient;
   project?: string;
@@ -38,7 +41,7 @@ type Props = {
 };
 
 export const AgentDetail = memo(function AgentDetail({
-  process, toolEvents, messages, streaming, cols, rows, scrollChatRef, feedbackStatus, verbose = false, client, project,
+  process, toolEvents, messages, streaming, cols, rows, scrollChatRef, feedbackStatus, historyUnavailable, verbose = false, client, project,
   pendingDecision, decisionSelection = 0, decisionComposing = false, decisionSubmitting = false,
 }: Props) {
   const t=useCopy();
@@ -46,12 +49,14 @@ export const AgentDetail = memo(function AgentDetail({
   const width = Math.max(1, Math.min(terminalWidth, cols));
   const contentWidth = Math.max(1, width - 4);
   const scrollRef = useRef<ScrollBoxHandle>(null);
+  const decisionRef = useRef<DecisionFocus>(null);
   useScrollInput(scrollRef);
 
   useEffect(() => {
     const handle = scrollRef.current;
     scrollChatRef.current = handle
-      ? { scrollBy: (dy: number) => scrollViewport(handle,dy), scrollToBottom: () => handle.scrollToBottom() }
+      ? { scrollBy: (dy: number) => scrollViewport(handle,dy), scrollToBottom: () => handle.scrollToBottom(),
+          decision: () => decisionRef.current }
       : null;
     return () => { scrollChatRef.current = null; };
   }, [scrollChatRef]);
@@ -60,7 +65,10 @@ export const AgentDetail = memo(function AgentDetail({
 
   return (
     <Box flexDirection="column" paddingLeft={1} width={width} flexGrow={1}>
-      <Box flexShrink={0} minHeight={1}><Text bold wrap="truncate-end">{agentLabel(process)} · {label(processDisplayStatus(process),t)}</Text></Box>
+      <Box flexShrink={0} minHeight={1} justifyContent="space-between">
+        <Text bold wrap="truncate-end">{agentLabel(process,t)} · {label(processDisplayStatus(process),t)}</Text>
+        {pendingDecision ? <DecisionScrollHint scrollRef={scrollRef}/> : null}
+      </Box>
       {process.recovery?<Box flexShrink={0}><Text color={process.recovery.resume_forbidden?colors.danger:colors.warning}>
         {process.recovery.resume_forbidden?t({en:"Recovery blocked; inspect /detail.",zh:"当前禁止恢复，请在 /detail 查看恢复条件。"})
           :process.recovery.requires_manual_verification?t({en:"Manual verification required before resuming.",zh:"恢复前需要人工核验。"})
@@ -68,11 +76,13 @@ export const AgentDetail = memo(function AgentDetail({
       </Text></Box>:null}
       {process.worktree&&process.worktree.state!=="shared_workspace"&&process.worktree.state!=="isolated"
        ?<Text color={colors.warning}>{t({en:"Worktree: ",zh:"工作树："})}{label(process.worktree.state,t)}</Text>:null}
+      {historyUnavailable?<ConversationReadWarning hasHistory={messages.length>0}/>:null}
       {feedbackStatus?<Box flexShrink={0}><Text color={colors.accent}>{feedbackStatus}</Text></Box>:null}
 
       {/* Chat conversation */}
       <VirtualConversation
         scrollRef={scrollRef}
+        decisionRef={decisionRef}
         messages={visibleMessages}
         streaming={streaming}
         contentWidth={contentWidth}
@@ -132,7 +142,8 @@ export const AgentDetailScene = memo(function AgentDetailScene({
   // Keep the last live timeline visible until its durable outcome is present;
   // otherwise the subprocess's final tool/diff rows disappear for one refresh cycle.
   const durableOutcomePresent = Boolean(conv?.some((message) =>
-    message.process_id === activeAgentId && message.kind === "outcome" && !message.pending,
+    message.process_id === activeAgentId && !message.pending && isTerminalRound(message)
+      && (!process?.active_task_id || message.turn_id === process.active_task_id),
   ));
   const [feedbackStatus, setFeedbackStatus] = useState("");
   const decisionBusy = useRef(false);
@@ -191,7 +202,10 @@ export const AgentDetailScene = memo(function AgentDetailScene({
               setFeedbackStatus(t({en:"decision delivered",zh:"答复已送达"}));
               void loop.refresh();
             },
-            onError: (message) => {if (isCurrent()) setFeedbackStatus(t({en:`decision failed: ${message}`,zh:`答复提交失败：${message}`}));},
+            onError: (message, round) => {
+              if (isCurrent()) setFeedbackStatus(round?.status === "cancelled" ? label(round.status,t)
+                : t({en:`decision failed: ${message}`,zh:`答复提交失败：${message}`}));
+            },
           }).finally(() => {
             if (!isCurrent()) return;
             decisionBusy.current = false;
@@ -249,7 +263,7 @@ export const AgentDetailScene = memo(function AgentDetailScene({
   if (!process) {
     return (
       <Box paddingLeft={1} flexDirection="column">
-        <Text color={colors.danger}>{t({en:"Subprocess not found: ",zh:"未找到子进程："})}{activeAgentId}</Text>
+        <Text color={colors.danger}>{t({en:"Selected subprocess unavailable",zh:"所选子进程不可用"})}</Text>
         <Text dimColor>{t({en:"The process may have been removed or become unavailable.",zh:"该进程可能已被移除或暂时不可用。"})}</Text>
       </Box>
     );
@@ -262,6 +276,7 @@ export const AgentDetailScene = memo(function AgentDetailScene({
       process={process}
       toolEvents={loop.toolEvents}
       messages={conv ?? []}
+      historyUnavailable={conversationReadFailed(loop.storage,"agents")}
       streaming={processIsTerminal && durableOutcomePresent ? null : processStream}
       cols={cols}
       rows={rows}

@@ -47,6 +47,60 @@ def test_effort_rejects_foreign_model_unknown_level_missing_revision_without_a_w
     assert service.provider_effort_options()["state"]=="unknown"
 
 
+def test_route_select_commits_provider_model_and_effort_once_and_rejects_a_stale_draft(monkeypatch):
+    service = ApplicationServices()
+    first = configured(service)
+    second = configured(service)
+    assert first["id"] != second["id"]
+    snapshot = service.provider_route_options()
+    assert snapshot["active_provider"] == first["id"]
+    target = next(item for item in snapshot["providers"] if item["provider_id"] == second["id"])
+    assert set(target) == {"provider_id", "provider_name", "model_id", "revision", "models"}
+    args = dict(provider_id=second["id"], model_id="one", effort="high",
+                expected_revision=target["revision"], expected_active_provider=first["id"])
+    config_path = LLMConfigManager._config_path()
+    original = config_path.read_bytes()
+    writes = []
+    save = LLMConfigManager._save_unlocked
+
+    def record(config):
+        writes.append(config["active_provider"])
+        return save(config)
+
+    monkeypatch.setattr(LLMConfigManager, "_save_unlocked", staticmethod(record))
+    host = NativeHost(stdin=io.StringIO(), stdout=io.StringIO())
+    try:
+        host._active_processes["busy"] = {}
+        with pytest.raises(OperationError) as busy:
+            host._dispatch({"operation": "provider.route.select", "arguments": args})
+        assert busy.value.code == "PROVIDER_SWITCH_BUSY"
+        assert config_path.read_bytes() == original
+        host._active_processes.clear()
+        with pytest.raises(OperationError) as invalid:
+            host._dispatch({"operation": "provider.route.select", "arguments": {**args, "effort": "unavailable"}})
+        assert invalid.value.code == "EFFORT_NOT_DECLARED"
+        assert config_path.read_bytes() == original
+        result = host._dispatch({"operation": "provider.route.select", "arguments": args})
+        assert result["effective_from"] == "next_task" and not result["runtime_reload"]
+        assert writes == [second["id"]]
+        active = LLMConfigManager.get_active()
+        assert active.id == second["id"] and active.model_id == "one"
+        assert configured_runtime_provider().request_preferences == {"reasoning_effort": "high"}
+        for stale_active, stale_revision, code in [
+            (first["id"], target["revision"], "ACTIVE_PROVIDER_CHANGED"),
+            (second["id"], target["revision"], "PROVIDER_CONFIG_CHANGED"),
+        ]:
+            with pytest.raises(OperationError) as stale:
+                host._dispatch({"operation": "provider.route.select", "arguments": {
+                    **args, "effort": "low", "expected_active_provider": stale_active, "expected_revision": stale_revision,
+                }})
+            assert stale.value.code == code
+        assert writes == [second["id"]]
+    finally:
+        host._active_processes.clear()
+        host.close()
+
+
 def test_native_effort_switch_commits_while_busy_and_preserves_daemons_on_success_or_failure():
     service=ApplicationServices();created=configured(service);options=service.provider_effort_options()
     host=NativeHost(stdin=io.StringIO(),stdout=io.StringIO())

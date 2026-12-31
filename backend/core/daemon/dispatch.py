@@ -27,7 +27,7 @@ from backend.core.storage import StorageCommitUnknown, StorageReferenceMissing
 from backend.core.daemon.emit import _emit as _emit_global
 from backend.core.daemon.persist import _save_session_checkpoint
 from backend.core.daemon.policy_helpers import (
-    _snapshot_workspace, _harvest_from_rejection_chain, _resolve_llm_config, _runtime_llm_from_config,
+    _snapshot_workspace, _resolve_llm_config, _runtime_llm_from_config,
     _refresh_runtime_llm,
 )
 from backend.core.loop.models import ProcessStatus, RingLevel
@@ -55,6 +55,16 @@ def _resume_context_snapshot(process, context_snapshot, *, canonical_user_turn: 
     if context_snapshot is None and process is not None and not canonical_user_turn:
         return dict(process.read_context_snapshot()[0] or {})
     return context_snapshot
+
+
+def _update_turn_preferences(process, incoming, *, continuing: bool):
+    """An approval or recovery makes another RPC, but belongs to the same turn."""
+    preferences = process.runtime_preferences
+    first = preferences.get("request_started_at_utc") if continuing else None
+    preferences.pop("request_started_at_utc", None)
+    preferences.update(incoming or {})
+    if first:
+        preferences["request_started_at_utc"] = first
 
 
 def _normalize_context_signals(context_snapshot):
@@ -296,14 +306,12 @@ def _cmd_push(cmd, session, project, daemon_ctx, emit):
 
 
 def _cmd_trial(cmd, session, project, daemon_ctx, emit):
+    from backend.core.application import ApplicationServices
+    from backend.core.publish.legacy import trial_rows
     action = cmd.get("action", "list")
     if action == "list":
-        result = [
-            {"index": i, "hash": c.hash, "message": c.message,
-             "author": c.author, "date": c.date,
-             "triage": c.triage.value}
-            for i, c in enumerate(session.incoming_changes)
-        ]
+        session.step_check_trial()
+        result = trial_rows(session, compatibility=True)
         emit({"event": "command_result", "cmd": "trial",
               "result": result})
     elif action in ("accept", "promote", "discard"):
@@ -312,9 +320,20 @@ def _cmd_trial(cmd, session, project, daemon_ctx, emit):
             emit({"event": "command_result", "cmd": "trial",
                   "error": "index required"})
             return
-        ok = session.step_triage_incoming(idx, action)
+        change = ApplicationServices().triage_active_session(
+            session, idx, action, expected_revision=cmd.get("expected_revision", ""),
+        )
+        if change.get("stale"):
+            code = "LEGACY_SESSION_STALE" if change.get("session_stale") else "LEGACY_SELECTION_STALE"
+            if not cmd.get("expected_revision"):
+                code = "LEGACY_SELECTION_REQUIRED"
+            emit({"event": "command_result", "cmd": "trial", "result": "failed", "error": code})
+            return
         emit({"event": "command_result", "cmd": "trial",
-              "result": "ok" if ok else "failed"})
+              "result": "ok" if change["triaged"] else "failed",
+              **({"error": change["failure_code"]} if change.get("failure_code") else {})})
+    else:
+        emit({"event": "command_result", "cmd": "trial", "result": "failed", "error": "INVALID_ACTION"})
 
 
 def _cmd_session(cmd, session, project, daemon_ctx, emit):
@@ -377,27 +396,15 @@ def _cmd_reject(cmd, session, project, daemon_ctx, emit):
          "timestamp": datetime.now().isoformat()},
         correlation_id=session._correlation_id,
     )
-    entries = HistoryManager.load()
-    project_entries = [e for e in entries if e.project_name == project.name]
-    rejections = [e for e in project_entries if e.operation == "rejection"]
-    if len(rejections) >= 3:
-        recent = project_entries[-20:]
-        last_rej_idx = max(
-            (i for i, e in enumerate(recent) if e.operation == "rejection"),
-            default=-1,
-        )
-        if last_rej_idx >= 0:
-            post_rej = [e for i, e in enumerate(recent) if i > last_rej_idx
-                        and e.operation == "policy_check_result"
-                        and e.status == "success"]
-            if post_rej:
-                _harvest_from_rejection_chain(project.name, rejections, session)
+    rejection_count = sum(e.project_name == project.name and e.operation == "rejection"
+                          for e in HistoryManager.load())
     emit({"event": "command_result", "cmd": "reject",
-          "result": {"rejection_count": len(rejections)}})
+          "result": {"rejection_count": rejection_count}})
 
 
 def _process_status_payload(proc, *, presentation: dict | None = None) -> dict:
     """Canonical public process projection shared by every native status path."""
+    from backend.core.loop.permission_broker import pending_for_display
     proc_session = getattr(proc, "session", None)
     child_ids, child_contracts, child_reviews = proc.coordination_snapshot()
     worktree_path = getattr(proc, "worktree_path", "")
@@ -472,7 +479,7 @@ def _process_status_payload(proc, *, presentation: dict | None = None) -> dict:
             process_context.get("relationship_policy") or {}
         ),
         "coordination": coordination_summary_from_context(process_context),
-        "pending_decision": dict(proc.pending_decision) if proc.pending_decision else None,
+        "pending_decision": pending_for_display(proc.pending_decision, proc),
         "advancement": __import__("backend.core.loop.mechanisms", fromlist=["projection"]).projection(proc),
         "task_execution_policy": __import__("backend.core.loop.task_execution_policy", fromlist=["projection"]).projection(proc),
         "task_contract_revision": int((process_context.get("task_contract") or {}).get("revision", 0)),
@@ -538,6 +545,8 @@ def _cmd_loop_status(cmd, session, project, daemon_ctx, emit):
         )
         if isinstance(durable_root, dict) and durable_root.get("process_id"):
             processes[str(durable_root["process_id"])] = durable_root
+    from backend.core.loop.permission_broker import project_stored_permissions
+    processes = project_stored_permissions(processes)
     if apm is not None:
         presentations = read_storage_projection(
             "process_presentation", getattr(storage, "read_process_presentations", lambda: {})
@@ -883,6 +892,24 @@ def _btw_scope_snapshot(apm, process_ids: list[str], *, max_chars: int = 32000, 
     }
 
 
+def _decision_instruction(pending, answer, selected_option, *, resume_original_calls):
+    """Describe the committed choice without turning a rule into an order to use a tool."""
+    if resume_original_calls:
+        return ""
+    guidance = "Continue the same task under this decision."
+    if pending.get("kind") == "execution_policy":
+        outcome = ("Rules applied." if selected_option["action"] == "apply"
+                   else "Kept the previous rules. Do not repeat the cancelled proposal.")
+        guidance = (
+            f"{outcome} This choice concerns rules only. It grants no resource access. "
+            "If the original request only set conditions or exceptions, finish with a brief scope summary now. "
+            "Make no tool calls, including trial reads or permission requests. "
+            "Continue only work explicitly requested in addition to the rule, under the effective policy. "
+            "执行时只给工具自身的参数。不要复制规则的 action 字段，Gitgo 按当前规则决定是否询问。"
+        )
+    return f"[USER DECISION {pending['decision_id']}]\n{answer}\n{guidance}"
+
+
 def _cmd_task(cmd, session, project, daemon_ctx, emit):
     # A decision ticket and a mechanism revision must linearize on the same
     # admission fence. Provider execution happens on its separate run thread.
@@ -1032,12 +1059,13 @@ def _cmd_task_body(cmd, session, project, daemon_ctx, emit):
         return
 
     if action == "btw":
-        llm_provider = _refresh_runtime_llm(daemon_ctx, session.workspace_path)
-        if llm_provider is None:
+        review = cmd.get("experience_review")
+        llm_provider = _refresh_runtime_llm(daemon_ctx, session.workspace_path) if review is None else None
+        if review is None and llm_provider is None:
             cfg = _resolve_llm_config(str(session.workspace_path))
             if cfg:
                 llm_provider = _runtime_llm_from_config(cfg)
-        if llm_provider is None:
+        if review is None and llm_provider is None:
             emit({"event": "command_result", "cmd": "task",
                   "error": "LLM provider not configured"})
             return
@@ -1049,7 +1077,36 @@ def _cmd_task_body(cmd, session, project, daemon_ctx, emit):
         requested_process_ids = list(cmd.get("process_ids") or [])
         if not requested_process_ids and cmd.get("process_id"):
             requested_process_ids = [str(cmd.get("process_id"))]
-        parent_snapshot = _btw_scope_snapshot(apm, requested_process_ids, store=(daemon_ctx or {}).get("session_store"))
+        parent_snapshot = {}
+        if review is None and cmd.get("publish_evidence") is None:
+            parent_snapshot = _btw_scope_snapshot(apm, requested_process_ids, store=(daemon_ctx or {}).get("session_store"))
+        if review is not None:
+            from backend.core.application.services import ApplicationServices
+            from backend.core.application.experience_egress import review_provider
+            from backend.core.storage.models import ExperienceError
+
+            def authorized_context():
+                if not isinstance(review, dict) or review.get("approved") is not True:
+                    raise ExperienceError("EXPERIENCE_EGRESS_DENIED", "Approve the displayed review context first.")
+                scope = ApplicationServices().experience.pending_btw_context(
+                    project.name, review.get("project_id"), review.get("pending_id"), review.get("version"),
+                    working_draft=review.get("working_draft"),
+                )
+                if scope["context_id"] != review.get("context_id"):
+                    raise ExperienceError("EXPERIENCE_EGRESS_DENIED", "The review context or model changed. Reopen the review.")
+                return scope
+
+            try:
+                scope = authorized_context()
+                llm_provider = review_provider(scope["provider_id"], scope["provider_revision"], authorized_context)
+                parent_snapshot = {"experience_candidate": scope["context"]}
+            except ExperienceError as exc:
+                emit({"event": "command_result", "cmd": "task", "error": str(exc),
+                      "code": exc.code, "error_info": {"name": exc.code, "details": exc.details}})
+                return
+        if review is None and cmd.get("publish_evidence") is not None:
+            parent_snapshot = {"attached": False, "sources": [], "source_process_ids": [],
+                               "publish_observation": cmd["publish_evidence"]}
         if cmd.get("lesson_proposal") is not None:
             ref = cmd["lesson_proposal"]
             try:
@@ -1074,6 +1131,7 @@ def _cmd_task_body(cmd, session, project, daemon_ctx, emit):
                 return
         cancel_event = threading.Event()
         entry = {"cancel_event": cancel_event, "process": None, "thread": None}
+        sidecar_workspace = str(session.workspace_path) if review is None else ""
 
         @with_prompt_profile
         def run_btw_sidecar():
@@ -1081,7 +1139,7 @@ def _cmd_task_body(cmd, session, project, daemon_ctx, emit):
             try:
                 from backend.core.loop.executor import agent_step
                 from backend.core.loop.runtime import AgentRuntimeFactory, RuntimeSpec
-                profile_id = "supervisor.answer"
+                profile_id = "supervisor.chat" if review is not None else "supervisor.answer"
                 tool_names = CapabilityProfiles.resolve_tools(profile_id)
                 sidecar = AgentRuntimeFactory.create(RuntimeSpec(
                     role="btw-sidecar",
@@ -1091,7 +1149,7 @@ def _cmd_task_body(cmd, session, project, daemon_ctx, emit):
                     context_snapshot={"brief": "Isolated read-only BTW discussion."},
                     task_description=question[:200],
                     task_id=f"btw:{sidecar_id}",
-                    workspace_path=str(session.workspace_path),
+                    workspace_path=sidecar_workspace,
                     provider_id=str(getattr(llm_provider, "provider_id", "")),
                     model_id=str(getattr(llm_provider, "model_id", "")),
                     actor_kind="supervisor",
@@ -1119,8 +1177,12 @@ def _cmd_task_body(cmd, session, project, daemon_ctx, emit):
                 # not a new user goal. Passing the entire snapshot as the
                 # instruction duplicated it in alignment's original/current
                 # request and promoted quoted parent text into intent sources.
+                instructions = load_prompt('runtime/btw')
+                if review is not None:
+                    from backend.core.application.experience_redraft import draft_instruction
+                    instructions = draft_instruction(scope["context"]["kind"])
                 sidecar.session.append_host_steering(
-                    load_prompt('runtime/btw')
+                    instructions
                     + "\nPARENT_SNAPSHOT_DATA:\n"
                     + json.dumps(parent_snapshot, ensure_ascii=False, sort_keys=True),
                     steering_type='btw_parent_context', version=sidecar_id,
@@ -1139,7 +1201,7 @@ def _cmd_task_body(cmd, session, project, daemon_ctx, emit):
                     llm_provider=llm_provider,
                     instruction=question,
                     dispatcher=dispatcher,
-                    workspace_path=str(session.workspace_path),
+                    workspace_path=sidecar_workspace,
                     on_stream_event=emit_sidecar_event,
                 )
                 if sidecar.pending_decision:
@@ -1181,7 +1243,12 @@ def _cmd_task_body(cmd, session, project, daemon_ctx, emit):
                     "attached_source_count": len(parent_snapshot.get("sources") or []),
                 }
                 storage = (daemon_ctx or {}).get("storage") or getattr(apm, "storage", None)
-                if storage is not None and hasattr(storage, "commit_state_revision"):
+                if review is not None:
+                    from backend.core.application.experience_redraft import draft_patch
+                    authorized_context()
+                    if not task_error and result["status"] == "completed":
+                        result["experience_draft"] = draft_patch(scope["context"], result["answer"])
+                elif storage is not None and hasattr(storage, "commit_state_revision"):
                     from backend.core.loop.discussion_adoption import save_discussion
                     result.update(save_discussion(storage, sidecar_id, question, result, parent_snapshot.get("sources") or []))
                 # Completion publishes an idle boundary. Retire this worker
@@ -1194,9 +1261,10 @@ def _cmd_task_body(cmd, session, project, daemon_ctx, emit):
                 # The immutable discussion is the source, never an instruction
                 # or permission. Existing registered lifecycle consumers may
                 # classify/collect it while the main model keeps working.
-                from .discussion_delivery import notify_discussion
-                notify_discussion(result, apm, (daemon_ctx or {}).get("session_store"),
-                                  str(session.workspace_path), llm_provider, emit)
+                if review is None and cmd.get("publish_evidence") is None:
+                    from .discussion_delivery import notify_discussion
+                    notify_discussion(result, apm, (daemon_ctx or {}).get("session_store"),
+                                      str(session.workspace_path), llm_provider, emit)
                 if evq is not None:
                     evq.put({"event": "btw_completed", "sidecar_id": sidecar_id,
                              "usage": usage, "isolated": True})
@@ -1765,7 +1833,6 @@ def _cmd_task_body(cmd, session, project, daemon_ctx, emit):
         decision_before = {
             "preferences": copy.deepcopy(process.runtime_preferences),
             "batch": copy.deepcopy(process.pending_tool_batch),
-            "grants": copy.deepcopy(process.approval_grants),
             "result": process.result,
             "ledger_length": len(process.session.host_ledger),
             "force_compact": process.session.force_compact_requested,
@@ -1774,7 +1841,20 @@ def _cmd_task_body(cmd, session, project, daemon_ctx, emit):
         options = list(pending.get("options") or [])
         selected_index = None
         selected_option = None
-        if answer.startswith("Choose option "):
+        if pending.get("kind") in {"permission", "manual_execution", "execution_policy"}:
+            # A qualified reply is not an unconditional authorization. Preserve
+            # the legacy number-only form, but never ignore trailing text.
+            for index, option in enumerate(options):
+                choice = f"Choose option {index + 1}"
+                if answer in {choice, f"{choice}: {option.get('label', '')}"}:
+                    selected_index, selected_option = index, dict(option)
+                    break
+            if selected_option is None:
+                emit({"event": "command_result", "cmd": "task",
+                      "error": ("PERMISSION_DECISION_SELECTION_REQUIRED" if pending["kind"] == "permission"
+                                else "DECISION_SELECTION_INVALID")})
+                return
+        elif answer.startswith("Choose option "):
             selection_text = answer.removeprefix("Choose option ").split(":", 1)[0].strip()
             if selection_text.isdigit():
                 candidate_index = int(selection_text) - 1
@@ -1806,16 +1886,26 @@ def _cmd_task_body(cmd, session, project, daemon_ctx, emit):
             except ValueError as exc:
                 emit({"event": "command_result", "cmd": "task", "error": str(exc)})
                 return
-        if pending.get("kind") == "permission" and selected_option is None:
-            emit({"event": "command_result", "cmd": "task",
-                  "error": "PERMISSION_DECISION_SELECTION_REQUIRED"})
-            return
-        if pending.get("kind") == "permission" and selected_option is not None:
+        if pending.get("kind") == "permission":
             selected_action = str(selected_option.get("action", ""))
-            from backend.core.loop.permission_broker import grant_from_decision
-            approval_grant = grant_from_decision(process, pending, selected_action)
-            if isinstance(process.pending_tool_batch, dict):
-                process.pending_tool_batch["decision_action"] = selected_action
+            from backend.core.loop.permission_broker import (
+                finish_grant_checkpoint, grant_from_decision, permission_decision_is_current,
+            )
+            batch = process.pending_tool_batch
+            if (not permission_decision_is_current(process, pending)
+                    or (isinstance(batch, dict) and batch.get("decision_id") != decision_id)):
+                emit({"event": "command_result", "cmd": "task", "error": "PERMISSION_DECISION_MISMATCH"})
+                return
+            approval_grant = grant_from_decision(process, pending, selected_action, checkpoint=True)
+            if selected_action in {"allow_once", "allow_task"} and approval_grant is None:
+                # No successful reply, ledger entry or resume without a grant.
+                # Keep the original card actionable so the user can refuse it.
+                emit({"event": "command_result", "cmd": "task",
+                      "error": "PERMISSION_APPROVAL_UNAVAILABLE",
+                      "message": "This approval is no longer valid. Deny the request and ask for a new one."})
+                return
+            if isinstance(batch, dict):
+                batch["decision_action"] = selected_action
         policy_proposal = None
         if pending.get("kind") == "execution_policy":
             action_choice = (selected_option or {}).get("action")
@@ -1897,12 +1987,15 @@ def _cmd_task_body(cmd, session, project, daemon_ctx, emit):
             process.result = decision_before["result"]
             process.runtime_preferences = decision_before["preferences"]
             process.pending_tool_batch = decision_before["batch"]
-            process.approval_grants = decision_before["grants"]
+            if approval_grant is not None:
+                finish_grant_checkpoint(process, approval_grant, committed=False)
             del process.session.host_ledger[decision_before["ledger_length"]:]
             process.session.force_compact_requested = decision_before["force_compact"]
             process.session.context_abort_requested = decision_before["context_abort"]
             emit({"event": "command_result", "cmd": "task", "error": f"DECISION_CHECKPOINT_FAILED:{exc}"})
             return
+        if approval_grant is not None:
+            finish_grant_checkpoint(process, approval_grant, committed=True)
         if (pending.get("permission_request") or {}).get("lesson_checker_change"):
             if process.task_budget is not None:process.task_budget.resume_from_user()
             from backend.core.knowledge.checker import apply_decision
@@ -1942,9 +2035,9 @@ def _cmd_task_body(cmd, session, project, daemon_ctx, emit):
         resume_original_calls = bool(process.pending_tool_batch and (
             pending.get("kind") in {"permission", "manual_execution", "runtime_checkpoint"}
             or process.pending_tool_batch.get('semantic_boundary')))
+        instruction = _decision_instruction(
+            pending, answer, selected_option, resume_original_calls=resume_original_calls)
         if process.parent_id:
-            instruction = ("" if resume_original_calls
-                           else f"[USER DECISION {decision_id}]\n{answer}\nContinue the same task under this decision.")
             apm.resume_child(process.process_id, instruction)
             emit({"event": "command_result", "cmd": "task", "result": {
                 "status": "running", "process_id": process.process_id, "task_id": process.active_task_id}})
@@ -1964,11 +2057,7 @@ def _cmd_task_body(cmd, session, project, daemon_ctx, emit):
             "actor_kind": process.actor_kind,
             "capability_profile_id": process.capability_profile_id,
             "max_steps": process.max_steps,
-            "instruction": (
-                "" if resume_original_calls
-                else f"[USER DECISION {decision_id}]\n{answer}\n"
-                     "Continue the same task under this decision."
-            ),
+            "instruction": instruction,
         }
         action = "chat"
         if evq is not None:
@@ -2408,10 +2497,9 @@ def _cmd_task_body(cmd, session, project, daemon_ctx, emit):
             if process.active_task_id != task_id:
                 from backend.core.loop.read_approval import revoke_read_requests
                 revoke_read_requests(process)
+            _update_turn_preferences(process, cmd.get("runtime_preferences"),
+                continuing=not canonical_user_turn and process.active_task_id == task_id)
             process.active_task_id = task_id
-            process.runtime_preferences.update(
-                dict(cmd.get("runtime_preferences") or {})
-            )
             if context_snapshot:
                 process.replace_context_snapshot(context_snapshot)
 
@@ -2500,6 +2588,7 @@ def _cmd_task_body(cmd, session, project, daemon_ctx, emit):
             session.workspace_path, task_id,
             storage=(daemon_ctx or {}).get("storage"),
         )
+        process.runtime_preferences["experience_trace_id"] = trace.trace_id
         if boundary_compaction_failure is not None:
             trace.append(boundary_compaction_failure)
         trace.append({

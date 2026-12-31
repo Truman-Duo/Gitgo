@@ -1,0 +1,1 @@
+在旧 Lesson 库中查找语义相近的规则。项目亲历、共享案例和获准的记忆文件由 experience_recall 提供。

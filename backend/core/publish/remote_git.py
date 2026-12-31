@@ -4,11 +4,16 @@ from .git import CandidateGit, OID
 from .state import PublishError
 
 
+def remote_name(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,255}", value):
+        raise PublishError("PUBLISH_INVALID_REMOTE")
+    return value
+
+
 class RemoteGit:
     def __init__(self, workspace, remote):
-        if not isinstance(remote, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,255}", remote):
-            raise PublishError("PUBLISH_INVALID_REMOTE")
-        self.git, self.remote = CandidateGit(workspace), remote
+        self.remote = remote_name(remote)
+        self.git = CandidateGit(workspace)
 
     def observe(self, ref, *, identity=""):
         binding = {"expected": identity}

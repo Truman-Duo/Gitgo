@@ -12,7 +12,7 @@ from backend.core.update.health import frozen_health_check
 from backend.core.update.tree import tree_digest
 from tests.test_update_manifest import signing
 from tests.test_update_transaction import Crash
-from tests.test_update_two_frozen_versions import actual_lab
+from tests.test_update_two_frozen_versions import actual_lab, version_panel, ProfileRoundTrip
 
 pytestmark = pytest.mark.skipif(sys.platform != "darwin" or not os.environ.get("GITGO_UPDATE_PREVIOUS_STAGE")
     or not os.environ.get("GITGO_UPDATE_CANDIDATE_STAGE"), reason="Requires two fresh actual macOS bundles")
@@ -24,17 +24,20 @@ def request(store, selected):
 
 
 def test_actual_quiescent_mac_upgrade_and_retained_rollback(actual_lab):
-    store, prepare, boot, before, old, new, _ = actual_lab
+    store, prepare, boot, before, old, new, env = actual_lab
+    profile = ProfileRoundTrip(env)
     _, selected = prepare()
     assert handoff.strategy(store) == "immediate"
     # No running old app was launched beyond bounded --version. This is an
     # explicit engine laboratory, not the production handoff/reboot wrapper.
     assert handoff._perform_request(store, request(store, selected)).status == "committed"
     boot(new)
+    profile.work_after_upgrade()
     water = store._ledger()["watermarks"]
     previous = store.rollback_selection()
     assert store._rollback(previous["rollback_id"], health_check=frozen_health_check).status == "rolled_back"
     boot(old)
+    profile.verify_retained()
     assert tree_digest(store.root / "active") == before and store._ledger()["watermarks"] == water
 
 
@@ -134,12 +137,12 @@ def confirm_with_actual_ui(store, env, expected_status, *, automatic=False, deta
         start = len(output); send("\x1b"); wait_for("No projects yet.", after=start)
         if expected_status is None:
             return
-        # The initial menu shows only eight commands; /update is below that
-        # visible window. Wait for the opened editor, not an offscreen item.
+        # The version command can be outside the initial visible menu.
+        command, title = version_panel(store._ledger()["current"]["version"])
         screen.forget_history()
         start = len(output); send("/"); wait_for("/archive", after=start)
         prefix = "/"
-        for letter in ("quit" if automatic else "update"):
+        for letter in ("quit" if automatic else command):
             start = len(output); send(letter); prefix += letter
             wait_for(prefix, after=start)
         assert not termios.tcgetattr(master)[0] & termios.ICRNL, "Mac PTY still translates Enter to newline"
@@ -147,7 +150,7 @@ def confirm_with_actual_ui(store, env, expected_status, *, automatic=False, deta
         if automatic:
             wait_for("Quit Gitgo", after=start)
         else:
-            wait_for("Gitgo Software Update", after=start)
+            wait_for(title, after=start)
             wait_for("Downloaded and verified")
             activate_menu_item(screen, "Review restart / update", send, pump)
             wait_for("attempt the selected update?")

@@ -62,3 +62,24 @@ def test_public_fetch_retains_local_address_rejection(tmp_path_factory):
     ctx=context(tmp_path_factory,[tool.name])
     result=ToolPipeline().execute({'name':tool.name,'args':{'url':'http://127.0.0.1/private'}},tool,ctx,'blocked')
     assert result.is_error and result.data['error']=='WEB_FETCH_BLOCKED_URL'
+
+def test_network_advice_distinguishes_public_reads_from_online_execution(tmp_path_factory):
+    from backend.core.prompt_templates import load_prompt
+    from backend.core.loop.agent_tool import ApprovalMode
+
+    tools = build_workspace_tools(tmp_path_factory)
+    for name in ("web_fetch", "web_search"):
+        tool = tools[name]
+        assert tool.approval == ApprovalMode.ALLOW
+        assert "task rule" in tool.description
+    assert "SDK" in tools["web_fetch"].description
+    for name in ("exec_command", "shell_script", "run_test"):
+        tool = tools[name]
+        if name == "run_test":
+            assert tool.validate_execution_contract() == data_broker("tests.workspace.run")
+        else:
+            assert tool.isolated
+        assert "network access" in tool.description and "live SDK test" in tool.description
+    authoring = load_prompt("tools/author_tool")
+    assert "does not disable isolation or grant network egress" in authoring
+    assert "processes or network" not in authoring

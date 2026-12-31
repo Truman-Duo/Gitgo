@@ -43,21 +43,25 @@ export function useLLMConfig(client: BackendClient | null, project = "") {
   const [failoverOrder, setFailoverOrder] = useState<string[]>([]);
   const [failoverRoutes,setFailoverRoutes]=useState<Record<string,string[]>>({});
   const [failoverRevision,setFailoverRevision]=useState("");
+  const [routesUnverified, setRoutesUnverified] = useState(false);
   const [health, setHealth] = useState<Record<string, {breaker_state: string; failures: number | null}>>({});
   const { loading, error, run, setError } = useAsyncPoll(true);
   const switching=useRef(false);
 
   const fetchStatus = useCallback(async ({background=false}={}) => {
     if (!client) return;
-    await run(async () => {
+    return run(async () => {
       const result: any = await llmStatus(client);
       if (result?.error) throw new Error(String(result.error));
       setProviders(sortByName((result?.providers || []) as LLMProvider[]));
       setActiveProvider(result?.active_provider || "");
+      const routes: Record<string, string[]> = result?.failover_routes
+        || (result?.active_provider ? {[result.active_provider]: result?.failover_order || []} : {});
       setFailoverEnabled(Boolean(result?.failover_enabled));
       setFailoverOrder(result?.failover_order || []);
-      setFailoverRoutes(result?.failover_routes || (result?.active_provider?{[result.active_provider]:result?.failover_order || []}:{}));
+      setFailoverRoutes(routes);
       setFailoverRevision(result?.failover_revision || "");
+      setRoutesUnverified(false);
       setError(result?.credential_cleanup?.pending
         ? "Configuration saved; old credential cleanup pending. Retry the operation or uninstall cleanup." : null);
       // A background configuration refresh must not reread an entire project
@@ -67,6 +71,8 @@ export function useLLMConfig(client: BackendClient | null, project = "") {
         const status: any = await loopStatus(client, project);
         setHealth(Object.fromEntries((status?.providers || []).map((p: any) => [p.id, p])));
       }
+      return {routes, enabled: result?.failover_enabled, revision: result?.failover_revision,
+        ids: (result?.providers || []).map((provider: LLMProvider) => provider.id) as string[]};
     },{loading:!background});
   }, [client, project, run, setError]);
 
@@ -124,20 +130,46 @@ export function useLLMConfig(client: BackendClient | null, project = "") {
     }
   }, [client, fetchStatus, setError]);
 
+  const readFailover = useCallback(async () => {
+    const current = await fetchStatus({background:true});
+    if (current && typeof current.enabled === "boolean") return current;
+    // Do not let a stale snapshot stand in for a failed post-write read.
+    setRoutesUnverified(true);
+    setError(null);
+    return null;
+  }, [fetchStatus, setError]);
+
   const configureFailover = useCallback(async (enabled: boolean, order?: string[],providerId?:string,revision?:string) => {
-    if (!client) return false;
+    if (!client) return {state:"failed"} as const;
     try {
-      const result: any = await llmFailoverConfigure(client, enabled, order,providerId,revision);
-      if (result?.error) { setError(result.error); return false; }
-      await fetchStatus();
-      return true;
-    } catch (e: any) { setError(e.message); return false; }
-  }, [client, fetchStatus, setError]);
+      const saved: any = await llmFailoverConfigure(client, enabled, order,providerId,revision);
+      if (saved?.error) throw new Error(String(saved.error));
+      // Read back the same owner's queue. A write acknowledgement alone
+      // cannot position the cursor after another settings window intervenes.
+      const current = await readFailover();
+      if (!current) return {state:"unconfirmed"} as const;
+      const queue = providerId ? current.routes[providerId] || [] : [];
+      if (current.enabled !== enabled || (saved?.failover_revision && current.revision !== saved.failover_revision)
+          || (providerId && (!current.ids.includes(providerId) || !Array.isArray(queue)
+            || queue.length !== order?.length || queue.some((id, i) => id !== order[i] || !current.ids.includes(id))))) {
+        return {state:"changed"} as const;
+      }
+      return {state:"saved", queue} as const;
+    } catch (e: any) {
+      if (e?.code === "FAILOVER_CONFIG_CHANGED" || String(e?.message || e).includes("FAILOVER_CONFIG_CHANGED")) {
+        const current = await readFailover();
+        return current ? {state:"changed"} as const : {state:"unconfirmed"} as const;
+      }
+      // A lost response does not tell us whether the operation committed.
+      setRoutesUnverified(true);
+      return {state:"unconfirmed"} as const;
+    }
+  }, [client, readFailover]);
 
   return {
     providers,
     activeProvider,
-    failoverEnabled, failoverOrder, failoverRoutes,failoverRevision,configureFailover, health,
+    failoverEnabled, failoverOrder, failoverRoutes,failoverRevision,configureFailover, routesUnverified, readFailover, health,
     loading,
     error,
     fetchStatus,

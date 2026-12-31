@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import React, { useContext } from 'react';
+import React, { useContext, useState } from 'react';
 import Text from '../components/Text.js';
 import type { Color, Styles } from '../core/styles.js';
 import { getTheme, type Theme } from './theme-types.js';
@@ -8,6 +8,7 @@ import { useTheme } from './ThemeProvider.js';
 /** Colors uncolored ThemedText in the subtree. Precedence: explicit `color` >
  *  this > dimColor. Crosses Box boundaries (Ink's style cascade doesn't). */
 export const TextHoverColorContext = React.createContext<keyof Theme | undefined>(undefined);
+const InlineActionForeground = React.createContext<Color | undefined>(undefined);
 
 export type Props = {
   /**
@@ -93,6 +94,8 @@ export default function ThemedText({
   const [themeName] = useTheme();
   const theme = getTheme(themeName);
   const hoverColor = useContext(TextHoverColorContext);
+  const inheritedActionForeground = useContext(InlineActionForeground);
+  const [actionHovered, setActionHovered] = useState(false);
 
   // Resolve theme keys to raw colors
   const resolvedColor =
@@ -102,10 +105,19 @@ export default function ThemedText({
         ? (theme.inactive as Color)
         : resolveColor(color, theme);
   const resolvedBackgroundColor = resolveColor(backgroundColor, theme);
+  let actionForeground = inheritedActionForeground;
+  if (actionHovered) {
+    // Keep selected labels legible on their existing light selection block.
+    const darkOnBlock = resolvedBackgroundColor &&
+      (resolvedColor === '#000000' || resolvedColor === 'rgb(0,0,0)' || resolvedColor === 'ansi:black');
+    actionForeground = darkOnBlock
+      ? resolveColor('remember', getTheme('light'))
+      : resolveColor(!resolvedColor || resolvedColor === theme.text ? 'suggestion' : 'text', theme);
+  }
 
   return (
     <Text
-      color={resolvedColor}
+      color={actionForeground ?? resolvedColor}
       backgroundColor={resolvedBackgroundColor}
       bold={bold}
       italic={italic}
@@ -113,8 +125,12 @@ export default function ThemedText({
       strikethrough={strikethrough}
       inverse={inverse}
       wrap={wrap}
+      onActionHover={setActionHovered}
     >
-      {children}
+      {/* Inline text shares the hit rectangle of its outer label. */}
+      <InlineActionForeground.Provider value={actionForeground}>
+        {children}
+      </InlineActionForeground.Provider>
     </Text>
   );
 }

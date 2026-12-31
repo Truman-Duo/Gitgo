@@ -86,6 +86,103 @@ def test_query_is_short_paged_and_original_evidence_is_complete(runtime):
     assert complete['content'] == body
 
 
+def test_delegate_mode_keeps_owned_receipt_reader_without_issuing_workspace_access(runtime):
+    from backend.core.loop.tool_surface import _select_authorized_tools
+    from backend.core.loop.tools import ToolRegistry
+
+    _, p, store, _ = runtime
+    p.replace_context_snapshot({"task_contract": {"execution_mode": "delegate", "revision": 1}})
+    p.tool_registry = ToolRegistry(["wait_agents", "tool_result_open", "read_file"])
+    catalog = tools_for(runtime)
+    # Include a workspace capability that must stay filtered out.
+    catalog["read_file"] = object()
+    surface, _ = _select_authorized_tools(p, catalog)
+    assert "read_file" not in surface
+    assert "wait_agents" in surface and "tool_result_open" in surface
+    desc = store._storage.put_tool_result("parent receipt", process_id=p.process_id,
+        task_id=p.active_task_id, tool_name="wait_agents")
+    assert surface["tool_result_open"].execute({"locator": desc["locator"]})["content"] == "parent receipt"
+    p.tool_registry = ToolRegistry(["wait_agents"])
+    assert "tool_result_open" not in _select_authorized_tools(p, catalog)[0]
+
+
+def test_result_reader_requires_process_ownership_even_with_a_valid_locator(runtime):
+    _, p, store, _ = runtime
+    tool = tools_for(runtime)["tool_result_open"]
+    body = '{"detail":"other process"}'
+    desc = store._storage.put_tool_result(body, process_id="another-process",
+        task_id=p.active_task_id, tool_name="wait_agents")
+    for extra in ({}, {"json_pointer": "/detail"}, {"query": "other"}):
+        rejected = tool.execute({"locator": desc["locator"], **extra})
+        assert rejected.get("error") == "TOOL_RESULT_LOCATOR_INVALID"
+        assert "content" not in rejected
+    # Content deduplication must retain both explicit ownership records.
+    second = store._storage.put_tool_result(body, process_id=p.process_id,
+        task_id=p.active_task_id, tool_name="wait_agents")
+    assert desc["locator"] == second["locator"]
+    assert tool.execute({"locator": desc["locator"]})["content"] == body
+
+
+def test_reviewer_can_only_follow_the_current_delegated_evidence(runtime):
+    from backend.core.loop.context_store import build_context_tools
+
+    manager, owner, store, root = runtime
+    def retain(text):
+        return store._storage.put_tool_result(text, process_id=owner.process_id,
+            task_id=owner.active_task_id, tool_name="wait_agents")["locator"]
+
+    selected, unrelated = retain("delegated"), retain("unrelated")
+    reviewer = SimpleNamespace(
+        process_id="independent", session=owner.session, actor_kind="reviewer",
+        capability_profile_id="review.independent", review_target_id=owner.process_id,
+        parent_id=owner.process_id, _manager=manager,
+        runtime_preferences={"review_evidence_source": {
+            "locator": selected, "owner_process_id": owner.process_id,
+            "owner_task_id": owner.active_task_id,
+        }},
+    )
+    reader = build_context_tools(reviewer, str(root))["tool_result_open"]
+    assert reader.execute({"locator": selected})["content"] == "delegated"
+    assert reader.execute({"locator": unrelated})["error"] == "TOOL_RESULT_LOCATOR_INVALID"
+    reviewer.runtime_preferences["review_evidence_source"]["owner_task_id"] = "previous-task"
+    assert reader.execute({"locator": selected})["error"] == "TOOL_RESULT_LOCATOR_INVALID"
+    reviewer.process_id = ""
+    assert reader.execute({"locator": unrelated})["error"] == "TOOL_RESULT_LOCATOR_INVALID"
+
+
+def test_answer_review_distinguishes_context_from_sealed_result(runtime):
+    _, p, _, _ = runtime
+    tools = tools_for(runtime)
+    ref = "context:agent-outcomes/root/child@sha256:" + "0" * 64
+    result = tools["review_child_outcome"].execute({"process_id": "child", "result_ref": ref,
+        "verdict": "approved", "summary": "Checked."})
+    assert not result["accepted"] and result["error"] == "INVALID_TOOL_ARGUMENTS"
+    assert "outcome_ref" in result["message"] and "process_id" in result["message"]
+    with pytest.raises(ValueError, match="context_open"):
+        tools["read_child_artifact"].prepare_args({"process_id": "child", "path": ref})
+    path = {"process_id": "child", "path": "assets/example.txt"}
+    assert tools["read_child_artifact"].prepare_args(path) == path
+    assert p.approval_grants == []
+
+
+def test_wait_feedback_routes_final_answers_separately_from_deliveries():
+    from backend.core.loop.model_feedback import child_results_feedback
+
+    normal = {"status": "completed", "lifecycle_finalized": True, "closeout_state": "finalized",
+              "response_excerpt": "answer", "outcome_ref": "context:agent-outcomes/root/child@latest",
+              "answer_review": True}
+    data = {"agents": {"child": normal, "running": {**normal, "status": "running"},
+        "sealing": {**normal, "lifecycle_finalized": False},
+        "sealed": {**normal, "delivery_call": {"arguments": {"result_ref": "result-abc"}}}}}
+    view = child_results_feedback({}, deepcopy(data))
+    guide = view["agents"]["child"]["review_call"]
+    assert guide["tool"] == "review_child_outcome" and guide["arguments"] == {"process_id": "child"}
+    assert "verdict" in guide["required_decision"] and "summary" in guide["required_decision"]
+    assert "context_open" in guide["required_decision"]
+    assert all("review_call" not in view["agents"][key] for key in ("running", "sealing", "sealed"))
+    assert view["ready_deliveries"][0]["result_ref"] == "result-abc"
+
+
 def add_test(p, root, *, name='original', receipt_id='test-receipt', **fields):
     (root / 'subject.py').write_text('original behavior', encoding='utf-8')
     receipt = dict(receipt_id=receipt_id, task_id=p.active_task_id, tool_name='run_test',

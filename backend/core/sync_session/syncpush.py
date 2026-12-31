@@ -6,7 +6,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from backend.core.config import ConfigManager
 from backend.core.operations import push_to_backup, sync_to_backup
 
 from backend.core.sync_session.models import SessionStage
@@ -206,19 +205,13 @@ class SyncPushMixin:
                                       {"feature": feature_name}, correlation_id=self._correlation_id)
                 observe("contract_update", update_contract)
 
-                def harvest():
-                    from backend.core.knowledge.lesson import harvest_lessons
-                    harvested = harvest_lessons(self.workspace_path, self.project.name,
-                                               tech_stack=self.project.commit_format.get("prefix", ""))
-                    if harvested:
-                        _HM.add_operation(self.project.name, "governance_lesson", "success",
-                                          {"harvested_count": len(harvested)}, correlation_id=self._correlation_id)
-                observe("lesson_harvest", harvest)
-
             commit_hash = observe("workspace_head", lambda: self.ws_git_runner.rev_parse("HEAD", timeout=15)) or ""
             if commit_hash:
-                self.project.sync_base = commit_hash
-                observe("sync_base_configuration", lambda: ConfigManager.save(self.config))
+                def record_progress():
+                    if not self._advance_head(commit_hash, trial=False):
+                        raise RuntimeError("Sync target or base changed since the session started")
+
+                observe("sync_base_configuration", record_progress)
             observe("sync_summary_history", lambda: _HM.add_entry(
                 project_name=self.project.name, file_count=len(selected), commit_hash=commit_hash,
                 commit_message=fc.message, workspace=str(self.workspace_path),

@@ -17,7 +17,7 @@ from backend.core.update.tree import tree_digest
 from backend.core.update.installation import open_managed
 from backend.core.update.persistence import lock_file
 from backend.core.update.validation import UpdateError
-from tests.test_update_two_frozen_versions import actual_lab, finish_disposable_handoff
+from tests.test_update_two_frozen_versions import actual_lab, finish_disposable_handoff, ProfileRoundTrip
 from tests.test_update_manifest import signing
 from tests.test_update_transaction import Crash
 
@@ -26,7 +26,8 @@ pytestmark = pytest.mark.skipif(os.name != "nt" or not os.environ.get("GITGO_UPD
 
 
 def test_real_windows_upgrade_rollback_keep_program_and_user_data(actual_lab, monkeypatch):
-    store, prepare, boot, before, old, new, _ = actual_lab
+    store, prepare, boot, before, old, new, env = actual_lab
+    profile = ProfileRoundTrip(env)
     service, selected = prepare()
     with handoff.launch_session(store) as nonce:
         monkeypatch.setenv(handoff.SESSION_ENV, nonce)
@@ -34,6 +35,7 @@ def test_real_windows_upgrade_rollback_keep_program_and_user_data(actual_lab, mo
         result = handoff._consume_request(store, nonce, 75, finish_disposable_handoff())
         assert result.status == "committed", result
     boot(new)
+    profile.work_after_upgrade()
     water = store._ledger()["watermarks"]
     selection = store.rollback_selection()
     assert selection is not None, store.rollback_blocker()
@@ -43,6 +45,7 @@ def test_real_windows_upgrade_rollback_keep_program_and_user_data(actual_lab, mo
         result = handoff._consume_request(store, nonce, 75, finish_disposable_handoff())
         assert result.status == "rolled_back", result
     boot(old)
+    profile.verify_retained()
     assert tree_digest(store.root / "active") == before
     assert store._ledger()["watermarks"] == water
 

@@ -1,4 +1,6 @@
-"""Startup skips discovery only when no verified terminal will be launched."""
+"""Startup keeps optional tools off the path to a usable conversation."""
+from pathlib import Path
+import subprocess
 import sys
 
 import pytest
@@ -6,6 +8,23 @@ import pytest
 from backend.core import terminal_launcher as terminals
 from backend.core.application import ApplicationServices, OperationError
 from backend.core.config import ConfigManager
+
+
+def test_daemon_registers_publish_tools_without_loading_remote_clients():
+    # A fresh process avoids test collection imports hiding eager dependencies.
+    check = """
+import sys
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+before = set(sys.modules)
+from backend.core.tools.publish_service import build_publish_tools
+tools = build_publish_tools(SimpleNamespace(name="test", workspace_path=sys.argv[1]))
+assert tools["publish_diff"].read_only
+assert tools["publish_release"].approval_per_invocation
+assert "publish_release_run" not in tools
+assert not ({"backend.core.publish.service", "backend.remote.github", "httpx"} & (set(sys.modules) - before))
+"""
+    subprocess.run([sys.executable, "-B", "-c", check, str(Path(__file__).resolve().parents[1])], check=True)
 
 
 @pytest.mark.parametrize("launcher,attached,configured", [
@@ -57,3 +76,11 @@ def test_application_default_catalog_and_startup_use_distinct_read_paths(monkeyp
     assert services.config_terminals(startup=True, attached=True) == {"source": "startup", "attached": True, "display_metrics": metrics}
     with pytest.raises(OperationError):
         services.config_terminals(startup="true")
+
+
+def test_windows_terminal_does_not_use_classic_console_metrics(monkeypatch):
+    from backend.core.terminal_metrics import console_display_metrics
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("WT_SESSION", "dashboard-test")
+    assert console_display_metrics() is None

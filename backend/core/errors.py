@@ -312,7 +312,7 @@ _DEFINITIONS = (
      procedure="admission"),
     ErrorDefinition(
         "GITGO-E3110", "TOOL_NOT_STARTED",
-        "The tool call was not started because its provider turn was rolled back.",
+        "The tool call was not started. Check the recorded reason before considering another attempt.",
         True, "inspect_current_state_then_retry_if_safe",
      procedure="admission"),
     ErrorDefinition(
@@ -402,7 +402,8 @@ _DEFINITIONS = (
      procedure="permission"),
     ErrorDefinition(
         "GITGO-E3205", "TOOL_PERMISSION_DENIED",
-        "The user denied this exact tool invocation.",
+        "The user denied this exact tool invocation. Do not ask again or use another tool "
+        "for the same effect. Continue independent permitted work if requested.",
         False, "change_strategy_or_stop_truthfully",
      procedure="permission"),
     ErrorDefinition(
@@ -717,7 +718,7 @@ _DEFINITIONS += (
     ErrorDefinition("GITGO-E3513", "READ_ERROR", "The selected file could not be read; inspect the concrete diagnostic before changing path or access strategy.", True, "inspect_read_diagnostic", "file_access"),
     ErrorDefinition("GITGO-E3527", "READ_ACCESS_DENIED", "The selected resource could not be accessed under the current native permissions. This does not establish that it is missing.", False, "inspect_native_read_access", "file_access"),
     ErrorDefinition("GITGO-E3528", "NOT_A_DIRECTORY", "The selected resource is not a directory.", True, "select_directory_or_read_file", "file_access"),
-    ErrorDefinition("GITGO-E3514", "FILE_MUTATION_BUSY", "Another cooperating writer holds the candidate mutation lock; this candidate did not start committing.", True, "inspect_writer_then_refresh_target_version", "file_mutation"),
+    ErrorDefinition("GITGO-E3514", "FILE_MUTATION_BUSY", "Could not acquire the file lock. Another operation or a Windows read approval may hold it. No change was committed. Wait for release, then check the file version before trying again.", True, "inspect_writer_then_refresh_target_version", "file_mutation"),
     ErrorDefinition("GITGO-E3515", "FILE_MUTATION_FAILED", "A file commit or its observation failed. Inspect actual per-file effects and any retained recovery reference before replanning.", False, "inspect_file_effects_before_replanning", "file_mutation"),
     ErrorDefinition("GITGO-E3516", "FILE_CHANGED_AFTER_COMMIT", "The observed target or retained deletion differs from the inspected candidate; effects are uncertain.", False, "inspect_committed_and_recovery_versions", "file_mutation"),
     ErrorDefinition("GITGO-E3517", "PATCH_UNSUPPORTED", "The text candidate interface cannot represent this patch or it exceeds its declared bounds. No formal file was changed.", True, "choose_a_supported_candidate_representation", "file_mutation"),

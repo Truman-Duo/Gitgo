@@ -23,6 +23,7 @@ ELEMENTS = {
 }
 CATALOG_VERSION = digest(ELEMENTS)
 MANDATORY = ("task.contract", "task.alignment", "task.completion")
+DEPENDENCY_KINDS = ("file", "tool", "lesson", "experience")
 CONSUMER_ORDER = {name: index for index, name in enumerate(("task.contract", "task.plan", "task.discussion",
     "task.related_work", "task.alignment", "task.advancement", "task.lesson", "task.completion"))}
 
@@ -123,8 +124,9 @@ def maintenance_schema():
     texts = {"type": "array", "items": text}
     step = {"type": "object", "properties": {"id": text, "goal": text, "depends_on": texts,
         "tools": texts, "resources": texts, "verification": text}, "required": ["id", "goal", "verification"], "additionalProperties": False}
-    dependency = {"type": "object", "properties": {"kind": {"type": "string", "enum": ["file", "tool", "lesson"]},
-        "id": text, "affected_tools": texts}, "required": ["kind", "id"], "additionalProperties": False}
+    dependency = {"type": "object", "properties": {"kind": {"type": "string", "enum": list(DEPENDENCY_KINDS)},
+        "id": {**text, "description": "For experience, copy the request_id of a recent available experience_recall open or source in this task."},
+        "affected_tools": texts}, "required": ["kind", "id"], "additionalProperties": False}
     candidate = {"type": "object", "properties": {**{name: text for name in
         ("source", "affected", "reason", "consequence", "work", "verification", "owner")},
         "evidence_kind": {"type": "string", "enum": ["observed", "declared", "inferred"]}},

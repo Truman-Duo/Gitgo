@@ -20,6 +20,7 @@ export type ProjectRow = ProjectInfo & {
   techStack: string;
   daemonOnline: boolean;
   stateAvailable: boolean;
+  summaryPending?: boolean;
   stateError?: string;
   countScope?: string;
   activeProcessCount: number;
@@ -65,12 +66,12 @@ export function useGitgoData(
   const projectIdsRef = useRef<Record<string, string>>(projectIndex());
   const eventSequenceRef = useRef(0);
   const eventTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const ownerRef = useRef({client, active: false});
+  const ownerRef = useRef({client, active: false, initialized: false});
   const fetchInFlightRef = useRef<{owner: typeof ownerRef.current; queued: boolean} | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   useLayoutEffect(() => {
-    const owner = {client, active: true};
+    const owner = {client, active: true, initialized: false};
     ownerRef.current = owner;
     summariesRef.current = projectIndex();
     identitiesRef.current = projectIndex();
@@ -90,6 +91,7 @@ export function useGitgoData(
       ...project, pendingLessons: 0, features: 0, constraints: 0, techStack: "-",
       daemonOnline: Boolean(summary.daemon_online),
       stateAvailable: summary.state_available !== false,
+      ...(summary.summary_pending === true ? {summaryPending:true} : {}),
       stateError: String(summary.summary_error || ""),
       countScope: String(summary.count_scope || ""),
       activeProcessCount: Number(summary.active_process_count || 0),
@@ -116,15 +118,17 @@ export function useGitgoData(
     }
     const flight = {owner, queued: false};
     fetchInFlightRef.current = flight;
+    if (!owner.initialized) setLoading(true);
     try {
       do {
         flight.queued = false;
         const requestEvents = eventSequenceRef.current;
         try {
-          const overview: any = await projectOverview(client);
+          const overview: any = await projectOverview(client, !owner.initialized && client.supportsOperation?.("project.overview") === true);
           if (!current()) return;
-          const projectList: Array<ProjectInfo & {runtime_summary?: Summary}> =
-            Array.isArray(overview?.projects) ? overview.projects : [];
+          if (!Array.isArray(overview?.projects)) throw new Error("PROJECT_OVERVIEW_UNAVAILABLE");
+          const projectList: Array<ProjectInfo & {runtime_summary?: Summary}> = overview.projects;
+          owner.initialized = true;
           const observations = projectIndex<Observation>();
           const identities = projectIndex<string>();
           const projectIds = projectIndex<string>();

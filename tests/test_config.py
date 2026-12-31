@@ -180,6 +180,30 @@ def test_legacy_privacy_fields_migrate_to_canonical_outbound_policy():
     assert project.outbound_policy["deep_scan"] is True
 
 
+def test_external_editor_accepts_only_an_installed_executable_or_default(tmp_path_factory):
+    import os
+    import pytest
+    from backend.core.application import ApplicationServices, OperationError
+
+    ConfigManager.save(Config(projects=[]))
+    service = ApplicationServices()
+    tmp_path = tmp_path_factory
+    app = tmp_path / ("My editor.exe" if os.name == "nt" else "My editor")
+    app.touch()
+    app.chmod(0o755)
+    document = tmp_path / "notes.txt"
+    document.touch()
+    document.chmod(0o644)
+    service.config_set("external_editor", f'"{app}"')
+    for invalid in [document, tmp_path, tmp_path / "missing.exe", app.name, f"{app} --wait"]:
+        with pytest.raises(OperationError) as failure:
+            service.config_set("external_editor", str(invalid))
+        assert failure.value.code == "INVALID_EXTERNAL_EDITOR"
+        assert service.config_get()["external_editor"] == str(app)
+    service.config_set("external_editor", "")
+    assert service.config_get()["external_editor"] == ""
+
+
 def test_keyboard_preset_persists_and_rejects_invalid_updates():
     from backend.core.application import ApplicationServices, OperationError
     import pytest

@@ -1,8 +1,11 @@
-Inspect task state or propose execution rules when the user asks to restrict tools or change task approvals. This tool grants no capabilities or permissions.
+Only for an exact reader rule / 只限读取工具, submit alone: {"operation":"propose_execution_policy","execution_policy":{"rules":[{"tool":"read_file","action":"ask","arguments":{"path":"notes.txt"}}]}}. Never covers all access paths.
 
 Execution rules from the main conversation
-- When the user requests an actual execution rule change, use operation=propose_execution_policy and execution_policy. For example, “Don't use shell scripts in this task or its subtasks” becomes {"include_children":true,"rules":[{"tool":"shell_script","action":"deny"}]} when no other rule is present. Send the proposal in the conversation and wait for the actual decision card. A draft is not applied.
-- Supply only changed fields. A supplied rules array replaces the existing rules, so preserve unrelated entries when revising one rule. Read status if you need the current rules. allow_only is the business-tool allowlist or null. Use exact tool names and literal public arguments, not semantic guesses.
+- When the user requests an execution rule change, use operation=propose_execution_policy and execution_policy. Submit one proposal alone. Wait for acceptance before starting dependent work, including reads.
+- For example, on a task with default rules, “ask each time this task uses the file reader on notes.txt, keep normal permissions for other reads” becomes {"include_children":false,"rules":[{"tool":"read_file","action":"ask","arguments":{"path":"notes.txt"}}]}. The rule describes a future call. When the path is given, use that spelling directly without inspecting the filesystem. Leave ordinary reads under their existing permissions.
+- A whole-tool rule can omit arguments. For example, “don't use shell scripts in this task or its subtasks” becomes {"include_children":true,"rules":[{"tool":"shell_script","action":"deny"}]} on a task with default rules.
+- Arguments match the submitted public values literally. Different tools and different path spellings have their own admission checks. If the user asks for every way of accessing a file, explain the available tool and argument scope and ask whether that narrower rule meets their request.
+- Supply only changed fields. A supplied rules array replaces the existing rules, so preserve unrelated entries when revising one rule. Read status if you need the current rules. allow_only lists business tool names or is null. For “leave the rest unchanged”, preserve unrelated rules and omit allow_only. Do not add file exceptions or allow actions. Use exact tool names and literal public arguments, not semantic guesses.
 - deny blocks the call, ask uses existing exact approval, and manual_exempt skips MANUAL advancement only. Use a clarification when the user's intended tool, action or scope cannot be determined. Keep requests to merely discuss a rule in the conversation.
 
 Execution allowance
@@ -22,7 +25,8 @@ Scope updates
 - Keep unresolved choices in the existing request_user_decision/engineering_workflow path.
 
 Maintenance fields
-- plan: summary, steps [{id,goal,depends_on,tools,resources,verification}] and optional dependencies [{kind:file|tool|lesson,id,affected_tools}]. Steps describe intended work, never self-asserted completion.
+- plan: summary, steps [{id,goal,depends_on,tools,resources,verification}] and optional dependencies [{kind:file|tool|lesson|experience,id,affected_tools}]. Steps describe intended work, never self-asserted completion.
+- For a plan that depends on an approved observation, copy the available open or source request_id from Experience references into the experience dependency id. If open only lists sources, use the source page you relied on. List the affected tools if the dependency only concerns particular steps. A search hit or a past example that inspired an independent check needs no binding.
 - related_review: summary and candidates [{source,affected,reason,consequence,work,verification,owner,evidence_kind:observed|declared|inferred}]. If no extra work is warranted, record the evidence-based reason with an empty candidate list.
 - resolve_changes: [{id,reason}]. For one resolution with a submitted field delta Runtime binds contract_fields. For multiple resolutions supply each one's contract_fields [goal|deliverables|acceptance_criteria|uncertainties|engineering_workflow]. question_ids and work_item_ids are optional actual current identities.
 - resolve_maintenance: actual trigger ids. adopt_related: proposed candidate ids.

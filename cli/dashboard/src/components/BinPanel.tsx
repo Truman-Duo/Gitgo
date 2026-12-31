@@ -5,6 +5,7 @@ import type { FooterConfig } from "./CommandBar.js";
 import { BinWorkspace } from "./BinWorkspace.js";
 
 type Props = {
+  initialTab?: "delay";
   client: BackendClient;
   cmdInput: UseTextInputReturn;
   onFooter: (cfg: FooterConfig | null) => void;
@@ -13,10 +14,10 @@ type Props = {
 };
 
 export const BinPanel = memo(function BinPanel({
-  client, cmdInput, onFooter, onDismiss, onRefresh,
+  client, cmdInput, onFooter, onDismiss, onRefresh, initialTab,
 }: Props) {
   return (
-    <BinWorkspace client={client} cmdInput={cmdInput} onFooter={onFooter}
+    <BinWorkspace initialTab={initialTab} client={client} cmdInput={cmdInput} onFooter={onFooter}
       onDismiss={onDismiss} onRefresh={onRefresh}/>
   );
 });

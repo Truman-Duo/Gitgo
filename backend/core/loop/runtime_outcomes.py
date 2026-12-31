@@ -15,6 +15,7 @@ def _compact_receipt(receipt: dict) -> dict:
         "evidence_state", "runtime_cleanup", "business_state", "launch_state",
         "runtime_exit_code", "reported_facts", "execution_basis", "native_producers",
         "task_id", "test_id", "test_target", "test_passed", "test_seeds",
+        "experience_binding", "web_search_change",
         "dynamic_tool_name", "definition_digest", "definition_version",
         "producer_completed", "producer_exit_code", "producer_observation", "producer_launch_state", "producer_runtime_exit_code", "input_applicability", "output_publication",
         "definition_steps", "child_receipt_ids", "file_mutations", "lesson_feedback_id", "candidate_sha256",
@@ -68,14 +69,8 @@ def _delegated_outcome_metadata(process: AgentProcess) -> list[dict]:
     return outcomes
 
 
-def _make_result(process: AgentProcess, session: "AgentSession",
-                 response: str, *, duration_ms: float = 0.0,
-                 error_code: str = "", error_message: str = "",
-                 error_details: dict | None = None, error_retryable: bool | None = None,
-                 outcome_status: OutcomeStatus | None = None,
-                 doom_loop: bool = False,
-                 window_action: str = "none",
-                 window_usage_ratio: float = 0.0) -> dict:
+def _turn_timing(process: AgentProcess, duration_ms: float = 0.0) -> tuple[float, dict]:
+    """One durable task clock across RPCs, plus this execution segment."""
     started = getattr(process, "_turn_started_monotonic", None)
     if started is not None:
         duration_ms = max(0.0, (time.monotonic() - started) * 1000)
@@ -97,6 +92,22 @@ def _make_result(process: AgentProcess, session: "AgentSession",
             duration_ms = max(agent_duration_ms, durable_wall_ms, 0.0)
         except (TypeError, ValueError, OverflowError):
             pass
+    return duration_ms, {
+        "request_started_at": request_started_at,
+        "agent_elapsed_ms": round(agent_duration_ms, 3),
+        "end_to_end_elapsed_ms": round(duration_ms, 3),
+    }
+
+
+def _make_result(process: AgentProcess, session: "AgentSession",
+                 response: str, *, duration_ms: float = 0.0,
+                 error_code: str = "", error_message: str = "",
+                 error_details: dict | None = None, error_retryable: bool | None = None,
+                 outcome_status: OutcomeStatus | None = None,
+                 doom_loop: bool = False,
+                 window_action: str = "none",
+                 window_usage_ratio: float = 0.0) -> dict:
+    duration_ms, timing = _turn_timing(process, duration_ms)
     if process.status in (ProcessStatus.CANCELLED, ProcessStatus.CANCELLING):
         outcome_status = OutcomeStatus.CANCELLED
     if outcome_status is None:
@@ -132,9 +143,20 @@ def _make_result(process: AgentProcess, session: "AgentSession",
     task_receipts = list(process.tool_receipts)[int(
         getattr(process, "_turn_tool_receipts_start", 0) or 0
     ):]
+    from .protocol_tools.experience import capture_assessment
+    assessment = capture_assessment(process) if outcome_status != OutcomeStatus.AWAITING_USER else None
     from backend.core.mechanism_runtime.application import projection
+    # One task may span several permission checkpoints. Never select the
+    # last of several writes, or inherit an earlier task's configuration.
+    task_id = process.active_task_id or process.process_id
+    search_changes = [
+        item["web_search_change"] for item in process.tool_receipts
+        if item.get("tool_name") == "configure_capability" and isinstance(item.get("web_search_change"), dict)
+        and (item.get("task_id") or (item.get("tool_approval") or {}).get("task_id")) == task_id
+        and (item.get("tool_approval") or {}).get("task_id", task_id) == task_id
+    ]
     wire = TaskOutcome(
-        task_id=process.active_task_id or process.process_id,
+        task_id=task_id,
         process_id=process.process_id,
         status=outcome_status,
         process_status=process.status.value,
@@ -179,6 +201,8 @@ def _make_result(process: AgentProcess, session: "AgentSession",
                 if process.pending_decision is not None else None
             ),
             "tool_receipts": [_compact_receipt(item) for item in task_receipts],
+            **({"web_search_change": search_changes[0]} if len(search_changes) == 1 else {}),
+            **({"experience_capture": assessment} if assessment is not None else {}),
             "task_tree_budget": (
                 process.task_budget.snapshot() if process.task_budget is not None else None
             ),
@@ -186,11 +210,7 @@ def _make_result(process: AgentProcess, session: "AgentSession",
             "completion_stages": [{key: item[key] for key in
                 ('id', 'definition_id', 'definition_revision', 'epoch', 'phase', 'effective_ref', 'completion')}
                 for item in projection(process) if item['completion']['reviews']],
-            "timing": {
-                "request_started_at": request_started_at,
-                "agent_elapsed_ms": round(agent_duration_ms, 3),
-                "end_to_end_elapsed_ms": round(duration_ms, 3),
-            },
+            "timing": timing,
         },
     ).to_dict()
     # Per-call usage remains durable in Trace events.  Keep only a bounded
@@ -220,9 +240,7 @@ def _error_result(process: AgentProcess, code: str, message: str) -> dict:
             or process.active_task_id or process.process_id
         )},
     ).to_dict()
-    started = getattr(process, "_turn_started_monotonic", None)
-    if started is not None:
-        wire["duration_ms"] = max(0.0, (time.monotonic() - started) * 1000)
+    wire["duration_ms"], wire["metadata"]["timing"] = _turn_timing(process)
     if process.mailbox is not None:
         process.mailbox.close(message)
     process.result = wire

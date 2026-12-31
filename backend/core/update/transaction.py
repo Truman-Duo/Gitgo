@@ -279,13 +279,16 @@ class InstallationStore:
         """Read the admitted generation, not the first installation's writers."""
         path = path or self.root / "active"
         identity = identity or self._ledger()["current"]
-        if not self._matches(path, identity):
+        from .tree import tree_snapshot
+        if path.is_symlink() or not path.is_dir():
+            reject("UPDATE_RECOVERY_REQUIRED", "Data contract generation missing")
+        digest, entries = tree_snapshot(path)
+        if digest != identity["tree_sha256"]:
             reject("UPDATE_RECOVERY_REQUIRED", "Data contract generation changed")
         if self.SIMULATION and not (path / "update-data-contract.json").exists():
             return DataCompatibility.parse(self.registration["data_compatibility"])
         from .contracts import _metadata
-        from .tree import inventory
-        contract = _metadata(path, "update-data-contract.json", {item["path"]: item for item in inventory(path)})
+        contract = _metadata(path, "update-data-contract.json", {item["path"]: item for item in entries})
         return DataCompatibility.parse(contract["data_compatibility"])
 
     def _move(self, source, target, expected=None):
@@ -318,7 +321,9 @@ class InstallationStore:
         from .data_upgrade import JOURNAL
         self._guard()
         txn = self._ledger()["transaction"]
-        if txn is not None and txn["state"] == "COMMITTED" and (self.root / "transactions" / txn["id"] / JOURNAL).exists():
+        if (txn is not None and txn["state"] == "COMMITTED"
+                and (self.root / "transactions" / txn["id"] / JOURNAL).exists()
+                and self._rollback_details() is None):
             return "UPDATE_REVERSE_MIGRATION_REQUIRED"
         return None
 
@@ -330,6 +335,10 @@ class InstallationStore:
         locally recorded tree is the authority, not a newly supplied manifest.
         No database/config rollback, directory scanning or arbitrary downgrade.
         """
+        details = self._rollback_details()
+        return details[0] if details else None
+
+    def _rollback_details(self):
         from types import SimpleNamespace
         import hashlib
         from .tree import encode
@@ -338,32 +347,41 @@ class InstallationStore:
         txn = ledger["transaction"]
         if txn is None or txn["state"] != "COMMITTED": return None
         from .data_upgrade import JOURNAL
-        if (self.root / "transactions" / txn["id"] / JOURNAL).exists():
-            # Reverting a program must not silently restore a pre-migration
-            # snapshot over newer user work. A reverse adapter is a separate,
-            # explicit data operation, not ordinary program rollback.
-            return None
+        from .data_transition import reviewed_program_rollback
+        from .bootstrap_contract import ENGINE_DELEGATION_APIS
         active, old, new, failed = self._slots(txn)
-        if (not self._matches(active, txn["new"]) or not self._matches(old, txn["old"])
-                or new.exists() or new.is_symlink() or failed.exists() or failed.is_symlink()):
+        if new.exists() or new.is_symlink() or failed.exists() or failed.is_symlink():
             reject("UPDATE_RECOVERY_REQUIRED", "Retained rollback layout changed")
+        journal = old.parent / JOURNAL
+        if journal.is_symlink():
+            reject("UPDATE_DATA_JOURNAL", "Data publication evidence is redirected")
+        if journal.exists() and self.registration.get("bootstrap_api") not in ENGINE_DELEGATION_APIS:
+            return None
+        current = self.data_compatibility(active, txn["new"])
+        previous = self.data_compatibility(old, txn["old"])
+        if journal.exists():
+            if not reviewed_program_rollback(txn["old"]["version"], previous, txn["new"]["version"], current):
+                return None
+        elif current != previous:
+            reject("UPDATE_DATA_JOURNAL", "Data publication evidence missing")
         product = json_object((old / "product.json").read_bytes(), 64 * 1024)
         build = json_object((old / "build-manifest.json").read_bytes(), 2 * 1024**2)
         expected = SimpleNamespace(product_id=self.registration["product_id"], version=txn["old"]["version"],
             platform=self.registration["platform"], architecture=self.registration["architecture"],
             source_commit=build["source"]["commit"], source_tree=build["source"]["tree"],
-            data_compatibility=self.data_compatibility(old, txn["old"]))
+            data_compatibility=previous)
         if product.get("version") != expected.version:
             reject("UPDATE_PACKAGE_CONTRACT", "Retained version differs from recorded predecessor")
         verify_bundle_contract(old, expected)
         identity = {"installation_id": ledger["installation_id"], "transaction_id": txn["id"],
                     "current": ledger["current"], "previous": txn["old"]}
-        return {"rollback_id": hashlib.sha256(encode(identity)).hexdigest(), "version": expected.version}
+        selection = {"rollback_id": hashlib.sha256(encode(identity)).hexdigest(), "version": expected.version}
+        return selection, previous, current
 
     def _rollback(self, rollback_id, *, health_check, checkpoint=lambda _: None):
         """Fixed-bootstrap driver. Preflight predecessor before durable intent."""
         digest(rollback_id)
-        with self._operation():
+        with self._operation(), ExitStack() as data_scope:
             selection = self.rollback_selection()
             if selection is None or selection["rollback_id"] != rollback_id:
                 reject("UPDATE_SELECTION_STALE", "Retained rollback selection changed")
@@ -385,11 +403,17 @@ class InstallationStore:
                     "source_commit": build["source"]["commit"], "source_tree": build["source"]["tree"], "passed": True}
                 if type(report) is not HealthReport or asdict(report) != expected:
                     reject("UPDATE_HEALTH_FAILED", "Retained predecessor startup failed")
-                if self.rollback_selection() != selection:
+                details = self._rollback_details()
+                if not details or details[0] != selection:
                     reject("UPDATE_RECOVERY_REQUIRED", "Payload changed during rollback preflight")
             except Exception:
                 return TransactionResult("failed", ledger["current"]["version"], "UPDATE_HEALTH_FAILED")
             checkpoint("user_rollback_health_passed")
+            _, previous, current = details
+            retain = previous != current
+            if retain:
+                from .data_transition import retain_live_data
+                data_scope.enter_context(retain_live_data(self, txn, previous, current))
             # Reuse the original transaction's known old/new slots and sole
             # ledger. Its high water is preserved. Crash recovery now completes
             # the explicit rollback; no second journal or guessed old payload.
@@ -397,9 +421,9 @@ class InstallationStore:
             try:
                 self._save(ledger, "ROLLBACK", failure="UPDATE_USER_ROLLBACK")
                 checkpoint("user_rollback_intent")
-                return self._recover_locked(checkpoint=checkpoint)
+                return self._recover_locked(checkpoint=checkpoint, data_locks_held=retain)
             except Exception:
-                result = self._recover_locked(checkpoint=checkpoint)
+                result = self._recover_locked(checkpoint=checkpoint, data_locks_held=retain)
                 if result.status == "committed":
                     return TransactionResult("failed", result.version, "UPDATE_OPERATION_FAILED")
                 return result
@@ -417,7 +441,17 @@ class InstallationStore:
             from .data_transition import reopen_transition
             data_upgrade = reopen_transition(self, transaction)
             if data_upgrade is not None and transaction["state"] != "ROLLED_BACK":
-                data_upgrade.recover(committed=transaction["state"] == "COMMITTED", checkpoint=checkpoint, locks_held=data_locks_held)
+                # Explicit program rollback follows a successful data commit.
+                # An interrupted upgrade, by contrast, must restore its originals.
+                retain = transaction["state"] == "ROLLBACK" and transaction["failure_code"] == "UPDATE_USER_ROLLBACK"
+                if retain and not data_locks_held:
+                    from .data_transition import retain_live_data
+                    previous = self.data_compatibility(old if old.exists() else active, transaction["old"])
+                    current = self.data_compatibility(failed if failed.exists() else active, transaction["new"])
+                    with retain_live_data(self, transaction, previous, current):
+                        return self._recover_locked(checkpoint=checkpoint, data_locks_held=True)
+                data_upgrade.recover(committed=transaction["state"] == "COMMITTED" or retain,
+                                     checkpoint=checkpoint, locks_held=data_locks_held)
             old_id, new_id = transaction["old"], transaction["new"]
             # Inspect all recorded slots. Never remove, overwrite, or adopt an
             # unknown directory, including a symlink/dangling link at a slot.

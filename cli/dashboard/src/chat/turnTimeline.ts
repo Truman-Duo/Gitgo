@@ -6,7 +6,9 @@ import type { TraceRecord } from "../traceView.js";
 import {updatePublicProgress,isRuntimePreparation} from "./publicProgress.js";
 import {withRequestContext} from "./requestInputs.js";
 import {traceRefs} from "./traceSource.js";
+import {toolCallKey} from "./toolResult.js";
 import {progressIdentity} from "./publicProgress.js";
+import {displaySections, toolResultFacts} from "./toolResult.js";
 
 export type TurnTimelineModel = {
   activity: StreamActivity[];
@@ -16,7 +18,7 @@ export type TurnTimelineModel = {
 };
 
 function callKey(event: TraceRecord): string {
-  return `${String(event.process_id || "host")}:${String(event.tool_call_id || event.tool_name || "")}`;
+  return toolCallKey(event.process_id, event.tool_call_id, event.tool_name);
 }
 
 /**
@@ -121,8 +123,8 @@ export function timelineFromTrace(
         tool_name: String(event.tool_name || "tool"),
         tool_call_id: String(event.tool_call_id || ""),
         target: String(event.target || ""), allowed: true,
-        status_label: "running", duration_ms: 0,
-        timestamp: String(event.time || ""), is_running: true, state: "running",
+        status_label: "pending", duration_ms: 0,
+        timestamp: String(event.time || ""), is_running: false, state: "pending",
         actor_label, process_id: String(event.process_id || ""),
         detail_ref: String(event.detail_ref || "") || undefined,
         trace_refs,
@@ -135,6 +137,13 @@ export function timelineFromTrace(
     if (event.event === "tool_context_prepared") {
       const index=toolIndex.get(callKey(event));
       if(index!==undefined)tools[index]={...tools[index],context_only:true,is_running:false,state:"pending"};
+      continue;
+    }
+    if (event.event === "tool_progress" && event.status === "running") {
+      const index=toolIndex.get(callKey(event));
+      if(index!==undefined && tools[index].state === "pending"){
+        tools[index]={...tools[index],is_running:true,state:"running",timestamp:String(event.time || tools[index].timestamp)};
+      }
       continue;
     }
     if (event.event === "tool_result") {
@@ -155,12 +164,13 @@ export function timelineFromTrace(
       const failed = Boolean(event.is_error);
       tools[index] = {
         ...tools[index], allowed: !failed, is_running: false,
-        state: failed ? "error" : "completed",
+        ...toolResultFacts(event),
         status_label: failed ? "ERROR" : "OK",
         duration_ms: Number(event.duration_ms || 0),
         result_text: String(event.result_preview || event.error || ""),
+        display_preview: displaySections(event.display_preview),
         compact_summary: String(event.compact_summary || "") || undefined,
-        blocked_reason: failed ? String(event.error || "tool failed") : undefined,
+        argument_preview: event.argument_preview as Record<string,unknown>|undefined ?? tools[index].argument_preview,
         diff: String(event.diff || "") || undefined,
         detail_ref: String(event.detail_ref || tools[index].detail_ref || "") || undefined,
         trace_refs: [...(tools[index].trace_refs || []), ...trace_refs],

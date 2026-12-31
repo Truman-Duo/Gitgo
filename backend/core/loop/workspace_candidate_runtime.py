@@ -30,8 +30,8 @@ def _failure(code, detail):
 
 
 class WorkspaceCandidateRuntime(FileCandidateRuntime):
-    def is_current(self):
-        if not super().is_current():
+    def is_current(self, *, grant=None):
+        if not super().is_current(grant=grant):
             return False
         import sys
         if sys.platform == "darwin":
@@ -105,7 +105,11 @@ class WorkspaceCandidateRuntime(FileCandidateRuntime):
             finally:
                 if isinstance(self.last_render.get("cleanup"), dict):
                     runtime_metadata["cleanup"] = self.last_render["cleanup"]
-            if reference:
+            if record and "index_selection" in record and result.get("input_applicability") != "current":
+                # A concurrent add/reset need not change a single file. Also
+                # withhold the selection if persisting or verifying it failed.
+                record["result"] = {}
+            elif reference:
                 result.update(candidate_ref=reference, candidate_source=source)
             if record:
                 result["candidate_render"] = record.get("producer", {})
@@ -154,7 +158,8 @@ class WorkspaceCandidateRuntime(FileCandidateRuntime):
                     and (result.get("lesson_feedback") or {}).get("feedback_id")):
                 from backend.core.prompt_templates import load_prompt
                 result["continuation_guidance"] = load_prompt("tools/workspace_candidate_continue").strip()
-            if reference and (not result.get("error") or result.get("producer_failed")):
+            if reference and (not result.get("error") or result.get("producer_failed")
+                              or (record and "index_selection" in record and not record.get("members"))):
                 try:
                     storage.release_state_ref(_NAMESPACE, key, expected_ref=reference)
                 except Exception as exc:
@@ -165,10 +170,10 @@ class WorkspaceCandidateRuntime(FileCandidateRuntime):
     def preview(self, handler, inputs, timeout, *, trusted_arguments, copy_inputs, diagnostics, input_names=(), input_image=None):
         """Disposable native execution; never stores or publishes output files."""
         if handler not in {"authored_python", "authored_privileged_python", "authored_host_python", "run_test", "run_publish_plugins", "run_publish_build",
-                           "workbench_python", "workbench_cloc"} or any(
+                           "workbench_python", "workbench_cloc", "workbench_debug_python"} or any(
                 k not in {"_dynamic_spec", "_host_results"} for k in trusted_arguments):
             raise SandboxDenied("SANDBOX_POLICY_INVALID", "Unknown private self-test contract")
-        if input_image is not None and (handler not in {"workbench_cloc", "run_test"} or copy_inputs):
+        if input_image is not None and (handler not in {"workbench_cloc", "workbench_debug_python", "run_test"} or copy_inputs):
             raise SandboxDenied("SANDBOX_POLICY_INVALID", "An explicit input image requires code analysis or registered tests")
         self.trusted_arguments = json.loads(_encode(trusted_arguments))
         self.result_kind, self.collect_outputs, self.copy_inputs = "authored", False, copy_inputs
@@ -218,6 +223,14 @@ class WorkspaceCandidateRuntime(FileCandidateRuntime):
             if not self.is_current() or self.ctx.is_cancelled():
                 raise SandboxDenied("TOOL_CANCELLED", "Task changed or cancelled before producer launch")
             actual = {**command_args, **self.trusted_arguments, "_workspace": str(stage)}
+            inventory = None
+            if handler == self.tool.name == "exec_command" and self.result_kind == "command":
+                from .git_inventory import command_inventory
+                inventory = command_inventory(root, before, command_args, timeout)
+                if inventory is not None:
+                    if not self.is_current() or self.ctx.is_cancelled():
+                        raise SandboxDenied("TOOL_CANCELLED", "Task changed during Git inventory")
+                    actual["_git_inventory"] = inventory
             invocation = NativeInvocation.compile(handler, actual, timeout, owner=self.owner, registration=self.registration)
             if lifecycle:
                 from dataclasses import replace
@@ -296,6 +309,8 @@ class WorkspaceCandidateRuntime(FileCandidateRuntime):
                     "preview_outputs": preview_outputs}
             after = capture(stage, output=True)
             batch = project(root, before, after, operation=self.tool.name)
+            if inventory is not None and batch.members:
+                raise SandboxDenied("COMMAND_DENIED", "A Git inventory cannot produce file changes")
             original_bytes = {name: raw for name, raw, _ in before.files}
             rows = [{"path": c.path.relative_to(root).as_posix(), "operation": c.operation,
                      "before": base64.b64encode(original_bytes.get(c.path.relative_to(root).as_posix(), b"")).decode(),
@@ -305,6 +320,7 @@ class WorkspaceCandidateRuntime(FileCandidateRuntime):
                 failed = bool(result.get("error")) or result.get("success") is False or result.get("passed") is False
                 result = {"tool_output": result, **({"success": False, "error": result.get("error") or "CUSTOM_TOOL_EXECUTION_FAILED"} if failed else {})}
             return {"version": 1, "result_kind": self.result_kind, "versions": before.versions, "directories": before.directories,
+                    **({"index_selection": hashlib.sha256(_encode(inventory)).hexdigest()} if inventory is not None else {}),
                     "members": rows, "result": result, "producer": self.last_render}
         finally:
             if retired:
@@ -329,6 +345,12 @@ class WorkspaceCandidateRuntime(FileCandidateRuntime):
             return _failure("FILE_CANDIDATE_STALE", "Task or tool binding changed before publication")
         def current():
             image = capture(root)
+            if "index_selection" in record:
+                from .git_inventory import command_inventory
+                arguments = record["identity"]["arguments"]
+                inventory = command_inventory(root, image, arguments, int(arguments.get("timeout") or 12))
+                if hashlib.sha256(_encode(inventory)).hexdigest() != record["index_selection"]:
+                    return False
             return (_encode(image.versions) == _encode(record["versions"])
                     and list(image.directories) == list(record["directories"]))
         try:

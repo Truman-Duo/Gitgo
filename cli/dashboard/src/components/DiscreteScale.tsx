@@ -4,7 +4,7 @@ import {colors,truncate} from "../theme/index.js";
 import {geometry} from "../theme/tokens.js";
 
 /** Controlled, bounded horizontal scale; the scene owns keys and persistence. */
-export function DiscreteScale({items,value,width,startLabel,endLabel}:{items:{id:string;label:string}[];value:string;width:number;startLabel?:string;endLabel?:string}){
+export function DiscreteScale({items,value,width,startLabel,endLabel,onSelect}:{items:{id:string;label:string}[];value:string;width:number;startLabel?:string;endLabel?:string;onSelect?:(id:string)=>void}){
  const selected=Math.max(0,items.findIndex(item=>item.id===value));
  const cell=Math.max(1,Math.max(0,...items.map(p=>stringWidth(p.label)))+2);
  const available=Math.max(1,Math.min(Math.floor(width),Math.max(geometry.scale.preferredWidth,cell*Math.max(1,items.length))));
@@ -16,7 +16,25 @@ export function DiscreteScale({items,value,width,startLabel,endLabel}:{items:{id
  const endpointWidth=Math.floor(available/2);
  return <Box flexDirection="column" width={available}>
   <Box><Box width={endpointWidth}><Text dimColor wrap="truncate-end">{startLabel}</Text></Box><Box width={available-endpointWidth} justifyContent="flex-end"><Text dimColor wrap="truncate-end">{endLabel}</Text></Box></Box>
-  <Box>{shown.map((p,index)=><React.Fragment key={p.id}><Text color={colors.divider.color}>{"─".repeat(Math.max(0,anchors[index]!-(index?anchors[index-1]!+1:0)))}</Text><Text color={p.id===value?colors.scale.active:colors.divider.color}>{p.id===value?"▲":"─"}</Text></React.Fragment>)}<Text color={colors.divider.color}>{"─".repeat(Math.max(0,available-1-(anchors.at(-1)??-1)))}</Text></Box>
-  <Box>{labels.map((label,index)=><React.Fragment key={shown[index]!.id}><Text>{" ".repeat(Math.max(0,labelStarts[index]!-(index?labelStarts[index-1]!+stringWidth(labels[index-1]!):0)))}</Text><Text dimColor wrap="truncate-end">{label}</Text></React.Fragment>)}</Box>
+  <Box>{shown.map((item, index) => {
+    const gap = Math.max(0, anchors[index]! - (index ? anchors[index-1]! + 1 : 0));
+    const active = item.id === value;
+    return <React.Fragment key={item.id}>
+      <Text color={colors.divider.color}>{"─".repeat(gap)}</Text>
+      <Box flexShrink={0} onClick={onSelect ? () => onSelect(item.id) : undefined}>
+        <Text color={active ? colors.scale.active : colors.divider.color}>{active ? "▲" : "─"}</Text>
+      </Box>
+    </React.Fragment>;
+  })}<Text color={colors.divider.color}>{"─".repeat(Math.max(0,available-1-(anchors.at(-1)??-1)))}</Text></Box>
+  <Box>{labels.map((label, index) => {
+    const id = shown[index]!.id;
+    const previousEnd = index ? labelStarts[index-1]! + stringWidth(labels[index-1]!) : 0;
+    return <React.Fragment key={id}>
+      <Text>{" ".repeat(Math.max(0, labelStarts[index]! - previousEnd))}</Text>
+      <Box minWidth={0} onClick={onSelect ? () => onSelect(id) : undefined}>
+        <Text dimColor wrap="truncate-end">{label}</Text>
+      </Box>
+    </React.Fragment>;
+  })}</Box>
  </Box>;
 }

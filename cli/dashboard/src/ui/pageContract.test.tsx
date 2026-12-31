@@ -8,10 +8,12 @@ import {copy,definePage,pages,standardKey,moveSelection,reconcileSelection} from
 import {LanguageContext} from "./PageFrame.js";
 import {InputProvider} from "../input/runtime.js";
 import {StatsOverview} from "../components/StatsOverview.js";
+import {usePublishForm} from "../hooks/usePublishForm.js";
 import {useTextInput} from "../hooks/useTextInput.js";
 import {BtwPanel} from "../components/BtwPanel.js";
 import {TaskMechanismsPanel} from "../components/TaskMechanismsPanel.js";
 import type {BackendClient} from "../backend/client.js";
+import {CompactPanel} from "../components/CompactPanel.js";
 import type {ProcessInfo} from "../hooks/useLoopData.js";
 
 const settle=()=>new Promise(r=>setTimeout(r,75));
@@ -44,15 +46,17 @@ test("disabled items cannot be reconciled into focus or reached by navigation",(
 });
 test("stats arrows select headers first, then content; Chinese uses the same routing",async()=>{
  const opened:string[]=[];
- const client:BackendClient={ready:true,close(){},async callTool(){return {summary:{},daily:[],projects:[{project:"one",task_count:1}],
+ const client:BackendClient={ready:true,close(){},async callTool(op,args){
+  if(op==="runtime.trace"){opened.push(String(args?.project)+"/"+args?.trace_id);return {events:[]};}
+  return {summary:{},daily:[],projects:[{project:"one",task_count:1}],
   tasks:[{project:"one",task_id:"t1",created_at:"2026-10-23",duration_ms:1},{project:"two",task_id:"t2",created_at:"2026-10-23",duration_ms:1}]};}};
- const io=terminal(<LanguageContext.Provider value="zh"><StatsOverview client={client} cols={100} onDismiss={()=>{}} onInspect={p=>opened.push(p)}/></LanguageContext.Provider>);
+ const io=terminal(<LanguageContext.Provider value="zh"><StatsOverview client={client} cols={100} onDismiss={()=>{}}/></LanguageContext.Provider>);
  try{
   await settle();await io.send("\x1b[C"); // header selects tasks, not a day.
   expect(io.frame()).toContain("最近任务");expect(opened).toHaveLength(0);
   await io.send("\x1b[B");expect(opened).toHaveLength(0); // Arrows stay on the header.
   await io.send("\r");await io.send("\x1b[B");await io.send("\r");
-  expect(opened).toEqual(["two"]);
+  expect(opened).toEqual(["two/t2"]);
   await io.send("r");expect(opened).toHaveLength(1);
   expect(io.text()).toContain("用量总览");expect(io.text()).not.toContain("Usage overview");
  }finally{io.close();}
@@ -62,7 +66,7 @@ test("BTW clears submitted editor, pairs latest question with result and can bro
  const client:BackendClient={ready:true,close(){},async callTool(operation,args){
   calls.push({operation,args});return operation==="runtime.btw"?{answer:"**Answer** "+args?.question,sidecar_id:"s",discussion_ref:"source:"+args?.question}:{status:"pending"};
  }};
- const process={process_id:"a",active_task_id:"task-a",task_contract_revision:7,parent_id:null,created_at:"2026-10-23",actor_kind:"supervisor"} as ProcessInfo;
+ const process={process_id:"a",active_task_id:"task-a",task_contract_revision:7,status:"running",parent_id:null,created_at:"2026-10-23",actor_kind:"supervisor"} as ProcessInfo;
  const io=terminal(<Box height={14} flexDirection="column"><BtwPanel client={client} project="p" processId="a"
   question="Initial" answer="" sidecarId="s" processes={{a:process}} cols={100} onDismiss={()=>{}} onApply={()=>{}}
   onBrowseParent={n=>{browse.push(n);return n;}}/></Box>);
@@ -81,6 +85,23 @@ test("BTW clears submitted editor, pairs latest question with result and can bro
     sidecar_id:"s",discussion_ref:"source:Follow-up question",mode:"boundary"});
   expect(calls.some(c=>c.operation==="runtime.feedback")).toBe(false);
  }finally{io.close();}
+});
+
+test("compaction distinguishes queued requests, confirmed results and unavailable sessions",async()=>{
+ const cases=[
+  [{status:"queued",applies_at:"next_safe_turn_boundary"}, "next safe turn", "failed"],
+  [{status:"completed",changed:false,reason:"not_enough_foldable_history"}, "already compact", "Context compacted"],
+  [{status:"completed",changed:true}, "Context compacted", "failed"],
+  [new Error("PROCESS_NOT_FOUND:opaque-process"), "No saved conversation", "opaque-process"],
+ ] as const;
+ for(const [reply,shown,hidden] of cases){
+  const client:any={async callTool(){if(reply instanceof Error)throw reply;return reply;}};
+  const io=terminal(<Box height={14} flexDirection="column"><CompactPanel client={client} project="p" processId="p"
+    result={{status:"starting",attempt:0}} onDismiss={()=>{}}/></Box>);
+  try{await settle();expect(io.frame()).toContain(shown);expect(io.frame()).not.toContain(hidden);
+   expect(io.frame()).not.toContain("CONTEXT_COMPACTION_FAILED");
+  }finally{io.close();}
+ }
 });
 
 test("task mechanisms keep bounded selection and submit exact confirmed lifecycle revisions",async()=>{
@@ -108,6 +129,37 @@ test("task mechanisms keep bounded selection and submit exact confirmed lifecycl
  }finally{io.close();}
 });
 
+test("prefilled drafts append on first entry, then keep the user's own grapheme position",async()=>{
+ const initial="草稿 e\u0301👩‍💻";
+ let editor:ReturnType<typeof useTextInput>;
+ function Probe({scope}:{scope:string}){editor=useTextInput(initial,scope);return <Text>{editor.value}</Text>;}
+ const io=terminal(<Probe scope="A"/>);
+ try{
+  await settle();expect(editor!.cursor).toBe(initial.length);
+  editor!.insert("。");await settle();expect(editor!.value).toBe(initial+"。");
+  editor!.moveCursor(-1);editor!.moveCursor(-1);await settle();
+  io.resize(<Probe scope="B"/>,60,18);await settle();expect(editor!.cursor).toBe(initial.length);
+  io.resize(<Probe scope="A"/>,100,30);await settle();editor!.insert("新");await settle();
+  expect(editor!.value).toBe("草稿 e\u0301新👩‍💻。");
+ }finally{io.close();}
+});
+
+test("publish forms restore an explicit offset, including zero, but default to the end",async()=>{
+ for(const savedCursor of [undefined,0,2]){
+  const value="标题👩‍💻草稿";
+  const saved={context:"current",values:{title:value},field:"title",cursor:savedCursor};
+  const state={get:<T,>()=>saved as T, set:()=>{},remove:()=>{},error:""};
+  let form:ReturnType<typeof usePublishForm>;
+  function Probe(){form=usePublishForm(state,"test",{title:""},"current",()=>["title"]);return <Text>{form.input.value}</Text>;}
+  const io=terminal(<Probe/>);
+  try{
+   await settle();expect(form!.input.cursor).toBe(savedCursor??value.length);
+   form!.input.insert("!");await settle();
+   expect(form!.input.value).toBe(savedCursor===0?"!"+value:savedCursor===2?"标题!👩‍💻草稿":value+"!");
+  }finally{io.close();}
+ }
+});
+
 test("scoped drafts retain cursor and expanded paste through A/B/navigation switches",async()=>{
  let editor:ReturnType<typeof useTextInput>;
  function Probe({scope}:{scope:string}){editor=useTextInput("",scope);return <Text>{editor.value}</Text>;}
@@ -123,10 +175,11 @@ test("scoped drafts retain cursor and expanded paste through A/B/navigation swit
   io.resize(<Probe scope="B"/>,100,30);await settle();expect(editor!.value).toBe("B draft");
  }finally{io.close();}
 });
-test("BTW starts without a scope gate, scrolls long answers after resize, and has bounded height",async()=>{
+for(const separator of ["\n","\n\n"])test("BTW starts without a scope gate, scrolls long answers after resize, and has bounded height ("+
+ (separator==="\n"?"lines":"paragraphs")+")",async()=>{
  const calls:any[]=[],browse:number[]=[];let drawer:DOMElement|null=null;
  const client:BackendClient={ready:true,close(){},async callTool(operation,args){
-  calls.push({operation,args});return {answer:Array.from({length:45},(_,i)=>"row "+i+" long explanation 中文").join("\n\n"),sidecar_id:"s"};
+  calls.push({operation,args});return {answer:Array.from({length:45},(_,i)=>"row "+i+" long explanation 中文").join(separator),sidecar_id:"s"};
  }};
  const a={process_id:"a",parent_id:null,created_at:"1",actor_kind:"supervisor"} as ProcessInfo;
  const b={...a,process_id:"b",parent_id:"a",session_id:"bs",display_name:"B"} as ProcessInfo;
@@ -142,7 +195,19 @@ test("BTW starts without a scope gate, scrolls long answers after resize, and ha
   for(const [width,height] of [[44,24],[120,40],[60,28]]){
    io.resize(fixture(width,height),width,height);await settle();await settle();
    expect(measureElement(drawer!).height).toBeLessThanOrEqual(Math.floor(height/2));
-   io.clear();for(let n=0;n<6;n++)await io.send("\x1b[6~");
+   // PageDown advances ten physical rows. Preserve the original six-page
+   // limit for 45 lines and account for the 44 real paragraph gaps separately.
+   const lastVisibleRow=()=>Math.max(-1,...Array.from(io.frame().matchAll(/row (\d+) long/g),m=>Number(m[1])));
+   const pageLimit=separator==="\n"?6:10;
+   io.clear();
+   for(let n=0;n<pageLimit && lastVisibleRow()<44;n++){
+    const previous=lastVisibleRow();
+    await io.send("\x1b[6~");
+    expect(lastVisibleRow()).toBeGreaterThan(previous);
+    if(width===44 && n===5 && separator==="\n\n"){
+     expect(io.frame()).toMatch(/row 29[^\n]*\n[ \t]*\n[ \t]*row 30/);
+    }
+   }
    expect(io.frame()).toContain("row 44");
    await io.send("\x1b[5~");await io.send("\t");await io.send("\t");await io.send("\t");
    await io.send("\x1b[A");expect(browse.at(-1)).toBe(-1);

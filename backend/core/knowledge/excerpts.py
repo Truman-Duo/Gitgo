@@ -4,6 +4,10 @@ import difflib
 import hashlib
 from bisect import bisect_right
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from backend.core.text_diff import LineDiff
 
 MAX_TEXT = 512_000
 MAX_EXCERPTS = 12
@@ -12,15 +16,23 @@ MAX_EXCERPT_CHARS = 2000
 def text_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
-def changed_excerpts(path: str, before: str, after: str, file_sha256: str) -> list[dict]:
+def changed_excerpts(path: str, before: str, after: str, file_sha256: str,
+                     comparison: LineDiff | None = None) -> list[dict]:
     # Bounds limit this extra observer's work; full-file evidence remains fallback.
     if len(before) + len(after) > MAX_TEXT:
         return []
-    left, right = before.splitlines(keepends=True), after.splitlines(keepends=True)
+    if comparison is not None and not comparison.covers(before, after):
+        comparison = None
+    if comparison is None:
+        left, right = before.splitlines(keepends=True), after.splitlines(keepends=True)
+    else:
+        left, right = comparison.left, comparison.right
     if len(left) + len(right) > 12_000:
         return []
     result = []
-    for tag, _, _, start, end in difflib.SequenceMatcher(None, left, right).get_opcodes():
+    opcodes = (comparison.opcodes() if comparison is not None else
+               difflib.SequenceMatcher(None, left, right).get_opcodes())
+    for tag, _, _, start, end in opcodes:
         if tag == "equal":
             continue
         first, last = max(0, start - 2), min(len(right), max(end, start + 1) + 2)

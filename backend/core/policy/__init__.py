@@ -1,7 +1,6 @@
 """Policy Engine — 可插拔治理策略框架。"""
 
 from __future__ import annotations
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from backend.core.policy.base import PolicyCheck
 from backend.core.policy.lessons import LessonTriggerCheck
@@ -82,29 +81,3 @@ def build_policy_message(results: dict) -> str:
     if parts:
         return "本轮变更匹配到以下治理规则，请先修正：\n" + "\n".join(parts)
     return ""
-
-
-def should_harvest(workspace_path: Path,
-                   project_name: str,
-                   warning_threshold: int = 3) -> bool:
-    """检查最近的 policy_check_result 是否连续 N 次 warning——触发收割条件。"""
-    from backend.core.history import HistoryManager
-    entries = HistoryManager.load()
-    recent = [e for e in entries
-              if e.project_name == project_name
-              and e.operation == "policy_check_result"]
-    if len(recent) < warning_threshold:
-        return False
-    return all(e.status == "warning" for e in recent[-warning_threshold:])
-
-
-def run_harvest_if_needed(workspace_path: Path,
-                          project_name: str,
-                          tech_stack: str = "",
-                          warning_threshold: int = 3) -> int:
-    """条件收割——连续 N 次 policy_check_result=warning 时触发。返回收割数。"""
-    if not should_harvest(workspace_path, project_name, warning_threshold):
-        return 0
-    from backend.core.knowledge.harvest import harvest_lessons
-    harvested = harvest_lessons(workspace_path, project_name, tech_stack)
-    return len(harvested)

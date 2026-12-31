@@ -8,19 +8,74 @@ never has to truncate JSON or infer facts with regular expressions.
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Any
+from urllib.parse import urlsplit
+from backend.core.storage.redaction import redact_for_persistence
 
 
-def tool_argument_preview(arguments: dict) -> dict:
-    """Bounded original title fields; exact arguments remain in Trace CAS."""
+_PATH_TOOLS = frozenset({"search_text", "list_files", "read_file", "write_file", "edit_file",
+                         "apply_patch", "delete_file", "file_info", "document_open", "inspect_native"})
+_PROGRAMS = frozenset({"git", "rg", "python", "python3", "node", "bun", "npm", "cargo", "go",
+                       "pytest", "make", "ls", "dir"})
+_GIT_ACTIONS = frozenset({"status", "add", "diff", "log", "show", "ls-files", "rev-parse"})
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+
+
+def _preview_field(value: Any, maximum: int) -> str:
+    if not isinstance(value, str) or len(value) > 4096 or _CONTROL.search(value):
+        return ""
+    safe = redact_for_persistence(value).strip()
+    if safe != value.strip() or re.search(r"(?i)(?:token|password|secret|authorization|api[_-]?key)\s*[:=]", safe):
+        return ""
+    return safe if len(safe) <= maximum else safe[:maximum - 1] + "…"
+
+
+def tool_argument_preview(arguments: dict, tool_name: str = "") -> dict:
+    """Project allowed title fields; raw commands, prompts and scripts stay in the saved record."""
+    preview = {"version": 1}
     if not isinstance(arguments, dict):
-        return {}
-    primary = next((key for key in ('path', 'url', 'query', 'command', 'question', 'operation', 'goal')
-                    if isinstance(arguments.get(key), str)), None)
-    preview = {primary: arguments[primary][:256]} if primary else {}
-    if primary == 'path':
-        preview.update({key: arguments[key] for key in ('offset', 'limit')
-                        if type(arguments.get(key)) is int})
+        return preview
+    if tool_name in _PATH_TOOLS:
+        path = arguments.get("path")
+        if isinstance(path, str) and not (path.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", path)):
+            if value := _preview_field(path, 256):
+                preview["path"] = value
+        if tool_name == "read_file":
+            if "ranges" in arguments:
+                from backend.core.tools.workspace_tools import file_read_ranges
+                try:
+                    ranges = file_read_ranges(arguments)
+                except ValueError:
+                    return preview  # Invalid calls still get a safe title.
+                if all(offset + limit <= 2**53 - 1 for offset, limit in ranges):
+                    preview["ranges"] = [{"offset": offset, "limit": limit} for offset, limit in ranges]
+            else:
+                preview.update({key: arguments[key] for key in ("offset", "limit") if type(arguments.get(key)) is int})
+        if tool_name == "search_text":
+            pattern = arguments.get("pattern")
+            if isinstance(pattern, str) and len(pattern) <= 96 and (value := _preview_field(pattern, 96)):
+                preview["query"] = value
+            excludes = arguments.get("exclude")
+            if isinstance(excludes, list):
+                extra = ", ".join(item for part in excludes[:3] if (item := _preview_field(part, 48)))
+                if extra:
+                    preview["exclude"] = extra
+    if tool_name in {"exec_command", "run_command"}:
+        argv = arguments.get("argv")
+        if isinstance(argv, list) and argv and isinstance(argv[0], str):
+            program = argv[0].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
+            if program in _PROGRAMS:
+                action = argv[1] if len(argv) > 1 and isinstance(argv[1], str) else ""
+                preview["program"] = f"git {action}" if program == "git" and action in _GIT_ACTIONS else program
+    if tool_name == "web_fetch" and (value := _preview_field(arguments.get("url"), 2048)):
+        try:
+            url = urlsplit(value)
+            if url.scheme in {"http", "https"} and not url.username and not url.password and url.hostname:
+                if origin := _preview_field(url.hostname, 80):
+                    preview["origin"] = origin
+        except ValueError:
+            pass
     return preview
 
 

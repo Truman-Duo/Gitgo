@@ -118,6 +118,11 @@ def install(ctx):
             except (ValueError, OSError, RuntimeError) as exc:
                 return error_payload("INVALID_TOOL_ARGUMENTS", message=str(exc), details={"task_index": index})
             names = [name for name in _READ_TOOLS + (_WRITE_TOOLS if targets else ()) if name in granted]
+            if parent.tool_registry.has("experience_recall"):
+                names.append("experience_recall")
+            if (parent.runtime_preferences.get("experience_trace_id")
+                    and parent.tool_registry.has("experience_nominate")):
+                names.append("experience_nominate")
             if targets:
                 authorized = (
                     parent.actor_kind == "worker" and parent.task_kind == "action"

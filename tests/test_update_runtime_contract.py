@@ -28,10 +28,10 @@ def test_runtime_target_uses_the_package_architecture_vocabulary(monkeypatch, ta
 
 
 def test_actual_sql_fingerprints_and_writer_evidence_are_bound():
-    from backend.core.storage.migrations import STATE_MIGRATIONS, OBSERVABILITY_MIGRATIONS
+    from backend.core.storage.migrations import EXPERIENCE_MIGRATIONS, STATE_MIGRATIONS, OBSERVABILITY_MIGRATIONS
     compatibility, evidence = runtime_evidence()
     DataCompatibility.parse(compatibility)
-    for name, migrations in (("state", STATE_MIGRATIONS), ("observability", OBSERVABILITY_MIGRATIONS)):
+    for name, migrations in (("state", STATE_MIGRATIONS + EXPERIENCE_MIGRATIONS), ("observability", OBSERVABILITY_MIGRATIONS)):
         assert compatibility[name + "_migrations"] == [
             {"version": item.version, "sha256": item.checksum} for item in migrations]
         for item in migrations:

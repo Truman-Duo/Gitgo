@@ -163,6 +163,17 @@ def child_results_feedback(_args, data):
                           **select(call, ("asset_delivery",))})
         elif review:
             item["handoff_review_target"] = select(review, ("draft_id", "result_commit"))
+        elif (waiting and row.get("answer_review") and not reference
+              and row.get("status") == "completed" and row.get("lifecycle_finalized")
+              and row.get("closeout_state") == "finalized"):
+            item["review_call"] = {
+                "tool": "review_child_outcome", "arguments": {"process_id": process_id},
+                "required_decision": (
+                    "Inspect the response and add verdict (approved or changes_required) and summary. "
+                    "Use context_open(ref=outcome_ref) only for further context. "
+                    "This answer has no result_ref or artifact path. Confirm review before completion."
+                ),
+            }
         if excerpt := row.get("response_excerpt"):
             item["response_excerpt"] = excerpt[:600]
             item["response_truncated"] = len(excerpt) > 600 or row.get("response_truncated", False)

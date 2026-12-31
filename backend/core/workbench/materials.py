@@ -1,8 +1,10 @@
-"""Selected immutable scratch material enters the existing harvest observation bus."""
+"""Select workbench evidence and resolve historic material bindings."""
 from __future__ import annotations
 from copy import deepcopy
 import hashlib
 import json
+
+from backend.core.storage.redaction import redact_for_persistence
 
 from .sheets import _text
 
@@ -13,7 +15,7 @@ def _digest(value):
 
 
 def submit_material(sheets, sources, *, sheet_id, revision, cell_ids, purpose,
-                    project, task_id, context):
+                    project, task_id, share_native=False):
     if not project or not task_id:
         raise ValueError("Material submission requires the current Runtime-bound project and user task")
     sheets._revision_key(sheet_id, revision)
@@ -24,6 +26,11 @@ def submit_material(sheets, sources, *, sheet_id, revision, cell_ids, purpose,
     chosen = [deepcopy(c) for c in document["cells"] if c["id"] in cell_ids]
     if len(chosen) != len(cell_ids):
         raise ValueError("A selected material cell is missing")
+    if type(share_native) is not bool:
+        raise ValueError("share_native must be a boolean")
+    if share_native:
+        from .native_shares import share
+        return share(sheets, sources, chosen, sheet_id, selected, project, task_id, purpose)
     source_ids = set(cell_ids)
     source_ids.update(c["metadata"]["gitgo"].get("input_cell_id") for c in chosen
                       if c["metadata"]["gitgo"]["kind"] == "computed_value"
@@ -38,40 +45,21 @@ def submit_material(sheets, sources, *, sheet_id, revision, cell_ids, purpose,
             if meta["kind"] != "computed_value" or not meta.get("input_result_ref"):
                 continue
             try:
-                source, _ = sources._lineage(cell, cells, documents)
+                source, _, _ = sources._lineage(cell, cells, documents)
             except (KeyError, ValueError, OSError):
                 continue
             if source["kind"] in {"context_source", "tool_result_source"} and source not in bindings:
                 bindings.append(deepcopy(source))
-    material = {"sheet_id": sheet_id, "revision": selected, "owner": sheets.owner,
+    material = redact_for_persistence({
+                "sheet_id": sheet_id, "revision": selected, "owner": sheets.owner,
                 "cell_ids": sorted(cell_ids), "cells": chosen, "source_bindings": bindings,
-                "authority": "unconfirmed working material; notes are assertions and computed values only describe their declared inputs"}
+                "authority": "unconfirmed working material"})
     if len(json.dumps(material, ensure_ascii=False).encode("utf-8")) > 16_000:
         raise ValueError("Selected material exceeds 16000 bytes; select fewer meaningful cells or a result with its provenance")
-    material_id = _digest(material)
-    from backend.core.knowledge.harvest import capture_signal, CaptureAuditIncomplete
-    from backend.core.knowledge.evidence_context import task_context_snapshot
-    warnings = []
-    detail = {"task_id": task_id, "purpose": _text(purpose, "material purpose", 2000),
-              "information_kind": "unclassified", "material": material,
-              "material_digest": material_id, "task_context": task_context_snapshot(context),
-              "applicability_at_submission": {k: v for k, v in sources.assessments(document).items() if k in source_ids} if sources else {},
-              "confirmation": "not requested or granted by this tool"}
-    try:
-        signal_id = capture_signal("workbench_material", detail, project,
-            source_event_id="workbench:" + material_id, storage=sheets.storage)
-    except CaptureAuditIncomplete as exc:
-        signal_id = exc.signal_id
-        from backend.core.errors import notice_guidance
-        warnings = [{"code": "WORKBENCH_MATERIAL_AUDIT_INCOMPLETE",
-                     **notice_guidance("WORKBENCH_MATERIAL_AUDIT_INCOMPLETE"),
-                     "message": "The material observation committed, but its audit append failed. Preserve its signal_id; do not repeat or reset the submitted material."}]
-    record = next(r for r in sheets.storage.load_harvest_signal_records() if r["signal_id"] == signal_id)
-    return {"sheet_id": sheet_id, "revision": selected, "material_digest": material_id,
-            "signal_id": signal_id, "state": record["state"], "proposal_id": record.get("proposal_id"),
-            "authority": "observation only; not an approved or injectable lesson",
-            "next_step": "The existing task-end harvest summarizes eligible material and presents any candidate through normal confirmation/BTW. It may produce no knowledge.",
-            **({"warnings": warnings} if warnings else {})}
+    applicability = sources.assessments(document) if sources else {}
+    return {"sheet_id": sheet_id, "revision": selected, "material_digest": _digest(material),
+            "state": "selected", "purpose": redact_for_persistence(_text(purpose, "material purpose", 2000)),
+            "material": material, "cell_applicability": {k: v for k, v in applicability.items() if k in source_ids}}
 
 
 def captured_bindings(workspace, signal):

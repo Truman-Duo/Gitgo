@@ -105,22 +105,32 @@ def test_project_namespace_rejects_unqualified_members_before_sqlite(native,tmp_
         assert (path/"data/state.sqlite3").stat().st_size==0
 
 
-def test_lost_first_database_binding_commit_blocks_second_schema_and_never_replays(native,tmp_path_factory,monkeypatch):
+@pytest.mark.parametrize("stage", ["migration", "binding"])
+def test_lost_first_database_binding_commit_blocks_second_schema_and_never_replays(native,tmp_path_factory,monkeypatch,stage):
     library=sqlite_library(native[2]/"gitgo-storage-sqlite.dll");expected=pristine()
     from backend.core.storage.native_windows_sqlite import _OwnedStorageConnection
     original=_OwnedStorageConnection.execute
-    armed=[True]
-    def lost(self,sql,*args,**kwargs):
-        result=original(self,sql,*args,**kwargs)
-        if sql=="COMMIT" and armed[0]:
-            armed[0]=False;result.close();raise sqlite3.OperationalError("lost binding COMMIT")
+    dropped = []
+    binding_written = False
+    def lost(self, sql, *args, **kwargs):
+        nonlocal binding_written
+        result = original(self, sql, *args, **kwargs)
+        if sql.startswith("INSERT INTO storage_protocol"):
+            binding_written = True
+        if sql == "COMMIT" and not dropped and binding_written == (stage == "binding"):
+            dropped.append(stage)
+            result.close()
+            raise sqlite3.OperationalError(f"lost {stage} COMMIT")
         return result
     with runtime_case(native,tmp_path_factory) as (registry,host,account,_):
         project,record=structure(host);ns=ProjectNamespace(host,record,project,LIMITS).pin()
         dbs=s.ProjectDatabases(ns,library,0,expected)
         with monkeypatch.context() as patch:
             patch.setattr(_OwnedStorageConnection,"execute",lost)
-            with pytest.raises(StorageCommitUnknown):dbs.initialize()
+            with pytest.raises(StorageCommitUnknown) as failure:
+                dbs.initialize()
+            assert failure.value.stage == "commit" and dropped == [stage]
+            assert str(failure.value.__cause__) == f"lost {stage} COMMIT"
         assert set(dbs.owners)=={"state"} and dbs.owners["state"]._sealed
         assert host.close()
         observer=reopen(registry,account)

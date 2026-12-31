@@ -72,12 +72,26 @@ def test_bound_expected_state_still_reads_live_boundaries_and_rejects_drift():
     tree._verify_boundaries(bound)
     assert tree.reads == 2
     tree.current = record(b'changed outside this transaction')
-    with pytest.raises(SecurityConflict):
+    with pytest.raises(SecurityConflict, match="security_descriptor") as failure:
         tree._verify_boundaries(bound)
+    assert failure.value.details == {"boundary_change": "security_descriptor", "boundary_index": 0}
     assert tree.reads == 3
     tree.current = {**original, 'inode': 'replacement-object'}
-    with pytest.raises(SecurityConflict):
+    with pytest.raises(SecurityConflict, match="object_identity"):
         tree._verify_boundaries(bound)
+
+
+def test_incomplete_parent_observation_never_proves_authority(monkeypatch):
+    tree = ParsingProbe()
+    with pytest.raises(SecurityConflict, match="parent_count"):
+        tree._bind_boundaries([])
+    with pytest.raises(SecurityConflict, match="parent_path"):
+        tree._bind_boundaries([dict(record(b"secret"), path="changed")])
+    bound = tree._bind_boundaries([record(b"secret")])
+    monkeypatch.setattr(tree, "_observations", lambda handles: iter(()))
+    with pytest.raises(SecurityConflict, match="incomplete_observation") as failure:
+        tree._verify_boundaries(bound)
+    assert "secret" not in str(failure.value)
 
 
 def test_descriptor_reuse_is_bounded_and_large_records_are_not_retained():

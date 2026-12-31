@@ -135,11 +135,13 @@ def test_state_reference_release_is_compare_and_swap(tmp_path_factory):
     assert storage.get_state_ref("candidate-test", "head") is None
 
 
-def test_real_office_candidate_is_reused_after_advice_and_storage_reopen(tmp_path_factory, document_native_launcher, monkeypatch):
+def test_real_office_candidate_is_reused_after_advice_and_storage_reopen(tmp_path_factory, document_native_launcher, monkeypatch, record_property):
     import base64
     from io import BytesIO
     from docx import Document
+    from backend.core import sandbox_access
     from backend.core.storage import get_storage, close_owned_storage
+    prior_pins = sandbox_access._runtime_pin_count
     ws = tmp_path_factory
     LessonManager.save(ws, Lesson(id="source", project_name="p", trigger="report.docx", rule="Verify report sources"))
     ctx, call = make(ws)
@@ -148,6 +150,10 @@ def test_real_office_candidate_is_reused_after_advice_and_storage_reopen(tmp_pat
     assert first.data["error"] == "LESSON_FEEDBACK_REQUIRED", first.formatted
     assert first.data["candidate_render"]["launch_state"] == "started"
     assert first.data["candidate_render"]["cleanup"]["complete"] and first.data["candidate_render"]["access_retired"]
+    access = first.data["candidate_render"]["sandbox_access"]
+    record_property("sandbox_access", json.dumps(access, sort_keys=True))
+    assert access["reused_runtime_pins"] > 0
+    assert sandbox_access._runtime_pin_count == prior_pins
     assert first.receipt["runtime_cleanup"]["complete"] is True
     assert "launch_state" not in first.receipt
     raw = base64.b64decode(json.loads(get_storage(ws).read_blob(first.data["candidate_ref"]))["bytes"])
@@ -223,15 +229,19 @@ def test_cache_retirement_failure_cannot_relabel_a_committed_file(tmp_path_facto
 
 
 @pytest.mark.parametrize("fault", ["producer_cleanup", "access_retirement"])
-def test_unknown_native_cleanup_retains_stage_and_refuses_commit(tmp_path_factory, document_native_launcher, monkeypatch, fault):
+def test_unknown_native_cleanup_retains_stage_and_refuses_commit(tmp_path_factory, document_native_launcher, monkeypatch, fault, record_property):
+    from backend.core import sandbox_access
     from backend.core.storage import get_storage
     from backend.core.sandbox_access import revoke_record, WorkspaceAccess
     from backend.core.sandbox import SandboxDenied
     ws = tmp_path_factory
     ctx, call = make(ws)
     calls = []
+    prior_pins = sandbox_access._runtime_pin_count
+    during_render = []
     def incomplete(pipeline, name, args, timeout, **kwargs):
         calls.append(name)
+        during_render.append(sandbox_access._runtime_pin_count)
         metadata = kwargs["runtime_metadata"]
         metadata.update(launch_state="started", exit_code=0,
             cleanup={"complete": fault != "producer_cleanup", "mode": "injected_unknown"})
@@ -249,6 +259,9 @@ def test_unknown_native_cleanup_retains_stage_and_refuses_commit(tmp_path_factor
     try:
         result = call({"path": "report.docx"})
         assert result.data["error"] == "SANDBOX_CLEANUP_PENDING" and result.receipt["effect_state"] == "not_committed"
+        record_property("sandbox_access", json.dumps(result.data["candidate_render"]["sandbox_access"], sort_keys=True))
+        assert during_render[0] > prior_pins
+        assert sandbox_access._runtime_pin_count == prior_pins
         assert result.data["candidate_render"]["cleanup"]["complete"] is False
         assert result.receipt["runtime_cleanup"]["complete"] is False
         assert ctx.process.recovery["resume_forbidden"] is True

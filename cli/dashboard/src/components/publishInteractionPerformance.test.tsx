@@ -27,6 +27,8 @@ test("Sixel workspace navigation retains the graph raster, coalesces disk saves 
   ink.setAltScreenActive(true);ink.onRender();
   for(let i=0;i<20&&!raster(ink.rootNode);i++)await wait(40);
   const image=raster(ink.rootNode);expect(image).toBeDefined();
+  // An image in a scrolling subtree can exist in the DOM but never reach the terminal.
+  expect(ink.frontFrame.rasters?.[0]?.image).toBe(image);
   stdin.write("\r");await wait(190);saves=0;const beforeCalls=calls;
   const gaps:number[]=[];let previous=performance.now();const pulse=setInterval(()=>{const now=performance.now();gaps.push(now-previous);previous=now;},10);
   try{for(let i=0;i<24;i++){stdin.write(i%2?"\x1b[A":"\x1b[B");await wait(15);expect(raster(ink.rootNode)).toBe(image);}}finally{clearInterval(pulse);}

@@ -162,6 +162,7 @@ class WorkspaceAccess:
         with self._tree(self.roots) as tree:
             waiting = monotonic()
             self.timings['prepare_inventory_ms'] = round((waiting - started) * 1000, 3)
+            self.timings['prepare_inventory_objects'] = len(tree.handles)
             with management_lock(wait_ms=30000):
                 acquired = monotonic()
                 self.timings['prepare_acl_wait_ms'] = round((acquired - waiting) * 1000, 3)
@@ -343,13 +344,31 @@ def native_runtime_access():
     return runtimes, [code]
 
 
-def native_read_runtime_access(handler, target):
-    """Narrow only source Python readers; producers retain their existing runtime.
+def native_document_runtime_access(suffix):
+    """Select only the requested writer's dependencies within owned roots."""
+    import sys
+    runtimes, shallow = native_runtime_access()
+    if getattr(sys, 'frozen', False):
+        return runtimes, shallow
+    from .native_python_runtime import document_python_roots
+    prefixes = {Path(sys.prefix).resolve(strict=True), Path(sys.base_prefix).resolve(strict=True)}
+    selected = []
+    for root in runtimes:
+        executable = None
+        if root not in prefixes:
+            # A separately staged interpreter can own both code and packages.
+            executable = root / 'python.exe'
+            if not (executable.is_file() and (root / 'backend').is_dir()):
+                selected.append(root)
+                continue
+        files, parents = document_python_roots(root, suffix, executable=executable)
+        selected.extend(files)
+        shallow = [*shallow, *parents]
+    return _minimal_roots(selected, allow_files=True), concrete_roots(shallow)
 
-    Frozen distributions retain their packaged boundary. Test/installed runtime
-    layouts supplied by the existing resolver are preserved unless they are the
-    actual source interpreter prefix. No access is shared between invocations.
-    """
+
+def native_read_runtime_access(handler, target):
+    """Narrow source readers independently of producers and packaged runtimes."""
     import sys
     runtimes, shallow = native_runtime_access()
     if getattr(sys, 'frozen', False):

@@ -89,13 +89,18 @@ def unit_identity(process, tool, arguments, execution_id, call_index, call_id=""
                                      separators=(",", ":")).encode()).hexdigest()
 
 
-def requires_manual_unit(tool):
+def requires_manual_unit(tool, arguments=None):
     spec = getattr(tool, "composite_spec", None) or {}
     # Updating a task's interpretation/plan is preparation, not permission to
     # perform its business effects. The canonical broker still runs Grill and CAS.
     contract = getattr(tool, "execution_contract", None)
-    if contract is not None and getattr(contract, "broker", "") in {
+    broker = getattr(contract, "broker", "")
+    if broker in {
             "host.runtime.declare_task_contract", "host.runtime.request_self_execute"}:
+        return False
+    # Lookup and skip are read/receipt operations. A use draft is reviewed separately.
+    if (tool.name == "experience_nominate" and broker == "knowledge.experience_nomination"
+            and (arguments or {}).get("operation") in {"use", "search", "sources", "skip", "share"}):
         return False
     # Structured composites admit their individual leaves. Opaque programs are
     # reviewable as one invocation under their declared capability contract.
@@ -111,7 +116,7 @@ def admit(process, tool, arguments, execution_id, call_index, call_id="", *, man
     current = snapshot(process)
     if owner(process).session.mechanism_activation_blocked:
         raise ValueError("MECHANISM_ACTIVATION_BLOCKED")
-    if current["mode"] == "auto" or manual_exempt or not requires_manual_unit(tool):
+    if current["mode"] == "auto" or manual_exempt or not requires_manual_unit(tool, arguments):
         return None
     unit = {"unit_id": unit_identity(process, tool, arguments, execution_id, call_index, call_id),
             "revision": current["revision"], "scope_id": current["scope_id"],

@@ -133,3 +133,35 @@ def test_lease_refresh_preserves_compatible_scoped_tools_without_leaf_grants(tmp
         'reason': 'Explicit fixture bounded execution', 'intended_actions': ['Invoke registered bridge']})
     assert result['granted'] and p.tool_registry.has('saved_bridge')
     assert p.tool_registry.has('shell_script') and not p.approval_grants
+
+
+def test_prior_refusal_in_authored_step_preserves_only_completed_prefix(tmp_path_factory, runner_transport_only):
+    from backend.core.loop.permission_broker import automatic_permission_request, grant_from_decision
+
+    process, ctx, _, leaf, calls = setup(tmp_path_factory)
+    catalog = ctx.artifacts["tool_catalog"]
+    spec, source = definition(tmp_path_factory, catalog)
+    runtime = StorageRuntime(tmp_path_factory, state_home=Path(os.environ["GITGO_STATE_HOME"]))
+    try:
+        runtime.save_custom_tool(spec, source)
+        saved = runtime.load_custom_tool(spec["name"])
+        spec = {**saved["spec"], "source_ref": saved["source_ref"]}
+        outer = AgentTool("invented_flow", "invented", {}, lambda args: {}, composite_spec=spec,
+                          execution_contract=data_broker("host.composite"))
+        catalog[outer.name] = outer
+        process.tool_registry.add_scoped(outer.name)
+        process.runtime_storage = ctx.storage = runtime
+        card = automatic_permission_request(process, leaf, {"value": "derived"}, str(tmp_path_factory))
+        assert grant_from_decision(process, process.pending_decision, "deny") is None
+        process.session.host_ledger.append({"event": "user_decision_received", "kind": "permission",
+            "decision_id": card["decision_id"], "selected_action": "deny",
+            "process_id": process.process_id, "task_id": process.active_task_id})
+        process.pending_decision = None
+        result = ToolPipeline().execute({"id": "run", "name": outer.name, "args": {}}, outer, ctx, "execution")
+        assert result.is_error and not result.suspended and calls == ["prefix"]
+        assert "nested_permission" not in ctx.artifacts
+        assert not process.runtime_preferences["composite_continuations"]
+        assert any(r.get("previous_permission_denial_id") == card["decision_id"] for r in process.tool_receipts)
+        assert not process.pending_decision and not process.approval_grants
+    finally:
+        runtime.close()

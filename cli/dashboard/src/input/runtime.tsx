@@ -8,10 +8,13 @@ import type {InputObservation} from "../runtime/observer.js";
 
 const RouterContext = createContext<InputRouter | null>(null);
 const PriorityContext = createContext(0);
+const InputLayerIdentity = createContext<object | null>(null);
 const InputEnabledContext = createContext(true);
 const BindingScopeContext = createContext("");
 const BindingsContext = createContext({revision: 0, configure: (_settings: BindingSettings) => {}});
 const ClipboardReaderContext = createContext(readClipboard);
+
+export function useHasInputRouter() {return useContext(RouterContext) !== null;}
 
 export function useBindingSettings(settings: BindingSettings) {
   const {configure} = useContext(BindingsContext);
@@ -73,12 +76,19 @@ export function InputProvider({ children, settings, verificationInput, clipboard
       try{observeInput({atMs:observedAt,dispatchMs:performance.now()-observedAt,kind:classified,length:input.length,handled:owner?1:0});}catch{}
     }
   });
-  return <RouterContext.Provider value={router}><BindingsContext.Provider value={bindingsContext}><ClipboardReaderContext.Provider value={clipboardReader}>{children}</ClipboardReaderContext.Provider></BindingsContext.Provider></RouterContext.Provider>;
+  return <RouterContext.Provider value={router}><BindingsContext.Provider value={bindingsContext}><ClipboardReaderContext.Provider value={clipboardReader}>
+    {children}
+  </ClipboardReaderContext.Provider></BindingsContext.Provider></RouterContext.Provider>;
 }
 
 export function InputLayer({ priority, bindingContext, children }: { priority: number; bindingContext?: string; children: React.ReactNode }) {
   const inherited = useContext(BindingScopeContext);
-  return <PriorityContext.Provider value={priority}><BindingScopeContext.Provider value={bindingContext ?? inherited}>{children}</BindingScopeContext.Provider></PriorityContext.Provider>;
+  const owner = useRef({}).current;
+  return <PriorityContext.Provider value={priority}>
+    <BindingScopeContext.Provider value={bindingContext ?? inherited}>
+      <InputLayerIdentity.Provider value={owner}>{children}</InputLayerIdentity.Provider>
+    </BindingScopeContext.Provider>
+  </PriorityContext.Provider>;
 }
 
 /** Retain mounted drafts and viewports while another view owns their input. */
@@ -134,8 +144,9 @@ export function useManagedInput(handler: (input: string, key: InputKey) => void 
   }, [router, id, layer, options.priority,readOwnerClipboard]);
 }
 
-export function useScrollInput(ref: React.RefObject<ScrollBoxHandle | null>, enabled = true) {
+export function useScrollInput(ref: React.RefObject<ScrollBoxHandle | null>, enabled = true, {pageKeys=true}={}) {
   useManagedInput((input, key) => {
+    if(!pageKeys && (key.pageUp || key.pageDown))return false;
     const direction = key.pageUp || key.wheelUp ? -1
       : key.pageDown || key.wheelDown ? 1 : 0;
     if (!direction || !ref.current) return false;
@@ -148,11 +159,20 @@ export function ScrollableInputLayer({ children, priority = 100, bindingContext 
   return <InputLayer priority={priority} bindingContext={bindingContext}><ScrollableContent>{children}</ScrollableContent></InputLayer>;
 }
 const ContentViewport = createContext<React.RefObject<ScrollBoxHandle | null> | null>(null);
+export { ContentViewport as InputViewport };
 export function useContentViewport() {return useContext(ContentViewport);}
 function ScrollableContent({ children }: { children: React.ReactNode }) {
   const ref = useRef<ScrollBoxHandle>(null);
   useScrollInput(ref);
   return <ContentViewport.Provider value={ref}><ScrollBox ref={ref} flexDirection="column" flexGrow={1}>{children}</ScrollBox></ContentViewport.Provider>;
+}
+
+/** Opaque identity for controls that share focus in the same input layer.
+ * Static renderers have no input owner and must not register listeners. */
+export function useInputOwner(): object | null {
+  const router = useContext(RouterContext);
+  const layer = useContext(InputLayerIdentity);
+  return router ? layer ?? router : null;
 }
 
 /** Read the live registry used by dispatch; revision changes refresh all consumers. */

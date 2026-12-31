@@ -4,7 +4,7 @@ import pytest
 from backend.core.loop.engineering_workflow import EngineeringWorkflow
 from backend.core.loop.task_contract import publish_contract
 from tests.test_task_contract_activation import proposal, runtime
-from tests.test_workbench_materials import work
+from tests.test_workbench_materials import work, old_material_record
 
 
 def linked_workflow():
@@ -166,7 +166,7 @@ def test_external_bindings_still_rejected_without_side_effects(runtime):
 
 @pytest.mark.parametrize("input_kind", ["cell", "locator"])
 def test_compute_material_reopens_and_rejects_unavailable_or_changed_inputs(work, input_kind):
-    from backend.core.workbench.materials import submit_material, captured_bindings, assess_bindings
+    from backend.core.workbench.materials import captured_bindings, assess_bindings
     from backend.core.workbench.data import encode_json, text_digest
     from backend.core.workbench.python_compute import execute_python
     from backend.core.storage import StorageRuntime, bind_storage, unbind_storage
@@ -188,8 +188,8 @@ def test_compute_material_reopens_and_rejects_unavailable_or_changed_inputs(work
     locator = storage.put_tool_result(encode_json(record), process_id="p", task_id="task", tool_name="workbench_compute")["locator"]
     target = sheets.create("Computed result", [])
     imported = sources.import_result(target["sheet_id"], target["revision"], cell_id="computed", locator=locator)
-    submitted = submit_material(sheets, sources, sheet_id=imported["sheet_id"], revision=imported["revision"],
-        cell_ids=["computed"], purpose="Retain the scoped result", project="p", task_id="task", context={})
+    # Seed the historical signal explicitly. Selection no longer writes to the old queue.
+    submitted = old_material_record(work, imported, ["computed"])
     bindings = captured_bindings(root, {"signal_type": "workbench_material", "signal_id": submitted["signal_id"]})
     assert assess_bindings(root, bindings)["state"] == "current"
     with StorageRuntime(root, state_home=root / "state") as reopened:

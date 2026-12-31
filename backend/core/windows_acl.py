@@ -24,6 +24,16 @@ class SecurityConflict(OSError):
     code = 'SANDBOX_SECURITY_DESCRIPTOR_CONFLICT'
 
 
+class ParentSecurityConflict(SecurityConflict):
+    """Locate a conflict in the journal without disclosing a path, SID or ACL."""
+    def __init__(self, reason, index=None):
+        self.details = {"boundary_change": reason}
+        if index is not None:
+            self.details["boundary_index"] = index
+        location = "" if index is None else f" at record {index}"
+        super().__init__(f"Parent security boundary changed{location} ({reason}); retain recovery record")
+
+
 class SecurityInventoryChanged(SecurityConflict):
     code = 'SANDBOX_DIRECTORY_INVENTORY_CHANGED'
 
@@ -335,22 +345,28 @@ class SecurityTree:
     def _bind_boundaries(self, expected):
         current = [(path, handle) for path, handle in self.ancestors.items() if path not in self.handles]
         if len(current) != len(expected):
-            raise SecurityConflict('Parent security boundary changed; retain recovery record')
+            raise ParentSecurityConflict("parent_count")
         bound = []
-        for (path, handle), record in zip(current, expected):
+        for index, ((path, handle), record) in enumerate(zip(current, expected)):
             if path != record['path']:
-                raise SecurityConflict('Parent security boundary changed; retain recovery record')
+                raise ParentSecurityConflict("parent_path", index)
             key = self.record_descriptor(record).comparison_key()
             bound.append((handle, (record['device'], record['inode']), key))
         return bound
 
     def _verify_boundaries(self, expected):
         observations = self._observations(handle for handle, _, _ in expected)
-        for (_, identity, key), (device, inode, raw) in zip(expected, observations):
+        for index, (_, identity, key) in enumerate(expected):
+            try:
+                device, inode, raw = next(observations)
+            except StopIteration as exc:
+                raise ParentSecurityConflict("incomplete_observation", index) from exc
             actual_identity = (device, inode)
             observed = self._validated(raw).comparison_key()
-            if actual_identity != identity or observed != key:
-                raise SecurityConflict('Parent security boundary changed; retain recovery record')
+            if actual_identity != identity:
+                raise ParentSecurityConflict("object_identity", index)
+            if observed != key:
+                raise ParentSecurityConflict("security_descriptor", index)
 
     def _comparison_snapshot(self):
         """Inspect live state without formatting records for the recovery journal."""

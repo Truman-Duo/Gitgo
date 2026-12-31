@@ -9,9 +9,7 @@ export function wheelPosition(sequence:string):{col:number;row:number}|undefined
  return undefined;
 }
 
-/** Consume a bounded scroll delta, including input waiting for Ink's next frame.
- * The returned remainder can continue into an adjacent viewport.
- */
+/** Scroll only the current viewport and report the portion outside its bounds. */
 export function scrollViewport(view:ScrollBoxHandle|null,delta:number):number {
  if(!view)return delta;
  const maximum=Math.max(0,view.getScrollHeight()-view.getViewportHeight());

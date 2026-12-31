@@ -1,5 +1,8 @@
 import { Event } from './event.js'
 
+/** The same window governs click counting and deferred single-click actions. */
+export const MULTI_CLICK_TIMEOUT_MS = 500
+
 /**
  * Mouse click event. Fired on left-button release without drag, only when
  * mouse tracking is enabled (i.e. inside <AlternateScreen>).
@@ -29,7 +32,8 @@ export class ClickEvent extends Event {
    */
   readonly cellIsBlank: boolean
 
-  constructor(col: number, row: number, cellIsBlank: boolean) {
+  constructor(col: number, row: number, cellIsBlank: boolean,
+    readonly clickCount: 1 | 2 = 1, readonly targetIsText = false) {
     super()
     this.col = col
     this.row = row

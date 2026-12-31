@@ -172,7 +172,8 @@ def _normalize_provider_base_url(value: str) -> str:
 class ApplicationServices:
     """Dispatches versioned, transport-neutral application operations."""
 
-    def __init__(self, *, daemon_online: Callable[[str], bool] | None = None, prepare_deletion=None):
+    def __init__(self, *, daemon_online: Callable[[str], bool] | None = None, prepare_deletion=None,
+                 on_experience_pending=None, stop_event=None):
         self._daemon_online = daemon_online or (lambda _name: False)
         self._write_lock = threading.RLock()
         from backend.core.provider_drafts import ProviderDrafts
@@ -181,6 +182,10 @@ class ApplicationServices:
         self.updates = UpdatePreparationService()
         from backend.core.loop.publish_queue import PublishQueue
         self.publish_runtime = PublishQueue()
+        from .experience import ExperienceApplication
+        self.experience = ExperienceApplication(_project, on_pending=on_experience_pending, stop_event=stop_event)
+        from .experience_library import ExperienceLibrary
+        library = ExperienceLibrary(self.experience)
         from .deletion import DeletionService
         self.deletion = DeletionService(prepare_runtime=prepare_deletion)
         self._operations: dict[str, Callable[..., Any]] = {
@@ -237,6 +242,10 @@ class ApplicationServices:
             "publish.decide": lambda project, **args: self.publish_command("decide", project, args),
             "publish.share": lambda project, **args: self.publish_command("share", project, args),
             "publish.share.publish": lambda project, **args: self.publish_command("share_publish", project, args),
+            "publish.watches": self.publish_watches,
+            "publish.inbox": lambda project: self.publish_watches(project, summary=True),
+            "publish.watch": lambda project, **args: self.publish_command("watch", project, args),
+            "publish.watch.send": lambda project, **args: self.publish_command("watch_send", project, args),
             "publish.collaborate": lambda project, **args: self.publish_command("collaborate", project, args),
             "publish.collaborate.send": lambda project, **args: self.publish_command("collaborate_send", project, args),
             "publish.account.save": self.publish_account_save,
@@ -267,6 +276,52 @@ class ApplicationServices:
             "lesson.harvest.resolve": self.lesson_harvest_resolve,
             "lesson.harvest.list": self.lesson_harvest_list,
             "lesson.harvest.context": self.lesson_harvest_context,
+            "experience.capture": self.experience_capture,
+            "experience.list": self.experience_list,
+            "experience.open": self.experience_open,
+            "experience.source": self.experience_source,
+            "experience.capture.prepare": self.experience.capture_prepare,
+            "experience.pending.list": self.experience.pending_list,
+            "experience.pending.open": self.experience.pending_open,
+            "experience.pending.source": self.experience.pending_source,
+            "experience.pending.revise": self.experience.pending_revise,
+            "experience.pending.btw_context": self.experience.pending_btw_context,
+            "experience.pending.resolve": self.experience.pending_resolve,
+            "experience.share.prepare": self.experience.share_prepare,
+            "experience.library": library.page,
+            "experience.share.suggest": library.suggest,
+            "experience.share.outgoing": library.outgoing,
+            "experience.share.revoke": self.experience.share_revoke,
+            "experience.share.egress": self.experience.egress_configure,
+            "experience.shared.search": self.experience.shared_search,
+            "experience.shared.open": self.experience.shared_open,
+            "experience.shared.source": self.experience.shared_source,
+            "experience.shared.derive": self.experience.shared_derive,
+            "experience.recall.status": self.experience.recall_status,
+            "experience.recall.configure": self.experience.recall_configure,
+            "experience.use.prepare": self.experience.use_prepare,
+            "experience.use.list": self.experience.use_list,
+            "experience.use.open": self.experience.use_open,
+            "experience.use.resolve": self.experience.use_resolve,
+            "experience.use.read": self.experience.use_read,
+            "experience.correct": self.experience.correct,
+            "experience.replay": self.experience.replay,
+            "experience.shared.replay": self.experience.shared_replay,
+            "experience.files.list": self.experience.files_list,
+            "experience.domains.list": self.experience.domains_list,
+            "experience.domains.register": self.experience.domains_register,
+            "experience.domains.revoke": self.experience.domains_revoke,
+            "experience.domains.egress": self.experience.domains_egress,
+            "experience.files.open": self.experience.files_open,
+            "experience.files.capture": self.experience.files_capture,
+            "experience.intake.status": self.experience.intake_status,
+            "experience.intake.configure": self.experience.intake_configure,
+            "experience.intake.preview": self.experience.intake_preview,
+            "experience.intake.review": self.experience.intake_review,
+            "experience.binding.register": self.experience.binding_register,
+            "experience.binding.list": self.experience.binding_list,
+            "experience.case.configure": self.experience.case_configure,
+            "experience.case.delete": self.experience.case_delete,
             "contract.show": self.contract_show,
             "governance.quality": self.governance_quality,
             "governance.patterns": self.governance_patterns,
@@ -298,6 +353,8 @@ class ApplicationServices:
             "provider.models": self.provider_models,
             "provider.model.options": self.provider_model_options,
             "provider.model.select": self.provider_model_select,
+            "provider.route.options": self.provider_route_options,
+            "provider.route.select": self.provider_route_select,
             "provider.effort.options": self.provider_effort_options,
             "provider.effort.select": self.provider_effort_select,
             "provider.probe": self.provider_probe,
@@ -327,7 +384,11 @@ class ApplicationServices:
                     return handler(**arguments)
             except (ValueError, OSError) as exc:
                 raise blocked(str(exc)) from exc
-        return handler(**arguments)
+        from backend.core.storage.models import ExperienceError
+        try:
+            return handler(**arguments)
+        except ExperienceError as exc:
+            raise OperationError(exc.code, str(exc), details=exc.details) from exc
 
     def _process_presentation(self, project: str):
         from backend.core.storage import get_storage
@@ -447,12 +508,21 @@ class ApplicationServices:
             raise OperationError("PROJECT_NAME_REQUIRED", "Project name is required")
         if not raw_workspace:
             raise OperationError("PROJECT_WORKSPACE_REQUIRED", "Workspace path is required")
+        if raw_workspace.startswith('"') or raw_workspace.endswith('"'):
+            if len(raw_workspace) < 3 or not raw_workspace.startswith('"') or not raw_workspace.endswith('"'):
+                raise OperationError("INVALID_WORKSPACE_PATH", "A quoted path needs both double quotes")
+            raw_workspace = raw_workspace[1:-1]
         if mode not in {"attach_existing", "create_new"}:
             raise OperationError(
                 "INVALID_WORKSPACE_MODE",
                 "workspace_mode must be attach_existing or create_new",
             )
-        workspace = Path(raw_workspace).expanduser().resolve(strict=False)
+        try:
+            workspace = Path(raw_workspace).expanduser().resolve(strict=False)
+        except PermissionError as exc:
+            raise OperationError("WORKSPACE_ACCESS_DENIED", "The workspace path is inaccessible") from exc
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise OperationError("INVALID_WORKSPACE_PATH", "Use a valid workspace path") from exc
         _external_workspace(workspace)
         if workspace == Path(workspace.anchor):
             raise OperationError(
@@ -759,13 +829,17 @@ class ApplicationServices:
             elif key == "external_editor":
                 editor = str(value or "").strip().strip('"')
                 if editor:
-                    candidate = Path(editor).expanduser().resolve(strict=False)
-                    if not candidate.is_file() or candidate.suffix.lower() != ".exe":
-                        raise OperationError(
-                            "INVALID_EXTERNAL_EDITOR",
-                            "External editor must be the path of an existing .exe file",
-                        )
-                    editor = str(candidate)
+                    # An explicit editor is a single executable path, never a
+                    # shell command or a program relative to the open project.
+                    candidate = Path(editor).expanduser()
+                    windows = os.name == "nt"
+                    if not candidate.is_absolute() or not candidate.is_file() or not (
+                        candidate.resolve().suffix.lower() == ".exe" if windows else os.access(candidate, os.X_OK)
+                    ):
+                        raise OperationError("INVALID_EXTERNAL_EDITOR",
+                                             "Choose an existing editor executable by absolute path")
+                    # Preserve the POSIX launcher name (e.g. /snap/bin/code).
+                    editor = str(candidate.resolve() if windows else candidate)
                 cfg.external_editor = editor
                 value = editor
             elif key.startswith("launcher."):
@@ -966,11 +1040,15 @@ class ApplicationServices:
         except PublishError as exc:
             raise OperationError(exc.code, "Fixed Git history could not be read") from exc
 
-    def publish_workspace(self, project, limit=50, cursor=""):
+    def publish_workspace(self, project, limit=50, cursor="", include_changes=False):
         from backend.core.publish.history import workspace_page
         from backend.core.publish.state import PublishError
         try:
-            return workspace_page(self._publish_project(project), limit=limit, cursor=cursor)
+            owner = self._publish_project(project)
+            if include_changes is True:
+                from backend.core.publish.workspace_selection import discover
+                return discover(owner)
+            return workspace_page(owner, limit=limit, cursor=cursor)
         except PublishError as exc:
             raise OperationError(exc.code, "Workspace Git history could not be read") from exc
 
@@ -990,6 +1068,15 @@ class ApplicationServices:
             return preview_diff(self._publish_project(project), item_id=item_id, binding=binding)
         except PublishError as exc:
             raise OperationError(exc.code, "Prepared result difference could not be read") from exc
+
+    def publish_watches(self, project, *, summary=False):
+        from backend.core.publish.watch import listing
+        from backend.core.publish.state import PublishError
+        from backend.remote.publish_platform import PlatformError
+        try:
+            return listing(self._publish_project(project), summary=summary)
+        except (PublishError, PlatformError) as exc:
+            raise OperationError(exc.code, "Unable to read this account's follow-ups") from exc
 
     def publish_platform_read(self, project, target, resource, page=1):
         """Repository browsing needs no local candidate, ledger or Git mutation."""
@@ -1170,18 +1257,44 @@ class ApplicationServices:
 
     # Knowledge/governance -----------------------------------------
 
+    def experience_capture(self, project: str, trace_id: str, first_seq: int,
+                           last_seq: int, reason: str = "") -> dict:
+        return self._project_storage(project).capture_experience(trace_id, first_seq, last_seq, reason)
+
+    def experience_list(self, project: str, before: int | None = None, limit: int = 30,
+                        include_cold: bool = False) -> dict:
+        return self._project_storage(project).list_experiences(before=before, limit=limit, include_cold=include_cold)
+
+    def experience_open(self, project: str, case_id: str) -> dict:
+        return self._project_storage(project).open_experience(case_id)
+
+    def experience_source(self, project: str, case_id: str, seq: int, source: int,
+                          offset: int = 0) -> dict:
+        return self._project_storage(project).read_experience_source(case_id, seq, source, offset)
+
     def lesson_list(self, project: str) -> dict:
         from backend.core.knowledge.lesson import LessonManager
         from backend.core.knowledge.applicability import assess_lesson
         cfg, proj = _project(project)
         from backend.core.sync_session import SyncSession
         workspace = Path(SyncSession(proj, cfg).workspace_path)
+        from backend.core.storage import resolve_existing_storage_paths
+        paths = resolve_existing_storage_paths(workspace)
+        project_id = paths.project_id if paths is not None else ""
         def wire(items):
             from backend.core.knowledge.review import review_status, content_version
             return [{**item.to_dict(), "applicability": assess_lesson(item, workspace),
                      "review_status": review_status(item), "content_version": content_version(item)}
                     for item in items]
-        return {"abstract": wire(LessonManager.load_abstract(workspace)),
+        abstract = wire(LessonManager.load_abstract(workspace))
+        for item in abstract:
+            evidence = item.get("evidence") or {}
+            if item.get("source") == "shared" and evidence.get("scope") == "user_shared":
+                item["sharing_scope"] = "user_shared"
+                item["can_revoke_share"] = bool(project_id and str(project_id) == evidence.get("source_project_id"))
+            elif item.get("source") != "shared":
+                item["sharing_scope"] = "project"
+        return {"abstract": abstract,
                 "instances": wire(LessonManager.load_instance(workspace, project)),
                 "pending": wire(LessonManager.load_pending(workspace, project))}
 
@@ -1195,13 +1308,20 @@ class ApplicationServices:
                 for item in LessonManager.search(
                     workspace, query, project_name=project, tech_stack=tech_stack, include_unreviewed=True)]
 
-    def lesson_share(self, project: str, lesson_id: str, trigger: str, rule: str, tech_stack: str) -> dict:
+    def lesson_share(self, project: str, lesson_id: str, trigger: str, rule: str, tech_stack: str,
+                     expected_version: str = "") -> dict:
         from backend.core.knowledge.manager import LessonManager
         cfg, proj = _project(project)
         from backend.core.sync_session import SyncSession
         workspace = Path(SyncSession(proj, cfg).workspace_path)
-        lesson = LessonManager.share_abstract(workspace, lesson_id, trigger=trigger,
-                                              rule=rule, tech_stack=tech_stack)
+        try:
+            lesson = LessonManager.share_abstract(workspace, lesson_id, trigger=trigger,
+                                                  rule=rule, tech_stack=tech_stack, expected_version=expected_version)
+        except ValueError as error:
+            code = str(error)
+            if code == "LESSON_CHANGED":
+                raise OperationError(code, "The source lesson changed; reopen its sharing preview") from None
+            raise OperationError("LESSON_SHARE_UNAVAILABLE", str(error)) from None
         return {"shared": True, "lesson": lesson.to_dict()}
 
     def lesson_share_revoke(self, project: str, lesson_id: str) -> dict:
@@ -1228,92 +1348,7 @@ class ApplicationServices:
         return {"verified": lesson_id, "verified_count": result.verified_count}
 
     def lesson_harvest_preview(self, project: str, observation: str) -> dict:
-        """Semantically propose lessons, but never save one without confirmation."""
-        observation = str(observation or "").strip()
-        if len(observation) < 12:
-            raise OperationError(
-                "LESSON_OBSERVATION_TOO_SHORT",
-                "Describe the situation, what went wrong or right, and the reusable conclusion.",
-            )
-        from backend.core.history import HistoryManager
-        from backend.core.knowledge.harvest import (
-            capture_signal, fail_harvest, harvest_llm_summary,
-            lease_harvest_signal_ids, resolve_harvest_proposal,
-            stage_harvest_proposal,
-        )
-        from backend.core.llm_config import LLMConfigManager
-        from backend.core.loop.llm import LLMProvider
-        from backend.core.sync_session import SyncSession
-        cfg, proj = _project(project)
-        workspace = Path(SyncSession(proj, cfg).workspace_path)
-        configured = LLMConfigManager.get_active()
-        if configured is None:
-            raise OperationError(
-                "PROVIDER_NOT_CONFIGURED",
-                "Configure and test an active Provider before semantic lesson harvest.",
-            )
-        from backend.core.daemon.policy_helpers import _runtime_llm_from_config
-        llm = _runtime_llm_from_config((configured.base_url, configured.api_key, configured.model_id,
-                                      configured.protocol, configured.runtime_capabilities()))
-        source_event_id = "manual:" + uuid.uuid4().hex
-        with HistoryManager.workspace_scope(str(workspace)):
-            signal_id = capture_signal(
-                "manual_explicit",
-                {
-                    "trigger": "Explicit user reflection",
-                    "detail": {"observation": observation},
-                    "source": "explicit_user",
-                },
-                project,
-                source_event_id=source_event_id,
-            )
-            batch = lease_harvest_signal_ids(project, [signal_id])
-            if not batch:
-                raise OperationError(
-                    "LESSON_HARVEST_LEASE_FAILED",
-                    "The explicit lesson signal could not be leased for analysis.",
-                )
-            try:
-                summary_report = {}
-                lessons = harvest_llm_summary(
-                    batch, llm, str(workspace), project, raise_on_error=True,
-                    summary_report=summary_report,
-                )
-            except Exception as exc:
-                fail_harvest(project, [signal_id], str(exc), summary_report=summary_report)
-                raise OperationError("LESSON_HARVEST_FAILED", str(exc)) from exc
-            if not lessons:
-                resolve_harvest_proposal(
-                    project,
-                    stage_harvest_proposal(project, [signal_id], [], summary_report=summary_report)["proposal_id"],
-                    accepted=False,
-                )
-                raise OperationError(
-                    "LESSON_NOT_ACTIONABLE",
-                    "The observation did not contain a reusable, testable lesson.",
-                    details={"classifications": summary_report.get("classifications", []),
-                             "scope": "project_knowledge_only"},
-                )
-            proposal = stage_harvest_proposal(project, [signal_id], lessons, summary_report=summary_report)
-        return {
-            **proposal,
-            "summary": summary_report,
-            "question": "Save these reusable lessons as pending knowledge?",
-            "options": [
-                {
-                    "label": "Save pending", "action": "accept", "recommended": True,
-                    "principle": "Human confirmation keeps semantic harvest advisory.",
-                    "immediate_effect": "Store the proposed lessons in Pending.",
-                    "downstream_effect": "They become searchable and injectable, but still require verification.",
-                },
-                {
-                    "label": "Discard", "action": "discard", "recommended": False,
-                    "principle": "Do not retain a conclusion that is not reusable.",
-                    "immediate_effect": "Close this proposal without saving lessons.",
-                    "downstream_effect": "The observation remains only in the harvest audit trail.",
-                },
-            ],
-        }
+        raise OperationError("LESSON_HARVEST_RETIRED", "Use project experience capture for new observations.")
 
     def lesson_harvest_resolve(
         self, project: str, proposal_id: str, action: str,
@@ -1431,27 +1466,31 @@ class ApplicationServices:
                 "scope": "governance_history_and_native_trace",
             }}
             return [] if cursor is None else empty
+        from backend.core.activity_time import activity_time_key
+
+        def order_key(item):
+            instant = activity_time_key(item.get("timestamp"))
+            if item["_cursor_source"] == "trace":
+                # Match the database's (trace_id, sequence) order even when
+                # one trace ID is a prefix of another.
+                return instant, "trace", *item["_trace_cursor"][1:]
+            return instant, "history", item["event_id"]
+
         page_cursor = _feed_cursor_decode(str(cursor or ""))
         kinds = {"policy_check_result", "governance_drift", "governance_lesson",
                  "workspace_state_snapshot", "rejection", "integrity_warning",
                  "governance_synced", "governance_pushed", "governance_dissolved"}
         with HistoryManager.workspace_scope(str(proj.workspace_path)):
-            history_entries = [asdict(e) for e in HistoryManager.load()
-                               if e.project_name == project and e.operation in kinds]
-        for entry in history_entries:
-            if not entry.get("event_id"):
-                encoded = json.dumps(entry, sort_keys=True, ensure_ascii=False, default=str).encode()
-                entry["event_id"] = "history:" + hashlib.sha256(encoded).hexdigest()[:24]
-            entry["source"] = str(entry.get("source") or "history")
-            entry["_cursor_source"] = "history"
-        history_entries.sort(key=lambda item: (
-            str(item.get("timestamp") or ""), str(item.get("event_id") or ""),
-        ), reverse=True)
+            history_entries = [
+                {**asdict(e), "event_id": "history:" + event_id, "source": "history", "_cursor_source": "history"}
+                for event_id, e in HistoryManager.load_with_event_ids()
+                if e.project_name == project and e.operation in kinds
+            ]
+        history_entries.sort(key=order_key, reverse=True)
         history_before = page_cursor.get("history")
         if isinstance(history_before, list) and len(history_before) == 2:
-            history_entries = [item for item in history_entries if (
-                str(item.get("timestamp") or ""), str(item.get("event_id") or ""),
-            ) < (str(history_before[0]), str(history_before[1]))]
+            before = activity_time_key(history_before[0]), "history", str(history_before[1])
+            history_entries = [item for item in history_entries if order_key(item) < before]
         history_page = history_entries[:bounded + 1]
         from backend.core.storage import get_storage
         runtime = get_storage(str(proj.workspace_path))
@@ -1481,7 +1520,7 @@ class ApplicationServices:
             })
         combined = sorted(
             [*history_page, *trace_page],
-            key=lambda item: (str(item.get("timestamp") or ""), str(item.get("event_id") or "")),
+            key=order_key,
             reverse=True,
         )
         page_items = combined[:bounded]
@@ -1579,37 +1618,107 @@ class ApplicationServices:
         return session
 
     def trial_list(self, project: str) -> list[dict]:
-        session = self._sync_session(project, trial=True)
-        return [{"index": i, "hash": c.hash, "message": c.message, "author": c.author,
-                 "date": c.date, "triage": c.triage.value}
-                for i, c in enumerate(session.incoming_changes)]
+        from backend.core.publish.legacy import trial_rows
+        return trial_rows(self._sync_session(project, trial=True))
 
-    def trial_triage(self, project: str, index: int, action: str) -> dict:
+    def compatible_trial_list(self, project: str) -> list[dict]:
+        from backend.core.publish.legacy import trial_rows
+        return trial_rows(self._sync_session(project, trial=True), compatibility=True)
+
+    def trial_triage(self, project: str, index: int, action: str, *, expected_revision: str = "") -> dict:
+        return self._trial_selection(project, index, action, expected_revision)
+
+    def triage_active_session(self, session, index, action, *, expected_revision):
+        return self._trial_selection(session.project.name, index, action, expected_revision,
+                                     live_session=session)
+
+    def _trial_selection(self, project, index, action, expected_revision, *, live_session=None):
         if action not in ("accept", "promote", "discard"):
             raise OperationError("INVALID_ACTION", f"Invalid trial action: {action}")
-        session = self._sync_session(project, trial=True)
-        return {"triaged": session.step_triage_incoming(index, action),
-                "action": action, "index": index}
+        return self._apply_legacy_selection(project, index, expected_revision, "triaged",
+                                            lambda session: session.step_triage_incoming(index, action),
+                                            trial_action=action, live_session=live_session)
 
     def formal_list(self, project: str) -> list[dict]:
+        from backend.core.publish.legacy import record, selection_revision
         session = self._sync_session(project, scan=True)
-        return [{"index": i, "prefix": fc.prefix, "number": fc.number,
-                 "message": fc.message, "synced": fc.synced, "pushed": fc.pushed,
-                 "is_incoming": fc.is_incoming, "sources_cleared": fc.sources_cleared,
-                 "source_indices": sorted(fc.source_indices), "created_at": fc.created_at}
+        return [{"index": i, **record(fc), "revision": selection_revision(session, i)}
                 for i, fc in enumerate(session.formal_commits)]
 
-    def formal_edit_message(self, project: str, index: int, message: str) -> dict:
-        session = self._sync_session(project, scan=True)
-        return {"updated": session.step_edit_formal_message(index, message), "index": index}
+    def formal_edit_message(self, project: str, index: int, message: str, *, expected_revision: str = "") -> dict:
+        return self._apply_legacy_selection(project, index, expected_revision, "updated",
+                                            lambda session: session.step_edit_formal_message(index, message))
 
-    def formal_delete(self, project: str, index: int) -> dict:
-        session = self._sync_session(project, scan=True)
-        return {"deleted": session.step_delete_formal(index), "index": index}
+    def formal_delete(self, project: str, index: int, *, expected_revision: str = "") -> dict:
+        return self._apply_legacy_selection(project, index, expected_revision, "deleted",
+                                            lambda session: session.step_delete_formal(index))
 
-    def formal_dissolve(self, project: str, index: int) -> dict:
-        session = self._sync_session(project, scan=True)
-        return {"dissolved": session.step_dissolve_formal(index), "index": index}
+    def formal_dissolve(self, project: str, index: int, *, expected_revision: str = "") -> dict:
+        return self._apply_legacy_selection(project, index, expected_revision, "dissolved",
+                                            lambda session: session.step_dissolve_formal(index))
+
+    def formal_edit_number(self, project, index, new_number, *, expected_revision=""):
+        return self._apply_legacy_selection(project, index, expected_revision, "updated",
+                                            lambda session: session.step_edit_formal_number(index, new_number))
+
+    def formal_clear_sources(self, project, index, *, expected_revision=""):
+        return self._apply_legacy_selection(project, index, expected_revision, "sources_cleared",
+                                            lambda session: session.step_clear_formal_sources(index))
+
+    def _apply_legacy_selection(self, project, index, expected_revision, flag, apply, *,
+                                trial_action="", live_session=None):
+        # A new command rebuilds the session. Its CAS protects the save but
+        # cannot detect a different selection made before that session existed.
+        from backend.core.publish.legacy import identity, selection_revision, writer
+        from backend.core.sync_session.state import GovernanceStateChanged
+        result = {"index": index, flag: False}
+        if trial_action:
+            result["action"] = trial_action
+        if type(index) is not int or index < 0:
+            return result
+        if not isinstance(expected_revision, str) or not expected_revision:
+            return {**result, "stale": True}
+        with self._write_lock:
+            _, proj = _project(project)
+            workspace = identity(proj.workspace_path)
+            with writer(workspace):
+                from backend.core.sync_session import SyncSession
+                cfg, current = _project(project)
+                if identity(current.workspace_path) != workspace:
+                    return {**result, "stale": True}
+                if live_session is not None and identity(live_session.workspace_path) != workspace:
+                    return {**result, "stale": True, "session_stale": True}
+                session = SyncSession(current, cfg)
+                if trial_action:
+                    # A new source without a baseline cannot have been reviewed.
+                    # Do not initialize its cursor during a stale write request.
+                    if not current.trial or not current.trial.last_known_head:
+                        return {**result, "stale": True}
+                    session.step_check_trial()
+                else:
+                    session.step_scan()
+                    session.step_load_commits()
+                revision = selection_revision(session, index, trial=bool(trial_action))
+                if revision != expected_revision:
+                    return {**result, "stale": True}
+                if live_session is not None:
+                    # A daemon also owns unsaved state. Validate its view before
+                    # Git, then apply on that same owner, never a detached copy.
+                    if (live_session._governance_state_ref != session._governance_state_ref
+                            or selection_revision(live_session, index, trial=True) != revision):
+                        return {**result, "stale": True, "session_stale": True}
+                    session = live_session
+                try:
+                    result[flag] = apply(session)
+                    if trial_action and not result[flag] and session._trial_failure_code:
+                        result["failure_code"] = session._trial_failure_code
+                except GovernanceStateChanged:
+                    if trial_action:
+                        # A Git operation may already have run. Do not report
+                        # a safe retry when its acknowledgement is unknown.
+                        raise
+                    return {**result, "stale": True}
+        return result
 
     # Templates/providers/export ------------------------------------
 
@@ -1854,6 +1963,58 @@ class ApplicationServices:
         return {"provider_id": provider["id"], "provider_name": provider["name"], "model_id": provider["model_id"],
                 "revision": LLMConfigManager.revision(provider), "models": profiles(provider)}
 
+    def provider_route_options(self) -> dict:
+        from backend.core.llm_config import LLMConfigManager
+        from backend.core.provider_profiles import profiles
+        from backend.core.provider_effort import effort_options
+        config = LLMConfigManager.load()
+        return {
+            "active_provider": config.get("active_provider", ""),
+            "providers": [
+                {"provider_id": provider["id"], "provider_name": provider["name"],
+                 "model_id": provider["model_id"], "revision": LLMConfigManager.revision(provider),
+                 "models": [{"model_id": profile["model_id"], **effort_options(profile)}
+                            for profile in profiles(provider)]}
+                for provider in config["providers"]
+            ],
+        }
+
+    def provider_route_select(self, provider_id: str, model_id: str, expected_revision: str,
+                              expected_active_provider: str, effort: str | None = None,
+                              *, allow_route_change: bool = True) -> dict:
+        from backend.core.llm_config import LLMConfigManager
+        from backend.core.provider_profiles import apply_profile, profiles
+        with LLMConfigManager._lock:
+            config = LLMConfigManager.load()
+            active = config.get("active_provider", "")
+            if active != expected_active_provider:
+                raise OperationError("ACTIVE_PROVIDER_CHANGED", "The current API changed; reopen model settings")
+            provider = next((p for p in config["providers"] if p["id"] == provider_id), None)
+            if not provider:
+                raise OperationError("PROVIDER_NOT_FOUND", "This API is no longer configured")
+            if not expected_revision:
+                raise OperationError("PROVIDER_REVISION_REQUIRED", "Reopen model settings before saving")
+            if LLMConfigManager.revision(provider) != expected_revision:
+                raise OperationError("PROVIDER_CONFIG_CHANGED", "The API configuration changed; reopen model settings")
+            items = profiles(provider)
+            profile = next((p for p in items if p["model_id"] == model_id), None)
+            if not profile:
+                raise OperationError("MODEL_NOT_CONFIGURED", "This model is no longer configured for the API")
+            route_changed = provider_id != active or model_id != provider["model_id"]
+            if route_changed and not allow_route_change:
+                raise OperationError("PROVIDER_SWITCH_BUSY", "Wait for the active task to reach a safe boundary")
+            effort_changed = effort is not None and self._apply_profile_effort(profile, effort)
+            if route_changed or effort_changed:
+                updated = apply_profile(provider, profile)
+                updated.setdefault("configuration", {})["models"] = items
+                config["providers"][config["providers"].index(provider)] = updated
+                config["active_provider"] = provider_id
+                LLMConfigManager.save(config)
+            return {"status": "selected", "provider_id": provider_id, "model_id": model_id,
+                    "effort": profile.get("request_preferences", {}).get("reasoning_effort", ""),
+                    "route_changed": route_changed,
+                    "effective_from": "next_task" if route_changed else "next_model_request"}
+
     def provider_model_select(self, provider_id: str, model_id: str, expected_revision: str) -> dict:
         from backend.core.llm_config import LLMConfigManager, LLMProvider
         from backend.core.provider_profiles import profiles, apply_profile
@@ -1880,11 +2041,30 @@ class ApplicationServices:
         return {key: value for key, value in current.items() if key != "models"} | (
             effort_options(profile) if profile else {"levels": [], "state": "unconfigured", "effort": "", "source": ""})
 
+    @staticmethod
+    def _apply_profile_effort(profile: dict, effort: str) -> bool:
+        from backend.core.provider_effort import effort_options
+        from backend.core.loop.provider_preferences import validate_preferences
+        options = effort_options(profile)
+        if not isinstance(effort, str) or effort and effort not in options["levels"] and effort != options["effort"]:
+            raise OperationError("EFFORT_NOT_DECLARED", "This effort level is not declared for the current model")
+        if effort == options["effort"]:
+            return False
+        preferences = dict(profile.get("request_preferences", {}))
+        preferences.pop("reasoning_effort", None)
+        if effort:
+            preferences["reasoning_effort"] = effort
+        try:
+            profile["request_preferences"] = validate_preferences(preferences, profile["protocol"])
+        except ValueError as exc:
+            raise OperationError(str(exc), "Check conflicting reasoning preferences in advanced configuration") from None
+        profile.pop("verification", None)
+        profile["capabilities"] = {}
+        return True
+
     def provider_effort_select(self, provider_id: str, model_id: str, effort: str, expected_revision: str) -> dict:
         from backend.core.llm_config import LLMConfigManager, LLMProvider
         from backend.core.provider_profiles import profiles, apply_profile
-        from backend.core.provider_effort import effort_options
-        from backend.core.loop.provider_preferences import validate_preferences
         with LLMConfigManager._lock:
             config = LLMConfigManager.load()
             provider = next((p for p in config["providers"] if p["id"] == config.get("active_provider")), None)
@@ -1894,19 +2074,7 @@ class ApplicationServices:
                 raise OperationError("PROVIDER_REVISION_REQUIRED", "Reopen effort selection before saving")
             items = profiles(provider)
             profile = next(p for p in items if p["model_id"] == model_id)
-            options = effort_options(profile)
-            if not isinstance(effort, str) or effort and effort not in options["levels"]:
-                raise OperationError("EFFORT_NOT_DECLARED", "This effort level is not declared for the current model")
-            preferences = dict(profile.get("request_preferences", {}))
-            preferences.pop("reasoning_effort", None)
-            if effort:
-                preferences["reasoning_effort"] = effort
-            try:
-                profile["request_preferences"] = validate_preferences(preferences, profile["protocol"])
-            except ValueError as exc:
-                raise OperationError(str(exc), "Check conflicting reasoning preferences in advanced configuration") from None
-            profile.pop("verification", None)
-            profile["capabilities"] = {}
+            self._apply_profile_effort(profile, effort)
             updated = apply_profile(provider, profile)
             updated.setdefault("configuration", {})["models"] = items
             try:

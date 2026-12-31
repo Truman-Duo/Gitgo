@@ -1,8 +1,8 @@
 // src/hooks/useLoopData.ts
-// Polls gitgo_loop_status every 5s with 16ms event batching (borrowed from OpenCode sdk.tsx)
+// Reconciles runtime snapshots on events and a bounded background poll.
 
-import { useState, useEffect, useRef, useCallback } from "react";
-import type { BackendClient } from "../backend/client.js";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import { NativeRequestTimeout, type BackendClient } from "../backend/client.js";
 import type { ChatMessage } from "../types.js";
 import type { PendingDecision } from "../types.js";
 import { usePoll } from "./usePoll.js";
@@ -138,6 +138,7 @@ export type ProviderHealth = {
 export type StorageHealth = {
   level: "ok" | "warning" | "degraded" | "blocked" | string;
   reasons?: string[];
+  projection_errors?: Array<{surface:string;message?:string}>;
   state_bytes?: number;
   observability_bytes?: number;
   cas_bytes?: number;
@@ -145,6 +146,13 @@ export type StorageHealth = {
   free_bytes?: number;
   message?: string;
 };
+
+/** A failed asset or metrics read alone does not invalidate chat history. */
+export function conversationReadFailed(storage:StorageHealth | null | undefined, owner:"main"|"agents") {
+  return Boolean(storage?.projection_errors?.some(({surface}) =>
+    surface==="storage_open" || surface==="latest_conversations" ||
+    (owner==="agents" && surface==="project_b_conversations")));
+}
 
 export type RecoveryCandidate = {
   process_id: string;
@@ -168,6 +176,7 @@ export type LoopData = {
   daemonOnline: boolean;
   loading: boolean;
   error: string | null;
+  statusTimedOut?: boolean;
   mainConversation: ChatMessage[] | undefined;
   agentConversations: Record<string, ChatMessage[]> | undefined;
   recoveryAvailable: string[];
@@ -181,35 +190,41 @@ export function useLoopData(
   client: BackendClient | null,
   project: string | null,
   refreshSec: number = 5,
+  projectIdentity?: string,
 ): LoopData {
+  // Even switching away and back to the same display name starts a new binding.
+  const scope=useMemo(()=>({client,project,projectIdentity}),[client,project,projectIdentity]);
+  const activeScope=useRef(scope);
+  activeScope.current=scope;
   const [processes, setProcesses] = useState<Record<string, ProcessInfo>>({});
   const [maintainedAssets, setMaintainedAssets] = useState<MaintainedAsset[]>([]);
   const [toolEvents, setToolEvents] = useState<ToolEvent[]>([]);
   const [providers, setProviders] = useState<ProviderHealth[]>([]);
   const [daemonOnline, setDaemonOnline] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const errorProject = useRef<string | null>(null);
+  const [error, setError] = useState<Error | null>(null);
+  const errorScope = useRef<typeof scope | null>(null);
   const [mainConversation, setMainConversation] = useState<ChatMessage[] | undefined>(undefined);
   const [agentConversations, setAgentConversations] = useState<Record<string, ChatMessage[]> | undefined>(undefined);
   const [recoveryAvailable, setRecoveryAvailable] = useState<string[]>([]);
   const [recoveryCandidates, setRecoveryCandidates] = useState<RecoveryCandidate[]>([]);
   const [storage, setStorage] = useState<StorageHealth | null>(null);
   const [pendingQuestions, setPendingQuestions] = useState<PendingDecision[]>([]);
-  const [loadedProject, setLoadedProject] = useState<string | null>(null);
-  const projectRef = useRef(project);
-  projectRef.current = project;
-  const lastProjectionRef = useRef<{project: string; fingerprint: string} | null>(null);
+  const [loadedScope, setLoadedScope] = useState<typeof scope | null>(null);
+  const lastProjectionRef = useRef<{
+    scope:typeof scope; fingerprint:string;
+    main:LoopData["mainConversation"]; agents:LoopData["agentConversations"];
+  } | null>(null);
   const eventRefreshRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const initializationRetryRef = useRef(0);
   const snapshotRequestRef = useRef(0);
-  const snapshotInFlight = useRef<{project: string; queued: boolean} | null>(null);
+  const snapshotInFlight = useRef<{scope: typeof scope; queued: boolean} | null>(null);
   const acceptedSnapshotRef = useRef(0);
 
   // 16ms batch window (OpenCode pattern)
   const batchRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingRef = useRef<{
-    project: string;
+    scope: typeof scope;
     processes: Record<string, ProcessInfo>;
     maintainedAssets: MaintainedAsset[];
     toolEvents: ToolEvent[];
@@ -227,7 +242,7 @@ export function useLoopData(
     if (!pendingRef.current) return;
     const p = pendingRef.current;
     pendingRef.current = null;
-    if (p.project !== projectRef.current) return;
+    if (p.scope !== activeScope.current) return;
     setProcesses(p.processes);
     setMaintainedAssets(p.maintainedAssets);
     setToolEvents(p.toolEvents);
@@ -239,20 +254,20 @@ export function useLoopData(
     setRecoveryCandidates(p.recoveryCandidates);
     setStorage(p.storage);
     setPendingQuestions(p.pendingQuestions);
-    setLoadedProject(p.project);
+    setLoadedScope(p.scope);
     setError(null);
   }, []);
 
   const fetchData = useCallback(async () => {
-    if (!client || !project) return;
-    if (snapshotInFlight.current?.project === project) { snapshotInFlight.current.queued = true; return; }
-    const flight = {project, queued: false}; snapshotInFlight.current = flight;
+    if (!client || !project || activeScope.current!==scope) return;
+    if (snapshotInFlight.current?.scope === scope) { snapshotInFlight.current.queued = true; return; }
+    const flight = {scope, queued: false}; snapshotInFlight.current = flight;
     const requestSequence = ++snapshotRequestRef.current;
     let projectionStillInitializing = false;
     try {
       const requestedProject = project;
       const result: any = await loopStatus(client, requestedProject);
-      if (projectRef.current !== requestedProject || requestSequence < acceptedSnapshotRef.current) return;
+      if (activeScope.current !== scope || requestSequence < acceptedSnapshotRef.current) return;
       acceptedSnapshotRef.current = requestSequence;
       if (String(result?.storage?.level || "") === "initializing") {
         // A cold Native Host intentionally answers before the SQLite projection
@@ -288,13 +303,19 @@ export function useLoopData(
         storage: result?.storage || null,
         questions: result?.pending_questions || [],
       });
-      if (lastProjectionRef.current?.project === requestedProject
-          && lastProjectionRef.current.fingerprint === fingerprint) {
+      const last = lastProjectionRef.current?.scope===scope ? lastProjectionRef.current : null;
+      if (last?.fingerprint === fingerprint) {
         setDaemonOnline(result?.daemon_online ?? false);
+        setStorage(current=>current?.level==="initializing" ? result?.storage || null : current);
+        setError(null);
         setLoading(false);
         return;
       }
-      lastProjectionRef.current = {project: requestedProject, fingerprint};
+      // Preserve only public history on failed reads. Action targets, pending
+      // decisions and runtime status always come from the current response.
+      const main = conversationReadFailed(result?.storage,"main") ? last?.main : result?.main_conversation;
+      const agents = conversationReadFailed(result?.storage,"agents") ? last?.agents : result?.agent_conversations;
+      lastProjectionRef.current = {scope, fingerprint, main, agents};
       const procs: Record<string, ProcessInfo> = {};
       if (result?.processes) {
         for (const [pid, p] of Object.entries(result.processes)) {
@@ -303,14 +324,14 @@ export function useLoopData(
       }
       // Batch: enqueue and flush on 16ms window
       pendingRef.current = {
-        project: requestedProject,
+        scope,
         processes: procs,
         maintainedAssets: (result?.asset_maintenance || []) as MaintainedAsset[],
         toolEvents: (result?.recent_tool_executed || []) as ToolEvent[],
         providers: (result?.providers || []) as ProviderHealth[],
         daemonOnline: result?.daemon_online ?? false,
-        mainConversation: (result?.main_conversation || undefined) as ChatMessage[] | undefined,
-        agentConversations: (result?.agent_conversations || undefined) as Record<string, ChatMessage[]> | undefined,
+        mainConversation: main,
+        agentConversations: agents,
         recoveryAvailable: (result?.recovery_available || []) as string[],
         recoveryCandidates: (result?.recovery_candidates || []) as RecoveryCandidate[],
         storage: (result?.storage || null) as StorageHealth | null,
@@ -319,23 +340,23 @@ export function useLoopData(
       if (batchRef.current) clearTimeout(batchRef.current);
       batchRef.current = setTimeout(flushBatch, 16);
     } catch (e: any) {
-      if (projectRef.current === project && requestSequence >= acceptedSnapshotRef.current) {
+      if (activeScope.current === scope && requestSequence >= acceptedSnapshotRef.current) {
         acceptedSnapshotRef.current = requestSequence;
-        errorProject.current = project;
-        setError(e.message);
+        errorScope.current = scope;
+        setError(e instanceof Error ? e : new Error(String(e)));
       }
     } finally {
       if (snapshotInFlight.current === flight) {
         snapshotInFlight.current = null;
-        if (flight.queued && !projectionStillInitializing && projectRef.current === project) {
+        if (flight.queued && !projectionStillInitializing && activeScope.current === scope) {
           if (eventRefreshRef.current) clearTimeout(eventRefreshRef.current);
           eventRefreshRef.current = setTimeout(() => { eventRefreshRef.current = null; void fetchData(); }, 0);
         }
       }
-      if (!projectionStillInitializing && projectRef.current === project
+      if (!projectionStillInitializing && activeScope.current === scope
           && requestSequence >= acceptedSnapshotRef.current) setLoading(false);
     }
-  }, [client, project, flushBatch]);
+  }, [client, project, flushBatch, scope]);
 
   useEffect(() => {
     if (!client?.subscribeEvents || !project) return;
@@ -383,7 +404,10 @@ export function useLoopData(
   // read so early lifecycle events cannot fall into the mount-time gap.
   usePoll(fetchData, Math.max(30, refreshSec) * 1000, [fetchData, refreshSec]);
 
-  useEffect(() => { lastProjectionRef.current = null; }, [project]);
+  useEffect(() => {
+    if (lastProjectionRef.current?.scope!==scope) lastProjectionRef.current = null;
+    initializationRetryRef.current = 0;
+  }, [scope]);
 
   // Ensure batchRef is cleaned up on unmount
   useEffect(() => {
@@ -394,8 +418,8 @@ export function useLoopData(
     };
   }, []);
 
-  const current = Boolean(project && loadedProject === project);
-  const scopedError = project && errorProject.current === project ? error : null;
+  const current = Boolean(project && loadedScope === scope);
+  const scopedError = project && errorScope.current === scope ? error : null;
   return {
     processes: current ? processes : {},
     maintainedAssets: current ? maintainedAssets : [],
@@ -403,7 +427,8 @@ export function useLoopData(
     providers: current ? providers : [],
     daemonOnline: current ? daemonOnline : false,
     loading: Boolean(project) && ((!current && !scopedError) || loading),
-    error: scopedError,
+    error: scopedError?.message ?? null,
+    statusTimedOut: scopedError instanceof NativeRequestTimeout,
     mainConversation: current ? mainConversation : undefined,
     agentConversations: current ? agentConversations : undefined,
     recoveryAvailable: current ? recoveryAvailable : [],

@@ -27,6 +27,64 @@ from tests.test_update_manifest import signing, signed
 from tests.test_update_transaction import Crash
 from tests.test_update_preparation_service import Stream, httpx_transport
 
+
+def version_panel(installed):
+    """Drive the command shipped by the currently running half of the pair."""
+    if Version.parse(installed) < Version.parse("1.0.0-alpha.3.3"):
+        return "update", "Gitgo Software Update"
+    return "version", "Gitgo Version & updates"
+
+
+class ProfileRoundTrip:
+    """Live data in the isolated profile, beyond the protected file sentinels."""
+
+    def __init__(self, env):
+        import sqlite3
+        from contextlib import closing
+        from backend.core.storage.migrations import STATE_MIGRATIONS
+        from backend.core.storage.runtime import StorageRuntime
+        self.config = Path(env["GITGO_CONFIG_PATH"])
+        self.project = Path(env["GITGO_STATE_HOME"]) / "projects" / "c12d45d3-caaa-451b-a1d3-b7784bb7508d"
+        for folder in reversed((self.project, self.project.parent, self.project.parent.parent)):
+            folder.mkdir(mode=0o700, exist_ok=True)
+        self.db = self.project / "state.sqlite3"
+        with closing(sqlite3.connect(self.db, isolation_level=None)) as db:
+            db.row_factory = sqlite3.Row
+            StorageRuntime._apply_migrations(db, STATE_MIGRATIONS)
+            db.execute("INSERT INTO projects VALUES(?, 'sample', 'created', 'before')", (self.project.name,))
+        self.db.chmod(0o600)
+        self.config.write_text(json.dumps({"projects": [], "retired_setting": "keep"}))
+        self.config.chmod(0o600)
+
+    def work_after_upgrade(self):
+        import sqlite3
+        from contextlib import closing
+        from backend.core.storage.runtime import StorageRuntime
+        settings = json.loads(self.config.read_bytes())
+        assert settings["retired_setting"] == "keep"
+        settings["language"] = "en"
+        self.config.write_text(json.dumps(settings))
+        self.after = self.config.read_bytes()
+        with closing(sqlite3.connect(self.db, isolation_level=None)) as db:
+            db.row_factory = sqlite3.Row
+            assert db.execute("SELECT updated_at FROM projects").fetchone()[0] == "before"
+            StorageRuntime._apply_state_migrations(db)
+            db.execute("UPDATE projects SET updated_at='after'")
+            db.execute("INSERT INTO experience_shared_views(share_id,owner_id,version,published_at,payload_json) "
+                       "VALUES('observation','local','1','now','{}')")
+
+    def verify_retained(self):
+        import sqlite3
+        from contextlib import closing
+        from backend.core.storage.migrations import STATE_MIGRATIONS
+        from backend.core.storage.protocol import require_legacy_storage_format, experience_history
+        assert self.config.read_bytes() == self.after
+        with closing(sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True)) as db:
+            require_legacy_storage_format(db, STATE_MIGRATIONS)
+            assert experience_history(db, allow_combined=False)
+            assert db.execute("SELECT updated_at FROM projects").fetchone()[0] == "after"
+            assert db.execute("SELECT share_id FROM experience_shared_views").fetchone()[0] == "observation"
+
 pytestmark = pytest.mark.skipif(os.name != "posix" or not os.environ.get("GITGO_UPDATE_PREVIOUS_STAGE")
     or not os.environ.get("GITGO_UPDATE_CANDIDATE_STAGE"), reason="Requires two fresh actual Unix frozen bundles")
 
@@ -148,7 +206,8 @@ def finish_disposable_handoff():
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Actual immediate Linux handoff")
 def test_actual_upgrade_and_explicit_rollback_keep_real_program_bootable(actual_lab, monkeypatch):
-    store, prepare, boot, before, old_version, new_version, _ = actual_lab
+    store, prepare, boot, before, old_version, new_version, env = actual_lab
+    profile = ProfileRoundTrip(env)
     service, selected = prepare()
     with handoff.launch_session(store) as nonce:
         monkeypatch.setenv(handoff.SESSION_ENV, nonce)
@@ -157,6 +216,7 @@ def test_actual_upgrade_and_explicit_rollback_keep_real_program_bootable(actual_
         result = handoff._consume_request(store, nonce, 75, finish_disposable_handoff())
         assert result.status == "committed", result
     boot(new_version)
+    profile.work_after_upgrade()
     watermarks = store._ledger()["watermarks"]
     rollback = store.rollback_selection()
     assert rollback is not None, store.rollback_blocker()
@@ -165,6 +225,7 @@ def test_actual_upgrade_and_explicit_rollback_keep_real_program_bootable(actual_
         service.request_rollback(rollback["rollback_id"], "d" * 32)
         assert handoff._consume_request(store, nonce, 75, finish_disposable_handoff()).status == "rolled_back"
     boot(old_version)
+    profile.verify_retained()
     assert tree_digest(store.root / "active") == before
     assert store._ledger()["watermarks"] == watermarks
 
@@ -274,8 +335,9 @@ def test_actual_dashboard_confirmation_exits_and_bootstrap_applies_then_rolls_ba
     def update_panel(expected_version):
         screen.forget_history()
         start = len(output)
-        send("/"); send("update"); send("\r")
-        wait_for("Gitgo Software Update", after=start)
+        command, title = version_panel(expected_version)
+        send("/"); send(command); send("\r")
+        wait_for(title, after=start)
         # The title renders before the Host's full status/inventory response.
         # While loading, the product correctly ignores channel/apply hotkeys.
         # Wait for actual data instead of assuming a worker finishes in 0.5s.

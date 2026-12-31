@@ -4,9 +4,10 @@
 // B. Keeping one reducer per request makes child activity overwrite Chat and
 // leaves AgentDetail blind, so retain the same reducer state per process.
 import { useSyncExternalStore } from "react";
+import {toolCallKey} from "../chat/toolResult.js";
 import type { StreamingRow } from "../types.js";
 import type { StreamEvent } from "./streamEvents.js";
-import { finalizeTools, initStreamState, reduceStreamEvent } from "./streamReducer.js";
+import { finalizeTools, initStreamState, reduceStreamEvent, type StreamState } from "./streamReducer.js";
 
 type Entry = StreamingRow & { process_id: string };
 
@@ -19,6 +20,26 @@ function key(project: string, processId: string): string {
 
 function notify(): void {
   for (const listener of listeners) listener();
+}
+
+// The process can finish before its persisted conversation reaches AgentDetail.
+// Only shorten a matching public draft to the lines confirmed by that process.
+// Never scan prose for protocol words or expose additional outcome fields.
+function settledDraft(state: StreamState, event: StreamEvent): StreamState {
+  if ((event.event !== "agent_terminal" && event.event !== "agent_complete") ||
+      event.status !== "completed" || state.visibility !== "public" || !state.text) return state;
+  const outcome = event.outcome as Record<string, unknown> | null;
+  if (outcome?.status !== "completed" || outcome.process_id !== event.process_id ||
+      typeof outcome.response !== "string") return state;
+  const response = outcome.response.trimEnd();
+  if (!response.trim() || !(state.text.startsWith(response + "\n") || state.text.startsWith(response + "\r\n"))) return state;
+  const index = state.activity.findLastIndex(item => item.kind === "draft");
+  const draft = state.activity[index];
+  if (draft?.kind !== "draft" || draft.visibility !== "public" ||
+      draft.process_id !== event.process_id || draft.text !== state.text) return state;
+  const activity = state.activity.slice();
+  activity[index] = {...draft, text: response};
+  return {...state, text: response, activity};
 }
 
 export function publishProcessStreamEvent(
@@ -46,11 +67,10 @@ export function publishProcessStreamEvent(
     state.providerStep = previous.providerStep || 0;
     previous.tools.forEach((tool, index) => {
       const owner = tool.process_id || processId;
-      if (tool.tool_call_id) state.toolIndex.set(`${owner}:${tool.tool_call_id}`, index);
-      if (tool.tool_name) state.toolIndex.set(`${owner}:${tool.tool_name}`, index);
+      state.toolIndex.set(toolCallKey(owner, tool.tool_call_id, tool.tool_name), index);
     });
   }
-  const next = reduceStreamEvent(state, event);
+  const next = settledDraft(reduceStreamEvent(state, event), event);
   const terminal = event.event === "agent_terminal" || event.event === "agent_complete";
   const pausedForUser = event.event === "decision_required";
   const settled = terminal || pausedForUser;

@@ -66,12 +66,20 @@ test("formal App JSON keeps Dracula syntax, no visible position counter and boun
  try{
   ink.setAltScreenActive(true);ink.onRender();await wait();await send("/config providers");await send("\r");
   expect(borderCount()).toBe(1); // Header focus: provider commands do not own input yet.
-  await send("\r");expect(borderCount()).toBe(3); // Empty, active CommandBar remains visible.
-  await send("/");expect(lines().some(line=>line.includes("/new"))).toBe(true);
-  await send("\x1b");expect(borderCount()).toBe(3);expect(lines().some(line=>line.includes("/new"))).toBe(false);
-  await send("/edit");await send("\r");
+  await send("\r");expect(borderCount()).toBe(1); // Automatic failover owns a selection, not a command.
+  await send("\r");await send("\x1b[C");expect(borderCount()).toBe(1);
+  await send("\x1b");expect(borderCount()).toBe(1);
+  await send("/");expect(borderCount()).toBe(3);expect(lines().some(line=>line.includes("/new"))).toBe(true);
+  await send("\x1b");expect(borderCount()).toBe(1);expect(lines().some(line=>line.includes("/new"))).toBe(false);
+  await send("\x1b[B");await send("/edit");await send("\r");
   for(let i=0;i<5;i++)await send("\t");await send("\r");expect(lines().some(line=>line.includes("Edit all model parameters here"))).toBe(false);
   for(let i=0;i<3;i++)await send("\t");await send("\r");await wait();checkFooter();
+  expect(ink.cursorDeclaration.visible).toBe(true);
+  const lastPage=lines().join("\n");
+  await send("\x1b[<64;5;8M");
+  expect(lines().join("\n")).not.toBe(lastPage);
+  expect(ink.cursorDeclaration.visible).toBe(false);
+  await send("\x1b[H");checkFooter();
   expect(foreground('"name"')).toContain("38;2;80;250;123");
   expect(foreground('"Layout API"')).toContain("38;2;241;250;140");
   expect(foreground("128000")).toContain("38;2;189;147;249");
@@ -91,6 +99,6 @@ test("formal App JSON keeps Dracula syntax, no visible position counter and boun
   await send("\x13");const saved=calls.find(c=>c[0]==="provider.save")[1];expect(saved.models).toHaveLength(2);expect(JSON.stringify(saved)).not.toContain("\\u001b");
   expect(lines().some(line=>line.includes("Edit API connection"))).toBe(true);
   expect(lines().some(line=>line.includes("Edit all model parameters here"))).toBe(false);
-  await send("\x1b");expect(lines().some(line=>line.includes("Automatic failover"))).toBe(true);expect(borderCount()).toBe(3);
+  await send("\x1b");expect(lines().some(line=>line.includes("Automatic failover"))).toBe(true);expect(borderCount()).toBe(1);
  }finally{root.unmount();root.cleanup();stdin.destroy();stdout.destroy();stderr.destroy();chalk.level=previous;}
 },15000);

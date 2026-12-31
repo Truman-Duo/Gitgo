@@ -75,12 +75,22 @@ def _auto_import_registrations() -> None:
 
 # ── Main Entry Point ───────────────────────────────────────
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     """从 stdin 读取 tool_name + args → 执行 → stdout 输出 result。
 
     由 ProcessToolRunner 通过 subprocess 调用。
     所有异常都被捕获并返回 error——不会让子进程崩溃传播到 daemon。
     """
+    # Only the actual entry points own process argv. Library callers use the
+    # normal stdin protocol even when their parent has unrelated CLI options.
+    arguments = [] if argv is None else argv
+    if len(arguments) == 2 and arguments[0] == "--workbench-debug-stdio":
+        from backend.core.workbench.python_adapter import adapter_main
+        adapter_main(arguments[1])
+        return
+    if arguments:
+        _emit_error("Unexpected tool runner arguments")
+        return
     try:
         buffer = getattr(sys.stdin, "buffer", None)
         raw = buffer.read().decode("utf-8") if buffer is not None else sys.stdin.read()
@@ -157,4 +167,4 @@ def _emit_error(message: str) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

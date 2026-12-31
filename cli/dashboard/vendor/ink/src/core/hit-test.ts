@@ -2,16 +2,14 @@ import type { DOMElement } from './dom.js'
 import { ClickEvent } from './events/click-event.js'
 import type { EventHandlerProps } from './events/event-handlers.js'
 import { MouseActionEvent } from './events/mouse-action-event.js'
-import { nodeCache } from './node-cache.js'
+import { paintedLayout, placedLayout, type CachedLayout } from './node-cache.js'
 
 /**
  * Find the deepest DOM element whose rendered rect contains (col, row).
  *
- * Uses the nodeCache populated by renderNodeToOutput — rects are in screen
- * coordinates with all offsets (including scrollTop translation) already
- * applied. Children are traversed in reverse so later siblings (painted on
- * top) win. Nodes not in nodeCache (not rendered this frame, or lacking a
- * yogaNode) are skipped along with their subtrees.
+ * Projects cached layout against the painted scroll position, including
+ * rows retained by blits. Later siblings paint on top and win. Nodes
+ * without painted layout are skipped together with their subtrees.
  *
  * Returns the hit node even if it has no onClick — dispatchClick walks up
  * via parentNode to find handlers.
@@ -21,7 +19,11 @@ export function hitTest(
   col: number,
   row: number,
 ): DOMElement | null {
-  const rect = nodeCache.get(node)
+  return hitTestAt(node, col, row, node.parentNode ? paintedLayout(node.parentNode) : undefined)
+}
+
+function hitTestAt(node: DOMElement, col: number, row: number, parent: CachedLayout | undefined): DOMElement | null {
+  const rect = placedLayout(node, parent)
   if (!rect) return null
   if (
     col < rect.x ||
@@ -35,51 +37,59 @@ export function hitTest(
   for (let i = node.childNodes.length - 1; i >= 0; i--) {
     const child = node.childNodes[i]!
     if (child.nodeName === '#text') continue
-    const hit = hitTest(child, col, row)
+    const hit = hitTestAt(child, col, row, rect)
     if (hit) return hit
   }
   return node
 }
 
-/**
- * Hit-test the root at (col, row) and bubble a ClickEvent from the deepest
- * containing node up through parentNode. Only nodes with an onClick handler
- * fire. Stops when a handler calls stopImmediatePropagation(). Returns
- * true if at least one onClick handler fired.
- */
-export function isActionAt(root: DOMElement, col: number, row: number): boolean {
-  let target = hitTest(root, col, row)
+/** The closest enabled action owns both pointer feedback and a click gesture. */
+export function actionOwner(target: DOMElement | null, includeTextActions = false): DOMElement | null {
   while (target) {
-    if (target.attributes.clickMode === 'action' && target._eventHandlers?.onClick) return true
+    const mode = target.attributes.clickMode
+    if ((mode === 'action' || includeTextActions && mode === 'text-action') && target._eventHandlers?.onClick) return target
     target = target.parentNode ?? null
   }
-  return false
+  return null
+}
+
+/** Ordinary text remains selectable around small targets such as inline math.
+ * Identify both the mounted owner and the item within its painted rows. */
+function actionAt(target: DOMElement | null, col: number, row: number) {
+  while (target) {
+    const handlers = target._eventHandlers
+    if (handlers?.onClick) {
+      if (handlers.onActionAt) {
+        const rect = paintedLayout(target)
+        const index = rect && handlers.onActionAt(col - rect.x, row - rect.y)
+        if (index !== undefined) return {owner: target, index}
+      } else if (target.attributes.clickMode === 'action') return {owner: target, index: undefined}
+    }
+    target = target.parentNode ?? null
+  }
+  return undefined
 }
 
 /** Bind a press to its real action owner. A release never activates a
  * replacement row that moved under the pointer during asynchronous layout. */
-export function captureActionAt(root: DOMElement, col: number, row: number) {
-  const ownerAt = (x: number, y: number) => {
-    let node = hitTest(root, x, y);
-    while (node) {
-      if (node.attributes.clickMode === 'action' && node._eventHandlers?.onClick) return node;
-      node = node.parentNode ?? null;
-    }
-    return null;
-  };
-  const owner = ownerAt(col, row);
-  if (!owner) return undefined;
-  return (x: number, y: number): boolean => {
-    if (ownerAt(x, y) !== owner) return false;
-    return dispatchClick(root, x, y);
-  };
+export function captureActionAt(root: DOMElement, col: number, row: number, isBlank: (col: number, row: number) => boolean) {
+  const hit = actionAt(hitTest(root, col, row), col, row);
+  if (!hit) return undefined;
+  return {...hit, dispatch(x: number, y: number, count: 1 | 2): boolean {
+    const release = actionAt(hitTest(root, x, y), x, y);
+    if (release?.owner !== hit.owner || release.index !== hit.index) return false;
+    return dispatchClick(root, x, y, isBlank(x, y), count);
+  }};
 }
+export type CapturedAction = NonNullable<ReturnType<typeof captureActionAt>>
 
+/** Bubble a click from the deepest painted node after applying click-to-focus. */
 export function dispatchClick(
   root: DOMElement,
   col: number,
   row: number,
   cellIsBlank = false,
+  clickCount: 1 | 2 = 1,
 ): boolean {
   let target: DOMElement | undefined = hitTest(root, col, row) ?? undefined
   if (!target) return false
@@ -96,7 +106,7 @@ export function dispatchClick(
       focusTarget = focusTarget.parentNode
     }
   }
-  const event = new ClickEvent(col, row, cellIsBlank)
+  const event = new ClickEvent(col, row, cellIsBlank, clickCount, target.nodeName === 'ink-text')
   let handled = false
   while (target) {
     const handler = target._eventHandlers?.onClick as
@@ -104,7 +114,7 @@ export function dispatchClick(
       | undefined
     if (handler) {
       handled = true
-      const rect = nodeCache.get(target)
+      const rect = paintedLayout(target)
       if (rect) {
         event.localCol = col - rect.x
         event.localRow = row - rect.y
@@ -129,17 +139,15 @@ export function dispatchClick(
  * non-rendered gap or off the root rect).
  */
 export function dispatchHover(
-  root: DOMElement,
-  col: number,
-  row: number,
+  target: DOMElement | null,
   hovered: Set<DOMElement>,
 ): void {
   const next = new Set<DOMElement>()
-  let node: DOMElement | undefined = hitTest(root, col, row) ?? undefined
+  let node = target
   while (node) {
     const h = node._eventHandlers as EventHandlerProps | undefined
     if (h?.onMouseEnter || h?.onMouseLeave) next.add(node)
-    node = node.parentNode
+    node = node.parentNode ?? null
   }
   for (const old of hovered) {
     if (!next.has(old)) {
@@ -187,7 +195,7 @@ export function dispatchMouseAction(
     if (handler) {
       handledBy ??= target
       event.prepareForTarget(target)
-      const rect = nodeCache.get(target)
+      const rect = paintedLayout(target)
       if (rect) {
         event.localCol = col - rect.x
         event.localRow = row - rect.y

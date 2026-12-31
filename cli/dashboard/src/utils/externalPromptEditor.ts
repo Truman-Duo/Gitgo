@@ -1,7 +1,7 @@
-import { existsSync } from "node:fs";
+import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, posix, win32 } from "node:path";
 import { spawn } from "node:child_process";
 import { instances } from "@anthropic/ink";
 
@@ -10,19 +10,62 @@ function splitCommand(command: string): string[] {
     .filter(Boolean);
 }
 
-function addWaitArgument(command: string[]): string[] {
-  const name = basename(command[0] || "").toLowerCase();
-  if (["code.exe", "cursor.exe", "codium.exe", "windsurf.exe"].includes(name)
-      && !command.includes("--wait")) return [command[0]!, "--wait", ...command.slice(1)];
+export function addWaitArgument(command: string[]): string[] {
+  const name = basename(command[0] || "").toLowerCase().replace(/\.exe$/, "");
+  const wait = ["code", "code-insiders", "code - insiders", "cursor", "codium", "vscodium", "windsurf", "gedit"].includes(name)
+    ? "--wait" : ["subl", "sublime_text"].includes(name) ? "-w" : name === "notepad++" ? "-multiInst" : "";
+  if (wait && !command.includes(wait)) return [command[0]!, wait, ...command.slice(1)];
   return command;
 }
 
-function knownCodeExecutable(): string | null {
-  const candidates = [
-    process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, "Programs", "Microsoft VS Code", "Code.exe"),
-    process.env.ProgramFiles && join(process.env.ProgramFiles, "Microsoft VS Code", "Code.exe"),
-  ].filter((value): value is string => Boolean(value));
-  return candidates.find(existsSync) || null;
+export type EditorOption = {path:string; label:string};
+
+function canLaunch(path:string) {
+  try {
+    accessSync(path, constants.X_OK);
+    return statSync(path).isFile();
+  } catch { return false; }
+}
+
+// Probe installed GUI programs only when opening/rescanning Tools. Never execute
+// a probe, interpret a shell command or resolve an editor from the project.
+export function installedEditors(platform:NodeJS.Platform=process.platform, env=process.env,
+  available:(path:string)=>boolean=canLaunch): EditorOption[] {
+  const options:EditorOption[]=[];
+  const windows=platform==="win32";
+  const path=windows?win32:posix;
+  function add(label:string,roots:(string|undefined)[],relative:string){
+    for (const root of roots) {
+      if (!root || !path.isAbsolute(root)) continue;
+      const file=path.join(root,relative);
+      if (available(file)) { options.push({path:file,label}); return; }
+    }
+  }
+  if(windows){
+    const programs=env.LOCALAPPDATA&&win32.join(env.LOCALAPPDATA,"Programs");
+    const roots=[programs,env.ProgramFiles,env["ProgramFiles(x86)"]];
+    add("VS Code",roots,"Microsoft VS Code/Code.exe");
+    add("VS Code Insiders",roots,"Microsoft VS Code Insiders/Code - Insiders.exe");
+    add("Cursor",roots,"cursor/Cursor.exe");
+    add("VSCodium",roots,"VSCodium/VSCodium.exe");
+    add("Windsurf",roots,"Windsurf/Windsurf.exe");
+    add("Notepad++",roots,"Notepad++/notepad++.exe");
+    add("Sublime Text",roots,"Sublime Text/sublime_text.exe");
+    add("Notepad",[env.SystemRoot],"System32/notepad.exe");
+  }else if(platform==="darwin"){
+    const roots=["/Applications",env.HOME&&posix.join(env.HOME,"Applications")];
+    add("VS Code",roots,"Visual Studio Code.app/Contents/Resources/app/bin/code");
+    add("Cursor",roots,"Cursor.app/Contents/Resources/app/bin/cursor");
+    add("Sublime Text",roots,"Sublime Text.app/Contents/SharedSupport/bin/subl");
+  }else{
+    const roots=["/usr/local/bin","/usr/bin","/snap/bin"];
+    add("VS Code",roots,"code");
+    add("VSCodium",roots,"codium");
+    add("Cursor",roots,"cursor");
+    add("Sublime Text",roots,"subl");
+    add("gedit",roots,"gedit");
+  }
+  return options;
 }
 
 function editorCommand(configuredEditor = ""): string[] {
@@ -32,7 +75,7 @@ function editorCommand(configuredEditor = ""): string[] {
     const parsed = splitCommand(configured);
     const program = basename(parsed[0] || "").toLowerCase();
     if (process.platform === "win32" && ["code", "code.cmd"].includes(program)) {
-      const executable = knownCodeExecutable();
+      const executable = installedEditors().find(editor=>editor.label==="VS Code")?.path;
       if (executable) return addWaitArgument([executable, ...parsed.slice(1)]);
     }
     if (process.platform !== "win32" || (parsed[0]?.toLowerCase().endsWith(".exe") && existsSync(parsed[0]))) {

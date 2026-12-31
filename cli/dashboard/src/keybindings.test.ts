@@ -1,19 +1,45 @@
 import { describe, expect, test } from 'bun:test'
 import { getCommands, getKeybindings, REGISTRY, type CommandDef } from './keybindings.js'
 import { executeCommand } from './commands.js'
+import { runCommandEffect, type RunCommandDeps } from './effects/run.js'
+import { initialAppState, reducer, type AppState } from './state/store.js'
 
 function names(scene: Parameters<typeof getKeybindings>[0]): string[] {
   return getKeybindings(scene).map((command) => command.name)
 }
 
 describe('scene-owned command registry', () => {
-  test('/model and /effort belong only to projects and the main conversation',async()=>{
+  test('unknown commands do not repeat arguments or a clipped slash-separated menu',async()=>{
+    for(const language of ["zh","en"]){
+      const result=await executeCommand('/no-such-command confidential-index',{scene:"workspace",language} as any);
+      expect(result.resultText).toContain('/no-such-command');
+      expect(result.resultText).toContain('/help');
+      expect(result.resultText).not.toContain('confidential-index');
+      expect(result.resultText).not.toContain('/ /');
+    }
+  });
+  test('connections and preferences share routing with legacy commands and never change the active project', async()=>{
+    const ctx:any={scene:'projects',projects:[{name:'visible'}],sel:0,activeProject:'elsewhere',
+      client:{callTool:async()=>{throw Error('opening a page must not select or mutate a project')}}};
+    for (const [path,initialTab] of Object.entries({
+      '/config':'providers','/config providers':'providers','/config llm default':'providers',
+      '/preferences':'display','/prefs':'display',
+      '/config general':'display','/prefs work':'work','/preferences keybindings':'keybindings','/config keys':'keybindings',
+    })) {
+      expect((await executeCommand(path,ctx)).showPanel).toEqual({overlay:'configPanel',props:{project:'visible',initialTab}});
+    }
+    expect((await executeCommand('/config bin delete_delay',ctx)).showPanel).toEqual({overlay:'binPanel',props:{initialTab:'delay'}});
+    expect((await executeCommand('/publish formal',ctx)).showPanel).toEqual({overlay:'publishPanel',props:{project:'visible',initialRow:'formal'}});
+    expect(getCommands('projects','/config ').map(c=>c.label)).toEqual(['providers']);
+    expect(getCommands('projects','/publish ').map(c=>c.label)).toEqual(['formal']);
+  });
+  test('/model belongs only to projects and the main conversation; effort uses the status shortcut',async()=>{
     const ctx:any={client:{callTool:async()=>{throw Error('must not call backend');}},projects:[],sel:0};
     for(const scene of ['projects','workspace'] as const){
       expect(getCommands(scene).map(item=>item.label)).toContain('/model');
-      expect(getCommands(scene).map(item=>item.label)).toContain('/effort');
-      expect((await executeCommand('/effort',{...ctx,scene})).loadPanel).toBeFunction();
-      expect((await executeCommand('/model',{...ctx,scene})).showPanel?.overlay).toBe('modelPicker');
+      expect(getCommands(scene).map(item=>item.label)).not.toContain('/effort');
+      expect((await executeCommand('/effort',{...ctx,scene})).showPanel).toBeUndefined();
+      expect((await executeCommand('/model',{...ctx,scene})).showPanel).toEqual({overlay:'modelPicker',props:{kind:'route'}});
     }
     for(const scene of ['process_list','agent_detail'] as const){
       expect(getCommands(scene).map(item=>item.label)).not.toContain('/model');
@@ -22,16 +48,18 @@ describe('scene-owned command registry', () => {
       expect((await executeCommand('/model',{...ctx,scene})).showPanel).toBeUndefined();
     }
   });
-  test('/update belongs only to the project-list homepage, including manual dispatch', async () => {
+  test('/version belongs only to the project-list homepage, including manual dispatch', async () => {
     const ctx: any = {client: {callTool: async () => {throw new Error('must not call backend');}},
       projects: [], sel: 0, activeProject: null, refresh: async () => {}};
-    expect(getCommands('projects').map(item => item.label)).toContain('/update');
-    expect(getCommands('projects', '/upd', 'zh')[0]?.description).toBe('软件更新');
-    expect((await executeCommand('/update', {...ctx, scene: 'projects'})).showPanel?.overlay).toBe('updatePanel');
-    expect((await executeCommand('/update apply', {...ctx, scene: 'projects'})).showPanel).toBeUndefined();
+    expect(getCommands('projects').map(item => item.label)).toContain('/version');
+    expect(getCommands('projects', '/upd')).toEqual([]);
+    expect((await executeCommand('/update', {...ctx, scene: 'projects'})).showPanel).toBeUndefined();
+    expect(getCommands('projects', '/ver', 'zh')[0]?.description).toBe('版本与更新');
+    expect((await executeCommand('/version', {...ctx, scene: 'projects'})).showPanel?.overlay).toBe('updatePanel');
+    expect((await executeCommand('/version apply', {...ctx, scene: 'projects'})).showPanel).toBeUndefined();
     for (const scene of ['workspace', 'agent_detail', 'process_list'] as const) {
-      expect(getCommands(scene).map(item => item.label)).not.toContain('/update');
-      expect((await executeCommand('/update', {...ctx, scene})).showPanel).toBeUndefined();
+      expect(getCommands(scene).map(item => item.label)).not.toContain('/version');
+      expect((await executeCommand('/version', {...ctx, scene})).showPanel).toBeUndefined();
     }
   });
   test('ProcessList exposes only its actions and scene help', () => {
@@ -45,12 +73,74 @@ describe('scene-owned command registry', () => {
     const base:any={client:{callTool:async()=>({})},projects:[{name:'alpha'}],sel:0,
       activeProject:'alpha',scene:'process_list',refresh:async()=>{}};
     const outcome=await executeCommand('/create build an accessible report', {
-      ...base,createB:(text:string)=>{submitted.push(text);return true;},
+      ...base,createB:async(text:string)=>{submitted.push(text);return "admitted" as const;},
     });
     expect(submitted).toEqual(['build an accessible report']);
     expect(outcome.navigateTo).toBe('workspace');
-    const rejected=await executeCommand('/create do another task', {...base,createB:()=>false});
+    const rejected=await executeCommand('/create do another task', {...base,createB:()=>"busy"});
     expect(rejected.resultText).toContain('GITGO-E3107');
+  });
+
+  test('only the process list submits a delegation, and a late admission cannot erase another draft', async () => {
+    for (const language of ["zh", "en"] as const) {
+      const requests: string[] = [];
+      let state: AppState = {...initialAppState(), scene:"workspace", mode:"COMMAND", activeProject:"shelf"};
+      let draft = "";
+      let current = true;
+      let notice = "";
+      let admit!: () => void;
+      const run = (cmd: string, createB?: RunCommandDeps["cmdCtx"]["createB"]) => runCommandEffect(cmd,{
+        dispatch: action => {state = reducer(state, action);}, setCommandValue: value => {draft = value;},
+        projectNames:["shelf"], sel:0, activeProject:"shelf", capturePanelTarget: () => () => current,
+        showCommandFeedback: text => {notice = text;},
+        cmdCtx:{scene:state.scene, language, client:{} as any, projects:[], sel:0, activeProject:"shelf",
+          refresh: async () => {}, createB: createB ?? (task => {requests.push(task); return "busy";})},
+      });
+      expect(getCommands("workspace","/create",language)).toEqual([]);
+      expect(getCommands("workspace","/process",language)[0]?.description).toContain(language === "zh" ? "委派" : "delegation");
+      await run("create");
+      expect(state.cmdResult).toContain("/processlist");
+      expect(state.scene).toBe("workspace");
+      const task = "inspect  \"shelf  one\"\n  keep the spacing";
+      await run("create " + task);
+      expect(state.scene).toBe("process_list");
+      expect(state.mode).toBe("COMMAND");
+      expect(state.cmdResult).toContain("Enter");
+      expect(draft).toBe("/create " + task);
+      expect(requests).toEqual([]);
+      await run(draft);
+      expect(requests).toEqual([task]);
+      expect(state.scene).toBe("process_list");
+      expect(notice).toContain("GITGO-E3107");
+      expect(draft).toBe("/create " + task);
+      await run(draft, () => "waiting");
+      expect(notice).toContain(language === "zh" ? "答复" : "answer");
+      expect(draft).toBe("/create " + task);
+      await run(draft, () => {throw new Error("transport");});
+      expect(notice).toContain(language === "zh" ? "先核对" : "unconfirmed");
+      expect(draft).toBe("/create " + task);
+      for (const result of ["rejected","unconfirmed"] as const) {
+        await run(draft, async () => result);
+        expect(draft).toBe("/create " + task);
+        expect(state.scene).toBe("process_list");
+        expect(notice).toContain(result === "unconfirmed"
+          ? (language === "zh" ? "先核对" : "unconfirmed") : (language === "zh" ? "未提交" : "not submitted"));
+      }
+      const pending = run(draft, () => new Promise(resolve => {admit = () => resolve("admitted");}));
+      expect(state.scene).toBe("process_list");
+      draft = "/create second";
+      current = false;
+      admit(); await pending;
+      expect(draft).toBe("/create second");
+      expect(state.scene).toBe("process_list");
+      current = true;
+      await run(draft, async () => "admitted" as const);
+      expect(draft).toBe("");
+      expect(state.scene).toBe("workspace");
+      expect(state.cmdResult).toContain(language === "zh" ? "已接收" : "accepted");
+      expect(state.cmdResult).not.toContain(language === "zh" ? "已创建" : "created");
+      expect((await executeCommand("/create", {scene:"projects"} as any)).showCreate).toBe(true);
+    }
   });
 
   test('process edits target the selected B of the active project, not A or the project-list cursor', async () => {
@@ -81,7 +171,8 @@ describe('scene-owned command registry', () => {
 
   test('resolves only the selected scene command subtree', () => {
     expect(getCommands('projects', '/runtime ')).toEqual([])
-    expect(getCommands('workspace', '/config ').map((item) => item.label)).toContain('general')
+    expect(getCommands('workspace', '/config ').map(item=>item.label)).toEqual(['providers'])
+    expect(getCommands('workspace', '/prefs ').map(item=>item.label)).toEqual(['display','keybindings','work'])
     expect(getCommands('workspace', '/runtime lesson ').map((item) => item.label)).toEqual([
       'list',
       'search',
@@ -213,7 +304,7 @@ test("every command and descendant has explicit translations; suggestions and He
   for(const item of menu)expect(item.description).toBe(help.find(d=>"/"+d.slashName===item.label)?.title ?? "MISSING_TRANSLATION");
  }
  expect(getCommands("projects","/pub","zh")).toEqual([{label:"/publish",description:"发布管理",inputMode:undefined}]);
- expect(getCommands("workspace","/publish ","zh").map(x=>x.description)).toEqual(["正式提交","试验变更"]);
+ expect(getCommands("workspace","/publish ","zh").map(x=>x.description)).toEqual(["正式提交"]);
  expect(getCommands("workspace","/runtime lesson ","zh").every(x=>/[\u3400-\u9fff]/.test(x.description||""))).toBe(true);
  expect(getCommands("projects","/publish","en")[0]?.description).toBe("Publish");
 });
@@ -231,4 +322,17 @@ test("/detail binds to the selected or current subprocess without a backend oper
   expect((await executeCommand("/detail",{...base,scene})).showPanel).toBeUndefined();
  }
  expect((await executeCommand("/detail",{...base,scene:"process_list",selectedProcessId:undefined})).showPanel?.props?.processId).toBe("");
+});
+
+test("recovery explains how to use a real process id without taking any action",async()=>{
+ let calls=0;
+ const ctx:any={scene:"workspace",activeProject:"demo",projects:[],sel:0,client:{async callTool(){calls++;return {};}}};
+ for(const language of ["en","zh"] as const){
+  const help=await executeCommand("/runtime recovery",{...ctx,language});
+  expect(help.resultText).toContain("/runtime recovery");
+  expect(help.resultText).toContain(language==="zh"?"进程编号":"process ID");
+  const missing=await executeCommand("/runtime recovery resume_verified target",{...ctx,language});
+  expect(missing.resultText).toContain(language==="zh"?"人工核对说明":"manual verification note");
+ }
+ expect(calls).toBe(0);
 });

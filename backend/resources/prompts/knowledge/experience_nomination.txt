@@ -1,0 +1,7 @@
+Routine work can finish without a nomination. For experience_nominate choose one operation.
+
+- propose + reason for a user-requested record or a supported observation hard to reconstruct. Select local events or an earlier user message.
+- share + share object only for an opened saved project case. Give case_id, version, title and excerpt inside share. Keep the original limits. No reason, source_ref or audience. The user chooses recipients.
+- use + reason + use object when shared material changed this task. Inside use give exactly question, outcome, sources and claims. Copy use_source into sources. Link its id in inspiration. Reserve evidence for original or claim IDs. For an untested idea use outcome=idea and kind=judgment. Action and observation claims require a local result in observation with seq and conditions.
+
+Keep reason within 240 characters. Any of these proposals may include top-level index_hints. Describe only the proposed contribution. Use a short path, aliases or a conditional relation up to 240 characters. For a contrast put the given sign first and the separately checked aspect second. Hints stay local until reviewed for sharing.

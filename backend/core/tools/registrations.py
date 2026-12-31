@@ -39,7 +39,9 @@ def register_all(register) -> None:
     # for compatibility, but new capability profiles use these confined,
     # receipt-friendly implementations.
     from backend.core.tools import workspace_tools
+    from backend.core.tools.native_inventory import inspect_native
     register("read_file", workspace_tools.read_file, NATIVE_FILE_READ)
+    register("inspect_native", inspect_native, NATIVE_FILE_READ)
     register("list_files", workspace_tools.list_files, NATIVE_RESOURCE_READ)
     register("search_text", workspace_tools.search_text, NATIVE_RESOURCE_READ)
     register("edit_file", file_edit, NATIVE_PROCESS)
@@ -83,6 +85,8 @@ def register_all(register) -> None:
     register("authored_host_python", execute_authored_host_python, NATIVE_PROCESS)
     from backend.core.workbench.python_compute import execute_python
     from backend.core.workbench.code_size import execute_cloc
+    from backend.core.workbench.python_adapter import refuse_single_request
+    register("workbench_debug_python", refuse_single_request, NATIVE_PROCESS)
     register("workbench_python", execute_python, NATIVE_PROCESS)
     register("workbench_cloc", execute_cloc, NATIVE_PROCESS)
 

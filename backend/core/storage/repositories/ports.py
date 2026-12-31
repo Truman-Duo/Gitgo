@@ -132,6 +132,20 @@ class KnowledgePort(Protocol):
     _write_blob_file: Callable
     paths: StoragePaths
 
+class ExperiencePort(Protocol):
+    _digest_from_ref: Callable
+    _encoded_object: Callable
+    _ensure_open: Callable
+    _register_object: Callable
+    _reserve_authoritative_write: Callable
+    _state: sqlite3.Connection
+    _state_lock: Any
+    _write_blob_file: Callable
+    paths: StoragePaths
+    policy: StoragePolicy
+    read_blob: Callable
+    read_trace_events: Callable
+
 class ObservabilityPort(Protocol):
     _encoded_object: Callable
     _ensure_open: Callable

@@ -19,7 +19,7 @@ from tests.test_task_contract_recovery import _supervisor
 def _delivery(process):
     return DeliveryRuntime(process, process.session, None, None,
         emit=lambda event: None, apply_mailbox=lambda: 0,
-        pause_blocked=lambda *args: None, capture_recovery=lambda p: None,
+        pause_blocked=lambda *args: None,
         increment_nudge=lambda *args: None, nudge_count=lambda *args: 0)
 
 

@@ -24,6 +24,7 @@ from backend.core.loop.agent_tool import (
 
 def build_workspace_tools(workspace_path: str | Path) -> dict[str, AgentTool]:
     from .document_service import document_create
+    from .native_inventory import model_inventory
     from . import workspace_tools as governance_handlers
     from .web_tools import web_search, web_fetch
     workspace = str(Path(workspace_path).resolve())
@@ -72,6 +73,7 @@ def build_workspace_tools(workspace_path: str | Path) -> dict[str, AgentTool]:
             ),
             parameters={
                 "type": "object",
+                "additionalProperties": False,
                 "properties": {
                     "path": {"type": "string"},
                     "offset": {"type": "integer", "minimum": 0},
@@ -99,6 +101,7 @@ def build_workspace_tools(workspace_path: str | Path) -> dict[str, AgentTool]:
             description=(load_prompt('tools/list_files')),
             parameters={
                 "type": "object",
+                "additionalProperties": False,
                 "properties": {
                     "path": {"type": "string"},
                     "pattern": {"type": "string"},
@@ -128,6 +131,7 @@ def build_workspace_tools(workspace_path: str | Path) -> dict[str, AgentTool]:
             ),
             parameters={
                 "type": "object",
+                "additionalProperties": False,
                 "properties": {
                     "pattern": {"type": "string"},
                     "path": {"type": "string"},
@@ -155,6 +159,21 @@ def build_workspace_tools(workspace_path: str | Path) -> dict[str, AgentTool]:
             timeout=45,
             **{**common, 'execution_contract': NATIVE_RESOURCE_READ},
         ),
+        "inspect_native": AgentTool(
+            name="inspect_native",
+            description=load_prompt("tools/inspect_native"),
+            parameters={"type": "object", "properties": {
+                            "path": {"type": "string"},
+                            "function": {"type": "string", "minLength": 1, "maxLength": 128,
+                                         "description": "Optional exact name from a complete export or symbol inventory."},
+                            "expected_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$",
+                                                "description": "Pin a previous file version for a follow-up analysis."}},
+                        "required": ["path"], "additionalProperties": False},
+            execute=_unreachable, read_only=True, effect=ToolEffect.READ, resources=[],
+            runner_name="inspect_native", model_result=model_inventory,
+            idempotent=True, timeout=45,
+            **{**common, "execution_contract": NATIVE_FILE_READ},
+        ),
         "document_open": AgentTool(
             name="document_open",
             description=(
@@ -162,6 +181,7 @@ def build_workspace_tools(workspace_path: str | Path) -> dict[str, AgentTool]:
             ),
             parameters={
                 "type": "object",
+                "additionalProperties": False,
                 "properties": {
                     "path": {"type": "string"},
                     "offset": {"type": "integer", "minimum": 0},

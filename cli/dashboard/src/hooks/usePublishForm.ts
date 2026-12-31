@@ -2,6 +2,16 @@ import {useLayoutEffect, useRef, useState} from "react";
 import {useTextInput} from "./useTextInput.js";
 import type {PublishLocalState} from "../state/publishLocalState.js";
 
+/** A visible workbench header can leave a reader, but must never discard
+ * an editor or navigate away from an unresolved write/confirmation. */
+export function usePublishTabLock(onLock:((locked:boolean)=>void)|undefined,locked:boolean) {
+  useLayoutEffect(()=>{
+    if(!locked || !onLock)return;
+    onLock(true);
+    return ()=>onLock(false);
+  },[locked,onLock]);
+}
+
 type SavedForm = {values: Record<string, string>; field: string; cursor: number; context: string};
 export function usePublishForm(state: PublishLocalState | undefined, key: string,
   defaults: Record<string, string>, context: string, fieldsFor: (values: Record<string, string>) => string[],
@@ -19,7 +29,9 @@ export function usePublishForm(state: PublishLocalState | undefined, key: string
     if (first.current || previous.current !== field) {
       const value = values[field] ?? "";
       input.setValue(value);
-      if (first.current && saved?.field === field && field !== "token") input.moveCursor(Math.min(value.length, Math.max(0, saved.cursor || 0)) - value.length);
+      if (first.current && saved?.field === field && field !== "token" && Number.isInteger(saved.cursor)) {
+        input.moveCursorTo(saved.cursor);
+      }
       first.current = false; previous.current = field;
     }
   }, [field]);

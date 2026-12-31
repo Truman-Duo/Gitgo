@@ -1,7 +1,7 @@
 import type {DOMElement} from './dom.js';
-import {nodeCache} from './node-cache.js';
+import {placedLayout, type CachedLayout} from './node-cache.js';
 
-export type Raster = Readonly<{width: number; height: number; palette: readonly string[]; pixels: Uint8Array}>;
+export type Raster = Readonly<{width: number; height: number; palette: readonly string[]; pixels: Uint8Array; clipRows?: boolean}>;
 export type PositionedRaster = {x: number; y: number; columns: number; rows: number; image: Raster};
 const encoded = new WeakMap<Raster, string>();
 export function validRaster(image: Raster): boolean {
@@ -40,24 +40,54 @@ export function encodeSixel(image: Raster): string {
   out.push('\x1b\\'); const value = out.join(''); encoded.set(image, value); return value;
 }
 
-/** Images participate in the normal layout; clipped/scrolling images are omitted, never painted over the footer. */
+// Keep at most one edge fragment per original. Reusing it avoids re-encoding
+// identical rows on every unrelated cursor or progress tick.
+const edges = new WeakMap<Raster, Raster & {offset: number}>();
+function visibleRows(image: Raster, offset: number, height: number): Raster {
+  if (!offset && height === image.height) return image;
+  const cached = edges.get(image);
+  if (cached?.offset === offset && cached.height === height) return cached;
+  const pixels = image.pixels.subarray(offset * image.width, (offset + height) * image.width);
+  const slice = {...image, pixels, height, offset};
+  edges.set(image, slice);
+  return slice;
+}
+
+/** Paged graphics stay whole. Row-aligned flowing graphics may only draw
+ * their intersection with the painted scroll view, never over the footer. */
 export function collectRasters(root: DOMElement, columns: number, rows: number): PositionedRaster[] {
   const result: PositionedRaster[] = [];
-  const visit = (node: DOMElement, inScroll = false, clip = {left: 0, top: 0, right: columns, bottom: rows}) => {
+  let fixed = 0;
+  type Clip = {left: number; top: number; right: number; bottom: number};
+  const visit = (node: DOMElement, parent: CachedLayout | undefined, inScroll: boolean, clip: Clip) => {
     if (node.style.display === 'none' || node.isHidden) return;
-    const scrolling = inScroll || node.scrollViewportHeight !== undefined;
-    const image = node.attributes.terminalRaster as Raster | undefined;
-    const rect = nodeCache.get(node);
-    const boundary = rect && node.style.overflow === 'hidden' ? {left: Math.max(clip.left, rect.x), top: Math.max(clip.top, rect.y),
-      right: Math.min(clip.right, rect.x + rect.width), bottom: Math.min(clip.bottom, rect.y + rect.height)} : clip;
-    if (image && rect && !scrolling && result.length < 2 && validRaster(image)
-      && rect.x >= boundary.left && rect.y >= boundary.top && rect.width > 0 && rect.height > 0
-      && rect.x + rect.width <= boundary.right && rect.y + rect.height <= boundary.bottom) {
-      result.push({x: Math.floor(rect.x), y: Math.floor(rect.y), columns: Math.floor(rect.width), rows: Math.floor(rect.height), image});
+    const rect = placedLayout(node, parent);
+    const viewport = node.scrollViewportHeight;
+    const scrolling = inScroll || viewport !== undefined;
+    let bounds = clip;
+    if (rect && (node.style.overflow === 'hidden' || viewport !== undefined)) {
+      const top = viewport === undefined ? rect.y : node.scrollViewportTop ?? rect.y;
+      bounds = {left: Math.max(clip.left, rect.x), top: Math.max(clip.top, top),
+        right: Math.min(clip.right, rect.x + rect.width), bottom: Math.min(clip.bottom, top + (viewport ?? rect.height))};
+      if (bounds.left >= bounds.right || bounds.top >= bounds.bottom) return;
     }
-    for (const child of node.childNodes) if (child.nodeName !== '#text') visit(child as DOMElement, scrolling, boundary);
+    const image = node.attributes.terminalRaster as Raster | undefined;
+    if (image && rect && rect.width > 0 && rect.height > 0 && rect.x >= bounds.left
+      && rect.x + rect.width <= bounds.right && rect.y < bounds.bottom && rect.y + rect.height > bounds.top
+      && validRaster(image)) {
+      const y = Math.max(rect.y, bounds.top), height = Math.min(rect.y + rect.height, bounds.bottom) - y;
+      if (image.clipRows && image.height % rect.height === 0 && image.width % rect.width === 0) {
+        const pitch = image.height / rect.height;
+        result.push({x: rect.x, y, columns: rect.width, rows: height, image: visibleRows(image, (y - rect.y) * pitch, height * pitch)});
+      } else if (!scrolling && fixed < 2 && height === rect.height) {
+        fixed++;
+        result.push({x: Math.floor(rect.x), y: Math.floor(y), columns: Math.floor(rect.width), rows: Math.floor(height), image});
+      }
+    }
+    for (const child of node.childNodes) if (child.nodeName !== '#text') visit(child as DOMElement, rect, scrolling, bounds);
   };
-  visit(root); return result;
+  visit(root, undefined, false, {left: 0, top: 0, right: columns, bottom: rows});
+  return result;
 }
 export function sameRasters(a: readonly PositionedRaster[] = [], b: readonly PositionedRaster[] = []): boolean {
   return a.length === b.length && a.every((value, index) => {

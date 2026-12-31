@@ -43,6 +43,10 @@ def install(ctx):
     )
 
     def task_mechanism(args):
+        if args.get("execution_policy") is not None and args.get("operation") != "propose_execution_policy":
+            return {"error": "TASK_MECHANISM_UPDATE_REJECTED", "authority_granted": False,
+                    "detail": "execution_policy requires operation=propose_execution_policy.",
+                    "guidance": "No change made. Submit the proposal alone and wait for the user's decision."}
         if args.get('operation') == 'extend_execution':
             from backend.core.loop.execution_allowance import request_extension
             return request_extension(process, args)
@@ -59,19 +63,33 @@ def install(ctx):
             from backend.core.errors import error_payload
             return {**error_payload(exc.code, message=str(exc), details=exc.details), "authority_granted": False}
         except (ValueError, TypeError, KeyError, OSError) as exc:
-            return {"error": "TASK_MECHANISM_UPDATE_REJECTED", "detail": str(exc), "authority_granted": False}
+            failure = {"error": "TASK_MECHANISM_UPDATE_REJECTED", "detail": str(exc), "authority_granted": False}
+            if args.get("operation") == "propose_execution_policy" and isinstance(exc, ValueError):
+                from backend.core.loop.task_execution_policy import proposal_correction
+                if correction := proposal_correction(str(exc), args.get("execution_policy")):
+                    failure["guidance"] = correction
+            return failure
 
+    from backend.core.loop.task_execution_policy import can_propose
+    owner = can_propose(process)
+    # Proposing changes only opens a decision. A second model call to repeat
+    # the proposal can lose that boundary before the user ever sees it.
+    help_text = load_prompt("tools/task_mechanism")
     tools["task_mechanism"] = AgentTool(
         execution_contract=data_broker("host.runtime.task_mechanism"), name="task_mechanism",
-        description=load_prompt('tools/task_mechanism'),
+        immediate_operations=("propose_execution_policy",) if owner else (),
+        description=help_text if owner else "Inspect task state. Only the main task can propose execution rules.\n" + help_text.split("\n", 1)[1],
         parameters={"type": "object", "properties": {
             "operation": {"type": "string", "enum": ["catalog", "status", "preview", "interpret_update", "suspend", "resume", "detach", "extend_execution", "propose_execution_policy"]},
             "execution_policy": {"type": "object", "additionalProperties": False, "properties": {
-                "include_children": {"type": "boolean"},
-                "allow_only": {"type": ["array", "null"], "items": {"type": "string"}},
+                "include_children": {"type": "boolean", "description": "False limits the policy to this task."},
+                "allow_only": {"type": ["array", "null"], "items": {"type": "string"},
+                    "description": "Business tool names only, never filenames. Omit to keep the current tool range."},
                 "rules": {"type": "array", "items": {"type": "object", "additionalProperties": False,
                     "properties": {"tool": {"type": "string"}, "action": {"enum": ["deny", "ask", "manual_exempt"]},
-                        "arguments": {"type": "object"}}, "required": ["tool", "action"]}}}},
+                        "arguments": {"type": "object",
+                            "description": "Match each listed public argument by exact type and value. Omit to match all calls to this tool."}},
+                    "required": ["tool", "action"]}}}},
             "expected_revision": {"type": "integer", "minimum": 0}, "contract": {"type": "object"},
             "change_id": {"type": "string"}, "disposition": {"type": "string", "enum": ["information", "question", "scope_change"]},
             "reason": {"type": "string"}, "remaining_work": {"type": "string", "maxLength": 4000},
@@ -83,6 +101,9 @@ def install(ctx):
     from copy import deepcopy
     task_surface = deepcopy(tools['task_mechanism'].parameters)
     task_surface['properties']['operation']['enum'] = ['status', 'interpret_update', 'suspend', 'resume', 'detach', 'extend_execution', 'propose_execution_policy']
+    if not owner:
+        task_surface["properties"]["operation"]["enum"].remove("propose_execution_policy")
+        task_surface["properties"].pop("execution_policy")
     task_surface['properties'].pop('contract')
     tools['task_mechanism'].advertised_parameters = task_surface
 
@@ -283,9 +304,15 @@ def install(ctx):
         from backend.core.errors import error_payload
         from backend.core.loop.capability_negotiation import build_capability_snapshot
 
+        def rejected(name: str, **details) -> dict:
+            # This handler has not attempted the requested settings change.
+            # Exceptions during or after save cannot make the same assertion.
+            return {**error_payload(name, **details),
+                    "execution_state": "not_started", "effect_state": "not_committed"}
+
         capability = str(args.get("capability") or "").strip().lower()
         if capability != "web_search":
-            return error_payload(
+            return rejected(
                 "PROVIDER_CAPABILITY_UNAVAILABLE",
                 message=f"Gitgo has no configurable adapter for capability {capability!r}.",
                 details={"capability": capability, "supported": ["web_search"]},
@@ -293,7 +320,7 @@ def install(ctx):
             )
         mode = str(args.get("mode") or "").strip().lower()
         if mode not in {"auto", "provider", "searxng", "disabled"}:
-            return error_payload(
+            return rejected(
                 "WEB_SEARCH_PROVIDER_NOT_CONFIGURED",
                 message="Choose auto, provider, searxng, or disabled for web search.",
                 details={"mode": mode},
@@ -303,16 +330,20 @@ def install(ctx):
         endpoint = str(args.get("endpoint") or cfg.web_search_endpoint or "").strip()
         engine = str(args.get("engine") or cfg.web_search_engine or "duckduckgo").lower()
         if endpoint:
-            parsed = urlparse(endpoint)
-            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-                return error_payload(
+            try:
+                parsed = urlparse(endpoint)
+                valid = parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+            except ValueError:
+                valid = False
+            if not valid:
+                return rejected(
                     "WEB_SEARCH_PROVIDER_NOT_CONFIGURED",
                     message="The SearXNG endpoint must be an absolute HTTP(S) URL.",
                     details={"field": "endpoint"},
                     next_actions=[{"action": "provide_valid_endpoint"}],
                 )
         if engine not in {"google", "bing", "baidu", "yandex", "duckduckgo"}:
-            return error_payload(
+            return rejected(
                 "WEB_SEARCH_PROVIDER_NOT_CONFIGURED",
                 message="The selected SearXNG engine is not supported.",
                 details={"engine": engine},
@@ -321,7 +352,7 @@ def install(ctx):
         caps = dict(process.runtime_preferences.get("provider_capabilities") or {})
         native = bool(caps.get("hosted_web_search", False)) or process.runtime_preferences.get("hosted_search_transport", "unavailable") != "unavailable"
         if mode == "provider" and not native:
-            return error_payload(
+            return rejected(
                 "PROVIDER_CAPABILITY_UNAVAILABLE",
                 message=(
                     f"Model {process.model_id or 'unknown'} does not expose hosted web "
@@ -338,14 +369,14 @@ def install(ctx):
                 ],
             )
         if mode == "searxng" and not endpoint:
-            return error_payload(
+            return rejected(
                 "WEB_SEARCH_PROVIDER_NOT_CONFIGURED",
                 message="SearXNG mode requires an endpoint supplied by the user.",
                 details={"missing": ["endpoint"]},
                 next_actions=[{"action": "configure_searxng"}],
             )
         if mode == "auto" and not native and not endpoint:
-            return error_payload(
+            return rejected(
                 "WEB_SEARCH_PROVIDER_NOT_CONFIGURED",
                 message=(
                     "Auto search needs either provider-hosted search or a configured "
@@ -411,7 +442,7 @@ def install(ctx):
         effect=ToolEffect.PROCESS,
         approval=ApprovalMode.ASK,
         approval_per_invocation=True,
-        resources=["config:provider-capabilities"],
+        resources=["capability://config/provider-capabilities"],
         idempotent=True,
     )
 

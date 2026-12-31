@@ -26,7 +26,7 @@ def test_feedback_arriving_in_review_precedes_return_limit_question(runtime):
     enable(app, process, raw)
     delivery = DeliveryRuntime(process, process.session, None, None, emit=lambda *a: None,
         apply_mailbox=lambda: _apply_pending_instructions(process, process.session), pause_blocked=lambda *a: None,
-        capture_recovery=lambda *a: None, increment_nudge=lambda *a: None, nudge_count=lambda *a: 0)
+        increment_nudge=lambda *a: None, nudge_count=lambda *a: 0)
     for i in range(2):
         assert delivery.finish(str(i), 0, {'action': 'none', 'usage_ratio': 0}, source='fixture').retry
     def old_review(ctx, payload):
@@ -66,7 +66,7 @@ def test_feedback_after_stage_preparation_cannot_publish_a_stale_wait(runtime, m
     monkeypatch.setattr(app, 'dispatch', dispatch)
     delivery = DeliveryRuntime(process, process.session, None, None, emit=lambda *a: None,
         apply_mailbox=lambda: _apply_pending_instructions(process, process.session), pause_blocked=lambda *a: None,
-        capture_recovery=lambda *a: None, increment_nudge=lambda *a: None, nudge_count=lambda *a: 0)
+        increment_nudge=lambda *a: None, nudge_count=lambda *a: 0)
     assert delivery.finish('candidate', 0, {'action': 'none', 'usage_ratio': 0}, source='fixture').retry
     assert process.pending_decision is None and not process.mailbox.snapshot()['pending']
 

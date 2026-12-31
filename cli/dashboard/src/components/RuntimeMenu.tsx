@@ -1,29 +1,36 @@
 import {useLocalHelpCommand} from "../hooks/useLocalHelpCommand.js";
 import {PageFrame,useCopy} from "../ui/PageFrame.js";
 import {pages} from "../ui/pageContract.js";
-import {runtimeTabs} from "./RuntimeShell.js";
+import {RUNTIME_TABS, runtimeTabs} from "./RuntimeShell.js";
 import {PageHeader} from "../ui/PageHeader.js";
 // src/components/RuntimeMenu.tsx — /runtime secondary menu (LLMConfig-style tab header)
 // Root tabs own navigation until Enter moves focus into the selected page.
-import React, { memo, useEffect, useRef, useState } from "react";
-import { Box, ScrollBox, Text, type ScrollBoxHandle } from "@anthropic/ink";
-import { useManagedInput as useInput, useScrollInput } from "../input/runtime.js";
+import React, { memo, useState } from "react";
+import { Box } from "@anthropic/ink";
+import { InputSuspension, useManagedInput as useInput } from "../input/runtime.js";
 import { resolveRuntimeMenuKey } from "../input/overlays/runtimeMenu.js";
-import { colors, usePanelSize } from "../theme/index.js";
-import { chordLabel, matchChord } from "../input/bindings.js";
+import { usePanelSize } from "../theme/index.js";
 import { clampHeaderIndex } from "./HorizontalHeaderStrip.js";
 import type { BackendClient } from "../backend/client.js";
-import type { ProcessInfo } from "../hooks/useLoopData.js";
-import { contractShow } from "../backend/tools.js";
-import { ContractTab } from "./ContractTab.js";
+import type { ProcessInfo, ToolEvent } from "../hooks/useLoopData.js";
+import { InlineContext } from "./InlineContext.js";
+import { RuntimeContentFocus } from "./runtimePointer.js";
 import { LessonsPanel } from "./LessonsPanel.js";
+import { ExperienceEditorActivity } from "./ExperiencePendingPanel.js";
 import { GovernancePanel } from "./GovernancePanel.js";
 import { MemoryPanel } from "./MemoryPanel.js";
 import { RuntimeContextPanel } from "./RuntimeContextPanel.js";
 import { RuntimeToolsPanel } from "./RuntimeToolsPanel.js";
 import { TaskMechanismsPanel } from "./TaskMechanismsPanel.js";
 import type { UseTextInputReturn } from "../hooks/useTextInput.js";
+import type { ExperiencePending } from "../hooks/useExperiencePending.js";
 import type { FooterConfig } from "./CommandBar.js";
+
+export type RuntimeEntry =
+  | { tab: "lesson"; query?: string; legacy?: boolean }
+  | { tab: "contract" }
+  | { tab: "governance"; subTab?: number }
+  | { tab: "memory" | "context" | "tools" };
 
 type Props = {
   cols: number;
@@ -31,71 +38,61 @@ type Props = {
   client: BackendClient;
   project: string;
   processes: Record<string, ProcessInfo>;
-  onSelect: (subCmd: string) => void;
+  toolEvents?: ToolEvent[];
   onDismiss: () => void;
   cmdInput: UseTextInputReturn;
   onFooter: (config: FooterConfig | null) => void;
+  experiencePending?: ExperiencePending | null;
+  openExperiencePending?: boolean;
+  entry?: RuntimeEntry;
 };
 
 export const RuntimeMenu = memo(function RuntimeMenu({
-  cols: _cols, rows: _rows, client, project, processes, onSelect, onDismiss,
-  cmdInput, onFooter,
+  cols: _cols, rows: _rows, client, project, processes, toolEvents, onDismiss,
+  cmdInput, onFooter, experiencePending, openExperiencePending = false, entry,
 }: Props) {
   const t=useCopy();
-  const ITEMS=runtimeTabs(t);
+  const ITEMS=runtimeTabs(t, experiencePending?.items.length);
   const { w } = usePanelSize({ minWidth: 40, widthOffset: 4 });
-  const [selIdx, setSelIdx] = useState(0);
-  const [contentFocused, setContentFocused] = useState(false);
-  const scrollRef = useRef<ScrollBoxHandle>(null);
+  const [selIdx, setSelIdx] = useState(() => entry ? RUNTIME_TABS.findIndex(item => item.id === entry.tab) : 0);
+  const [focus, setFocus] = useState<"header" | "content" | "direct">(
+    entry?.tab === "contract" ? "content" : entry ? "direct" : openExperiencePending ? "content" : "header",
+  );
+  const contentFocused = focus !== "header";
   const activeId = ITEMS[selIdx]?.id || "lesson";
-  const ownsScroll = ["lesson", "governance", "context", "tools", "memory", "mechanisms"].includes(activeId);
-  useScrollInput(scrollRef, contentFocused && !ownsScroll);
-  useEffect(() => { scrollRef.current?.scrollTo(0); }, [activeId]);
-  const [contract, setContract] = useState<any>(null);
-  const [contractError, setContractError] = useState("");
-
-  useEffect(() => {
-    const id = ITEMS[selIdx]?.id;
-    if (id !== "contract") return;
-    let alive = true;
-    setContract(null); setContractError("");
-    contractShow(client, project).then(value => { if (alive) setContract(value); })
-      .catch(reason => { if (alive) setContractError(String(reason?.message || reason)); });
-    return () => { alive = false; };
-  }, [client, project, selIdx]);
+  const [editingExperience, setEditingExperience] = useState(false);
+  const lessonVisible = activeId === "lesson";
   const menuHelp=useLocalHelpCommand("runtime",undefined,!contentFocused);
   useInput((input: string, key: any) => {
     if(menuHelp.handle(input,key))return;
     if (contentFocused) return false;
     for (const a of resolveRuntimeMenuKey(input, key)) {
       if (a.type === "dismiss") {
-        onDismiss();
+        // Leaving a different tab cannot silently discard a suspended edit.
+        if (editingExperience) {
+          setSelIdx(ITEMS.findIndex(item => item.id === "lesson"));
+          setFocus("content");
+        } else onDismiss();
       } else if (a.type === "move") {
         setSelIdx((s) => clampHeaderIndex(s, a.delta, ITEMS.length));
       } else if (a.type === "confirm") {
-        setContentFocused(true);
+        setFocus("content");
       }
     }
   }, {isActive: !contentFocused});
 
-  useInput((input, key) => {
-    if (matchChord("escape", input, key)) { setContentFocused(false); return; }
-    return false;
-  }, {isActive: contentFocused && ITEMS[selIdx]?.id === "contract"});
-
-  const leaveContent = () => setContentFocused(false);
-  const content = activeId === "lesson"
-    ? <LessonsPanel client={client} project={project} cols={_cols} onDismiss={leaveContent}
-        interactive={contentFocused} cmdInput={cmdInput} onFooter={onFooter}/>
+  const enterFromHeader=!contentFocused && !menuHelp.active ? () => setFocus("content") : undefined;
+  const leaveContent = () => {
+    if (focus === "direct") onDismiss();
+    else setFocus("header");
+  };
+  const content = lessonVisible
+    ? null
     : activeId === "contract"
-      ? <Box flexDirection="column" padding={1}>
-          {contractError ? <Text color={colors.danger}>{t({en:"Error: ",zh:"错误："})}{contractError}</Text>
-            : contract === null ? <Text dimColor>{t({en:"Loading…",zh:"正在读取…"})}</Text>
-            : <ContractTab contract={contract} width={w}/>}
-
-        </Box>
+      ? <InlineContext key={project} project={project} client={client} interactive={contentFocused} onDismiss={leaveContent}/>
       : activeId === "governance"
-        ? <GovernancePanel client={client} project={project} cols={_cols} onDismiss={leaveContent} interactive={contentFocused}/>
+        ? <GovernancePanel key={project} client={client} project={project} processes={processes} toolEvents={toolEvents} cols={_cols} onDismiss={leaveContent}
+            initialTab={entry?.tab === "governance" ? entry.subTab : undefined} interactive={contentFocused}/>
         : activeId === "memory"
           ? <MemoryPanel client={client} project={project} cols={_cols} onDismiss={leaveContent} interactive={contentFocused}/>
           : activeId === "context"
@@ -107,10 +104,27 @@ export const RuntimeMenu = memo(function RuntimeMenu({
   return (
     <PageFrame page={pages.runtime}>
       {/* Tab header */}
-      <PageHeader items={ITEMS} selected={selIdx} width={w} contentFocused={contentFocused}/>
+      <PageHeader items={ITEMS} selected={selIdx} width={w} contentFocused={contentFocused}
+        onSelect={!menuHelp.active ? index => { setSelIdx(index); setFocus("header"); } : undefined} onActivate={() => setFocus("content")}/>
 
-      {ownsScroll ? <Box flexDirection="column" flexGrow={1} minHeight={0}>{content}</Box>
-        : <ScrollBox ref={scrollRef} flexDirection="column" flexGrow={1}>{content}</ScrollBox>}
+      {(lessonVisible || editingExperience) && <Box display={lessonVisible ? "flex" : "none"}
+        flexDirection="column" flexGrow={1} minHeight={0}>
+        <InputSuspension suspended={!lessonVisible || !contentFocused}>
+          <RuntimeContentFocus.Provider value={lessonVisible ? enterFromHeader : undefined}>
+          <ExperienceEditorActivity.Provider value={setEditingExperience}>
+            <LessonsPanel key={experiencePending?.projectId ?? project}
+              client={client} project={project} cols={_cols} onDismiss={leaveContent}
+              experiencePending={experiencePending} onDismissPending={openExperiencePending ? onDismiss : undefined}
+              initialQuery={entry?.tab === "lesson" ? entry.query : undefined}
+              initialLegacy={entry?.tab === "lesson" && entry.legacy}
+              interactive={lessonVisible && contentFocused} cmdInput={cmdInput} onFooter={onFooter}/>
+          </ExperienceEditorActivity.Provider>
+          </RuntimeContentFocus.Provider>
+        </InputSuspension>
+      </Box>}
+      <RuntimeContentFocus.Provider value={enterFromHeader}>
+      {lessonVisible ? null : <Box flexDirection="column" flexGrow={1} minHeight={0}>{content}</Box>}
+      </RuntimeContentFocus.Provider>
     </PageFrame>
   );
 });

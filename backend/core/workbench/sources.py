@@ -6,9 +6,11 @@ certifies upstream completeness, semantic truth, or a natural-language answer.
 from __future__ import annotations
 from copy import deepcopy
 import json
+import re
 from decimal import Decimal
 
 from backend.core.loop.evidence_applicability import EvidenceApplicability
+from backend.core.tools.native_inventory import RECORD_KIND as NATIVE_INVENTORY
 from .data import aggregate, aggregate_value, encode_json, parse_json, pointer, snapshot_json, text_digest
 from backend.core.storage.redaction import redact_for_persistence
 from .sheets import RevisionConflict, _identifier, _text
@@ -24,12 +26,42 @@ class InvalidData(ValueError):
 
 SOURCE_KINDS = {"context_source", "provided_data", "tool_result_source"}
 MAX_RESULT_DEPTH = 16
-WORKBENCH_RECORDS = {"gitgo.workbench.python.v1", "gitgo.workbench.cloc.v1"}
+DEBUG_RECORD = "gitgo.workbench.debug.v1"
+WORKBENCH_RECORDS = {"gitgo.workbench.python.v1", "gitgo.workbench.cloc.v1", DEBUG_RECORD}
+
+
+def _compare_symbol_tables(before, after, same_method):
+    result = {"status": "unavailable", "before_coverage": before.get("coverage", "unavailable"),
+              "after_coverage": after.get("coverage", "unavailable")}
+    table = before.get("table")
+    if not (same_method and table and table == after.get("table")
+            and result["before_coverage"] == result["after_coverage"] == "complete"):
+        return result
+    old = {row["name"] for row in before["defined_external"]}
+    new = {row["name"] for row in after["defined_external"]}
+    return {**result, "status": "defined_external_name_sets", "table": table,
+            "before_count": len(old), "after_count": len(new),
+            "added": sorted(new - old), "removed": sorted(old - new)}
+
+
+def _compare_functions(before, after, same_method):
+    result = {"status": "unavailable", "before_status": before.get("status", "not_requested"),
+              "after_status": after.get("status", "not_requested")}
+    if (not same_method or before.get("status") != "inferred" or after.get("status") != "inferred"
+            or any(before.get(key) != after.get(key) for key in ("engine", "architecture", "symbol", "byte_limit"))):
+        return result
+    return {**result, "status": "compared", "symbol": before["symbol"], "engine": before["engine"],
+            "before_offset": before["file_offset"], "after_offset": after["file_offset"],
+            "observed_bytes_differ": before["observed_sha256"] != after["observed_sha256"],
+            "expressions_differ": before["pseudocode"] != after["pseudocode"],
+            "before_inference": before["pseudocode"], "after_inference": after["pseudocode"],
+            "scope": "Selected register expressions in the recorded images only. Does not verify runtime behavior."}
 
 
 def applicable_as_declared(assessment, basis):
     return assessment["state"] == "current" or (
-        basis == "historical" and assessment["reason"] == "source_version_changed")
+        basis == "historical" and assessment["reason"] in {
+            "source_version_changed", "native_target_requires_reinspection", "debug_observation_historical"})
 
 
 class SourceWorkbench:
@@ -102,11 +134,12 @@ class SourceWorkbench:
         return {**committed, "cell_id": cell_id, "applicability": self._assess_source(meta)}
 
     @staticmethod
-    def _read_result(storage, locator, process_id):
+    def _read_result(storage, locator, process_id, *, tool_name=""):
         chunks, offset = [], 0
         while True:
             page = storage.read_tool_result(locator, offset=offset, max_chars=24000,
-                                            owner_process_id=process_id)
+                                            owner_process_id=process_id,
+                                            **({"owner_tool_name": tool_name} if tool_name else {}))
             if page["media_type"] != "application/json" or page["total_chars"] > 120000:
                 raise ValueError("Imported tool result must be bounded JSON, not an oversized or textual result")
             chunks.append(page["content"])
@@ -121,7 +154,7 @@ class SourceWorkbench:
             raise ValueError("tool result integrity failed")
         return text
 
-    def import_result(self, sheet_id, expected_revision, *, cell_id, locator):
+    def import_result(self, sheet_id, expected_revision, *, cell_id, locator, selector=""):
         document = self._prepare(sheet_id, expected_revision)
         try:
             raw = self._read_result(self.sheets.storage, locator, self.sheets.process_id)
@@ -131,20 +164,131 @@ class SourceWorkbench:
             snapshot, redacted = snapshot_json(raw)
         except ValueError as exc:
             raise InvalidData(str(exc)) from exc
+        if selector != "":
+            # A selected fragment may be used as data, never to share or
+            # compare a wider record under the fragment's authority.
+            if redacted or not isinstance(selector, str):
+                raise InvalidData("Selected imports require an unredacted native record and a JSON Pointer")
+            self._native_record({"kind": "tool_result_source", "ref": locator,
+                                 "owner_process_id": self.sheets.process_id,
+                                 "redacted": False, "origin_digest": text_digest(raw)})
+            snapshot = encode_json(pointer(parse_json(snapshot), selector))
         meta = {"kind": "tool_result_source", "ref": locator,
+                **({"native_selector": selector} if selector else {}),
                 "owner_process_id": self.sheets.process_id,
                 "snapshot_sha256": text_digest(snapshot), "origin_digest": text_digest(raw),
                 "redacted": redacted, "scope": {"workspace_path": str(self.contexts.workspace)},
                 "origin": "registered immutable tool output; not evidence of present external state"}
         parsed = parse_json(snapshot)
-        if isinstance(parsed, dict) and isinstance(parsed.get("kind"), str) and parsed["kind"] in WORKBENCH_RECORDS:
+        if not selector and isinstance(parsed, dict) and isinstance(parsed.get("kind"), str) and parsed["kind"] in WORKBENCH_RECORDS:
             meta["workbench_record"] = True
         self._append(document, {"id": cell_id, "cell_type": "raw",
                               "metadata": {"gitgo": meta}, "source": snapshot})
         committed = self.sheets.commit(sheet_id, document, expected_revision)
         return {**committed, "cell_id": cell_id, "source_ref": locator, "applicability": self._assess_source(meta)}
 
-    def _assess_source(self, meta, *, context=None, reference_cache=None, depth=0, budget=None):
+    def native_record(self, cell):
+        return self._native_record(cell["metadata"]["gitgo"])
+
+    def _native_record(self, source):
+        if source.get("native_selector"):
+            raise InvalidData("Import the complete inventory to compare or share it")
+        if source["kind"] != "tool_result_source" or source["redacted"]:
+            raise InvalidData("An unredacted, imported inspect_native result is required")
+        try:
+            raw = self._read_result(self._storage(), source["ref"], source["owner_process_id"],
+                                    tool_name="inspect_native")
+            record = json.loads(raw)
+        except (KeyError, OSError, ValueError) as exc:
+            raise SourceUnavailable("The original inspect_native result is unavailable") from exc
+        if not isinstance(record, dict) or record.get("kind") != NATIVE_INVENTORY or text_digest(raw) != source["origin_digest"]:
+            raise InvalidData("Binary inventory provenance does not match the imported cell")
+        return record, source["ref"]
+
+    def import_native_material(self, sheet_id, expected_revision, *, cell_id, material_ref, project):
+        from .native_shares import matches, resolve
+        from .sheets import SheetStore
+        document = self._prepare(sheet_id, expected_revision)
+        if (not isinstance(material_ref, dict) or set(material_ref) != {"share_id", "material_digest", "cell_id"}
+                or not isinstance(material_ref["share_id"], str) or not re.fullmatch(r"ns_[0-9a-f]{64}", material_ref["share_id"])
+                or not isinstance(material_ref["material_digest"], str) or not re.fullmatch(r"[0-9a-f]{64}", material_ref["material_digest"])):
+            raise InvalidData("Use one complete reference returned by submit_material with share_native")
+        source_id = _identifier(material_ref["cell_id"])
+        storage = self._storage()
+        binding = resolve(storage, project, material_ref)
+        origin = SheetStore._for_material_read(storage, binding["owner"])
+        historical, _, _ = origin._load(binding["sheet_id"], binding["revision"])
+        cell = next((c for c in historical["cells"] if c["id"] == source_id), None)
+        if cell is None or not matches(binding, cell):
+            raise SourceUnavailable("The shared inventory does not match its pinned source binding")
+        _, locator = self.native_record(cell)
+        origin_ref = {"sheet_id": binding["sheet_id"], "revision": binding["revision"], "cell_id": source_id}
+        meta = {**cell["metadata"]["gitgo"], "material_ref": dict(material_ref), "source_cell": origin_ref}
+        self._append(document, {**cell, "id": cell_id, "metadata": {"gitgo": meta}})
+        committed = self.sheets.commit(sheet_id, document, expected_revision)
+        return {**committed, "cell_id": cell_id, "source_ref": locator, "material_ref": dict(material_ref),
+                "source_cell": origin_ref}
+
+    def compare_native(self, before_ref, after_ref):
+        documents = {}
+
+        def resolve(ref):
+            cells = self._pinned_cells(ref, documents)
+            cell = cells.get(ref["cell_id"])
+            if cell is None:
+                raise SourceUnavailable("Binary inventory cell is unavailable")
+            return self.native_record(cell)
+
+        before, before_locator = resolve(before_ref)
+        after, after_locator = resolve(after_ref)
+        old, new = before["inventory"], after["inventory"]
+        same_path = before["target"]["path"] == after["target"]["path"]
+        object_digest = before["target"].get("object_sha256")
+        same_object = object_digest is not None and object_digest == after["target"].get("object_sha256")
+        changed = before["target"]["sha256"] != after["target"]["sha256"]
+        result = {
+            "before": {"cell": before_ref, "locator": before_locator, "target": before["target"],
+                       "engine": before["engine"], "coverage": old.get("export_coverage", "unavailable")},
+            "after": {"cell": after_ref, "locator": after_locator, "target": after["target"],
+                      "engine": after["engine"], "coverage": new.get("export_coverage", "unavailable")},
+            "bytes_differ": changed,
+            "before_target_recheck": changed and (same_path or same_object),
+            "basis": "Two recorded file versions. Reinspect to establish present state.",
+        }
+        same_engine = before["engine"] == after["engine"]
+        same_method = same_engine and before["options"] == after["options"]
+        headers = {}
+        header_fields = ("format", "bits", "machine", "header_offset")
+        for side, inventory in (("before", old), ("after", new)):
+            if inventory.get("status") in {"observed", "partial", "header_only"} and all(
+                    field in inventory for field in header_fields):
+                headers[side] = {field: inventory[field] for field in header_fields}
+        header_comparison = {"status": "unavailable", **headers}
+        if same_engine and len(headers) == 2:
+            # Each file format defines its own machine-code namespace.
+            fields = ["format", "bits"]
+            if old["format"] == new["format"]:
+                fields.append("machine")
+            header_comparison.update(status="compared", compared_fields=fields,
+                                     changed_fields=[field for field in fields if old[field] != new[field]])
+        result["header_comparison"] = header_comparison
+        if "function" in before or "function" in after:
+            result["function_comparison"] = _compare_functions(
+                before.get("function", {}), after.get("function", {}),
+                same_method and old.get("format") == new.get("format")
+                and old.get("symbols", {}).get("table") == new.get("symbols", {}).get("table"))
+        if "symbols" in old or "symbols" in new:
+            result["symbol_comparison"] = _compare_symbol_tables(old.get("symbols", {}),
+                                                                  new.get("symbols", {}), same_method)
+        if not same_method or old.get("export_coverage") != "complete" or new.get("export_coverage") != "complete":
+            return {**result, "comparison": "unavailable"}
+        old_names = {item["name"] for item in old["named_exports"]}
+        new_names = {item["name"] for item in new["named_exports"]}
+        return {**result, "comparison": "named_export_sets",
+                "before_count": len(old_names), "after_count": len(new_names),
+                "added": sorted(new_names - old_names), "removed": sorted(old_names - new_names)}
+
+    def _assess_source(self, meta, *, selector="", context=None, reference_cache=None, depth=0, budget=None):
         if meta.get("kind") == "provided_data":
             return {"state": "needs_recheck", "reason": "model_assembled_data",
                     "scope_note": "Exact calculation is conditional on this supplied data; transcription, classification and completeness were not independently checked."}
@@ -152,9 +296,13 @@ class SourceWorkbench:
             storage = self._storage()
             try:
                 raw = self._read_result(storage, meta["ref"], meta["owner_process_id"])
-                if meta.get("workbench_record") and text_digest(raw) == meta["origin_digest"]:
-                    return self.assess_record(parse_json(raw), context=context,
-                                              owner_process_id=meta["owner_process_id"], depth=depth, budget=budget)
+                if text_digest(raw) == meta["origin_digest"]:
+                    if meta.get("workbench_record") or NATIVE_INVENTORY in raw:
+                        if meta.get("native_selector"):
+                            selector = meta["native_selector"] + (selector or "")
+                        return self.assess_record(parse_json(raw), context=context, selector=selector,
+                                                  locator=meta["ref"],
+                                                  owner_process_id=meta["owner_process_id"], depth=depth, budget=budget)
             except (KeyError, ValueError, OSError):
                 return {"state": "needs_recheck", "reason": "tool_result_unavailable"}
             return {"state": "current" if text_digest(raw) == meta["origin_digest"] else "needs_recheck",
@@ -187,10 +335,53 @@ class SourceWorkbench:
             assessment = {"state": "needs_recheck", "reason": "source_metadata_changed"}
         return {**assessment, "scope_note": "Version/dependency applicability only; not semantic verification or proof of source freshness in the external world."}
 
-    def assess_record(self, record, *, context=None, owner_process_id=None, depth=0, budget=None):
+    def _assess_native_source(self, locator, owner, selector):
+        if not locator or not owner:
+            return {"state": "needs_recheck", "reason": "tool_result_unavailable"}
+        try:
+            raw = self._read_result(self._storage(), locator, owner, tool_name="inspect_native")
+            record = json.loads(raw)
+            inventory = record["inventory"]
+        except (KeyError, ValueError, OSError):
+            return {"state": "needs_recheck", "reason": "tool_result_unavailable"}
+        assessment = {"state": "needs_recheck", "reason": "native_target_requires_reinspection",
+                      "scope_note": "Observation of the bytes read by inspect_native. Reinspect to check the current file."}
+        export_coverage = inventory.get("export_coverage")
+        if export_coverage:
+            assessment["native_exports"] = {"coverage": inventory["export_coverage"],
+                                           "observed_count": len(inventory.get("named_exports", []))}
+            if "named_export_count" in inventory:
+                assessment["native_exports"]["declared_count"] = inventory["named_export_count"]
+        symbols = inventory.get("symbols")
+        if symbols:
+            assessment["native_symbols"] = {key: symbols[key] for key in ("table", "coverage", "declared_rows", "scanned_rows")
+                                            if key in symbols}
+        coverage = symbols["coverage"] if symbols else export_coverage
+        if selector == "/function" or (selector or "").startswith("/function/") or (
+                not selector and "function" in record):
+            status = record.get("function", {}).get("status", "not_requested")
+            assessment["native_function"] = {"status": status, "basis": "static_only"}
+            assessment["scope_note"] = "Static function evidence only. Runtime behavior requires independent observations."
+            if status != "inferred" and selector not in {"/function/status", "/function/detail"}:
+                assessment["incomplete_native_input"] = True
+        elif coverage and coverage != "complete":
+            independent_fields = {"/engine", "/kind", "/scope", "/target", "/options",
+                                  "/inventory/format", "/inventory/header_offset", "/inventory/bits",
+                                  "/inventory/machine"}
+            independent = isinstance(selector, str) and (
+                selector in independent_fields or selector.startswith(("/target/", "/options/")))
+            if not independent:
+                assessment["incomplete_native_input"] = True
+        return assessment
+
+    def assess_record(self, record, *, context=None, selector="", locator=None, owner_process_id=None, depth=0, budget=None):
         current = {"state": "current", "reason": "stored_tool_result_identity",
                    "scope_note": "Recorded output and declared inputs only. Source semantics and completeness are separate."}
-        if not isinstance(record, dict) or not isinstance(record.get("kind"), str) or record["kind"] not in WORKBENCH_RECORDS:
+        if not isinstance(record, dict) or not isinstance(record.get("kind"), str):
+            return current
+        if record["kind"] == NATIVE_INVENTORY:
+            return self._assess_native_source(locator, owner_process_id, selector)
+        if record["kind"] not in WORKBENCH_RECORDS:
             return current
         budget = [64] if budget is None else budget
         budget[0] -= 1
@@ -198,6 +389,17 @@ class SourceWorkbench:
                 or record.get("snapshot_state") not in ("stable", "recorded")):
             return {"state": "needs_recheck", "reason": "workbench_input_limited"}
         context = self.current_context() if context is None else context
+        if record["kind"] == DEBUG_RECORD:
+            try:
+                if not locator or not owner_process_id:
+                    raise SourceUnavailable("Missing debug source identity")
+                raw = self._read_result(self._storage(), locator, owner_process_id, tool_name="workbench_compute")
+                if parse_json(raw) != record:
+                    raise SourceUnavailable("Debug source mismatch")
+            except (KeyError, ValueError, OSError):
+                return {"state": "needs_recheck", "reason": "tool_result_unavailable"}
+            return {"state": "needs_recheck", "reason": "debug_observation_historical",
+                    "scope_note": "Recorded displays from one program version and pause. No claim of current state, total hits or test success."}
         if record["kind"] == "gitgo.workbench.cloc.v1":
             from .code_size import SCAN_VERSIONS
             scope, digest = record.get("scope_key"), record.get("snapshot_sha256")
@@ -209,6 +411,7 @@ class SourceWorkbench:
             if latest and latest["state"] != "stable":
                 return {"state": "needs_recheck", "reason": "workbench_input_limited"}
             return current
+        native_observation = None
         try:
             for evidence in record["inputs"].values():
                 if evidence["redacted"]:
@@ -222,13 +425,17 @@ class SourceWorkbench:
                     if not owner:
                         raise SourceUnavailable("tool result owner is unavailable")
                     raw = self._read_result(self._storage(), evidence["locator"], owner)
-                    assessment = self.assess_record(parse_json(raw), context=context,
-                                                    owner_process_id=owner_process_id, depth=depth + 1, budget=budget)
+                    assessment = self.assess_record(parse_json(raw), context=context, selector=evidence.get("selector", ""),
+                                                    locator=evidence["locator"], owner_process_id=owner,
+                                                    depth=depth + 1, budget=budget)
                 if not applicable_as_declared(assessment, evidence.get("basis", "current")):
                     return assessment
+                if assessment["reason"] in {"native_target_requires_reinspection", "debug_observation_historical"}:
+                    if native_observation is None or assessment.get("incomplete_native_input"):
+                        native_observation = assessment
         except (AttributeError, KeyError, TypeError, ValueError, OSError):
             return {"state": "needs_recheck", "reason": "workbench_input_unavailable"}
-        return current
+        return native_observation or current
 
     def _pinned_cells(self, ref, documents):
         if not isinstance(ref, dict) or set(ref) != {"sheet_id", "revision", "cell_id"}:
@@ -244,10 +451,12 @@ class SourceWorkbench:
 
     def _lineage(self, cell, cells, documents):
         dependencies = []
+        first_calculation = None
         while cell["metadata"]["gitgo"]["kind"] == "computed_value":
             if len(dependencies) >= MAX_RESULT_DEPTH:
                 raise InvalidData("calculation dependency depth exceeds 16")
             meta = cell["metadata"]["gitgo"]
+            first_calculation = cell
             ref = meta.get("input_result_ref")
             if ref:
                 if ref in dependencies:
@@ -266,19 +475,23 @@ class SourceWorkbench:
         source = cell["metadata"]["gitgo"]
         if source["kind"] not in SOURCE_KINDS:
             raise InvalidData("calculation inputs must be observed data or computed values, not model notes")
-        return source, dependencies
+        # The last step traversed is the first calculation to read the source.
+        query = json.loads(first_calculation["source"]).get("query", {}) if first_calculation else {}
+        return source, dependencies, query.get("selector", "") if first_calculation else None
 
     def read_result(self, ref, *, context=None):
         """Resolve a pinned computed cell within the Runtime-bound owner scope."""
         documents = {}
         cells = self._pinned_cells(ref, documents)
         cell = cells.get(ref["cell_id"])
+        if cell is not None and cell["metadata"]["gitgo"]["kind"] == "tool_result_source":
+            raise SourceUnavailable("Imported source. Use open_sheet at this revision or tool_result_open on the original locator")
         if cell is None or cell["metadata"]["gitgo"]["kind"] != "computed_value":
             raise SourceUnavailable("result reference does not select a computed value")
-        source, dependencies = self._lineage(cell, cells, documents)
+        source, dependencies, root_selector = self._lineage(cell, cells, documents)
         return {**json.loads(cell["source"]), "result_ref": dict(ref),
                 "dependencies": deepcopy(dependencies), "source": deepcopy(source),
-                "applicability": self._assess_source(source, context=context)}
+                "applicability": self._assess_source(source, selector=root_selector, context=context)}
 
     def compute_input(self, ref, selector="", *, context=None, depth=0, budget=None):
         documents = {}
@@ -286,7 +499,7 @@ class SourceWorkbench:
         cell = cells.get(ref["cell_id"])
         if cell is None:
             raise SourceUnavailable("calculation input is missing")
-        source, dependencies = self._lineage(cell, cells, documents)
+        source, dependencies, root_selector = self._lineage(cell, cells, documents)
         if cell["metadata"]["gitgo"]["kind"] == "computed_value":
             result = json.loads(cell["source"])["result"]
             value = (parse_json(result["value"]) if result["value_type"] == "scalar_set_json"
@@ -296,7 +509,8 @@ class SourceWorkbench:
         encoded = encode_json(pointer(value, selector))
         return encoded, {"cell": dict(ref), "selector": selector, "sha256": text_digest(encoded),
                          "dependencies": dependencies, "redacted": source["redacted"],
-                         "applicability": self._assess_source(source, context=context, depth=depth, budget=budget)}
+                         "applicability": self._assess_source(source, selector=selector if root_selector is None else root_selector,
+                                                              context=context, depth=depth, budget=budget)}
 
     def assessments(self, document):
         cells = {c["id"]: c for c in document["cells"]}
@@ -306,11 +520,12 @@ class SourceWorkbench:
             if cell["metadata"]["gitgo"]["kind"] not in SOURCE_KINDS | {"computed_value"}:
                 continue
             try:
-                source, _ = self._lineage(cell, cells, documents)
+                source, _, root_selector = self._lineage(cell, cells, documents)
             except (KeyError, ValueError, OSError):
                 result[cell_id] = {"state": "needs_recheck", "reason": "calculation_input_not_present"}
             else:
-                result[cell_id] = self._assess_source(source, context=context, reference_cache=reference_cache)
+                result[cell_id] = self._assess_source(source, selector=root_selector or "",
+                                                       context=context, reference_cache=reference_cache)
         return result
 
     def check(self, sheet_id, revision=None):
@@ -334,7 +549,7 @@ class SourceWorkbench:
         source = cells.get(ref["cell_id"])
         if source is None:
             raise SourceUnavailable("calculation input is missing")
-        source_meta, dependencies = self._lineage(source, cells, documents)
+        source_meta, dependencies, root_selector = self._lineage(source, cells, documents)
         if len(dependencies) >= MAX_RESULT_DEPTH:
             raise InvalidData("calculation dependency depth exceeds 16")
         kind = source["metadata"]["gitgo"]["kind"]
@@ -371,4 +586,4 @@ class SourceWorkbench:
                 "result_ref": {"sheet_id": sheet_id, "revision": committed["revision"], "cell_id": cell_id},
                 "input": {**ref, "sha256": meta["input_sha256"],
                           "source_ref": meta["source_ref"], "redacted": source_meta["redacted"]},
-                "applicability": self._assess_source(source_meta)}
+                "applicability": self._assess_source(source_meta, selector=selector if root_selector is None else root_selector)}

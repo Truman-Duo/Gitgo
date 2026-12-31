@@ -1,6 +1,6 @@
 import React, {useEffect,useId, useMemo, useRef, useState} from "react";
 import {Box, Text} from "@anthropic/ink";
-import {SelectionRow, SelectionText, SuggestionRow} from "./Selection.js";
+import {SelectionRow, SelectionText, SuggestionRow, usePointerAnchor} from "./Selection.js";
 import {useCopy} from "../ui/PageFrame.js";
 import {usePanelSize} from "../theme/index.js";
 import {useManagedInput} from "../input/runtime.js";
@@ -41,6 +41,11 @@ export function SearchableChoiceScene({title, items, input, onFooter, onSelect, 
   const viewport = useRef(null);
   const active = filtered.find(item => item.id === selected && !item.disabled)?.id || filtered.find(item => item.id === currentId && !item.disabled)?.id || filtered.find(item => !item.disabled)?.id || "";
   const move = useListNavigation(filtered.map(item => ({id: item.id, enabled: !item.disabled})), active, setSelected, viewport);
+  const activate = (id: string) => {
+    setSelected(id);
+    if (inlineEntry && id === entryId) setEditing(true);
+    else onSelect(id);
+  };
   useEffect(() => {setSelected("");}, [input.value]);
   useEffect(() => {
     if(help.active)return;
@@ -62,22 +67,33 @@ export function SearchableChoiceScene({title, items, input, onFooter, onSelect, 
     for (const action of resolveDialogSelectKey(text, key)) {
       if (action.type === "dismiss") onCancel();
       else if (action.type === "move") move(action.delta);
-      else if (action.type === "confirm" && active){if(inlineEntry&&active===entryId)setEditing(true);else onSelect(active);}
+      else if (action.type === "confirm" && active) activate(active);
       else if (action.type === "text") applyTextOp(action.op, input);
     }
     return true;
   },{bindingContext:onSubmit||inlineEntry?"form":undefined,inputTarget:editing?"manual-ids":help.active?"help-command":"search"});
   const count = Math.min(presentation==="inline"?geometry.choice.maxVisible:Infinity,Math.max(1, contentH - 1 - Number(presentation==="inline") - Number(busy) - Number(Boolean(description)) - Number(Boolean(notice))));
   const index = Math.max(0, filtered.findIndex(item => item.id === active));
-  const start = Math.max(0, Math.min(index - Math.floor(count / 2), filtered.length - count));
+  const anchor = usePointerAnchor(index, `${count}/${filtered.length}/${input.value}`);
+  const start = Math.max(0, Math.min(anchor.center - Math.floor(count / 2), filtered.length - count));
   return <Box flexDirection="column" minHeight={0}>
     <Text bold>{title}</Text>
     {description ? <Text dimColor wrap="truncate-end">{description}</Text> : null}
     <InlineNotice notice={notice}/>
     {busy ? <Text dimColor>{t({en:"Loading…",zh:"正在读取…"})}</Text> : null}
-    {filtered.slice(start, start + count).map(item => item.id===entryId?<FormFieldRow key={item.id} label={item.title} suffix="" selected={item.id===active} editing={editing}><SelectionText>{editing?manual.value:"—"}</SelectionText></FormFieldRow>:presentation==="inline"?<SuggestionRow tone="neutral" key={item.id} selected={item.id===active} disabled={item.disabled} label={<>{item.title}{item.id===currentId?t({en:" · current",zh:" · 当前"}):""}</>} description={item.hint}/>:<SelectionRow key={item.id} selected={item.id === active} disabled={item.disabled}>
-      <SelectionText wrap="truncate-end">{selectedIds && !item.alwaysVisible ? (selectedIds.includes(item.id) ? "[x] " : "[ ] ") : ""}{item.title}{item.id === currentId ? t({en:" · current",zh:" · 当前"}) : ""}{item.hint ? ` · ${item.hint}` : ""}</SelectionText>
-    </SelectionRow>)}
+    {filtered.slice(start, start + count).map((item, offset) => {
+      const selectRow = editing || help.active || item.disabled ? undefined : () => {anchor.hold(start+offset);setSelected(item.id);};
+      const selected = item.id === active;
+      const label = <>{item.title}{item.id === currentId ? t({en:" · current",zh:" · 当前"}) : ""}</>;
+      if (item.id === entryId) return <FormFieldRow key={item.id} label={item.title} suffix="" selected={selected} editing={editing}
+        onSelect={selectRow} onActivate={()=>activate(item.id)}><SelectionText>{editing ? manual.value : "—"}</SelectionText></FormFieldRow>;
+      if (presentation === "inline") return <SuggestionRow key={item.id} tone="neutral" selected={selected}
+        disabled={item.disabled} label={label} description={item.hint} onSelect={selectRow} onActivate={()=>activate(item.id)}/>;
+      return <SelectionRow key={item.id} selected={selected} disabled={item.disabled} onSelect={selectRow} onActivate={()=>activate(item.id)}>
+        <SelectionText wrap="truncate-end">{selectedIds && !item.alwaysVisible ? (selectedIds.includes(item.id) ? "[x] " : "[ ] ") : ""}
+          {label}{item.hint ? ` · ${item.hint}` : ""}</SelectionText>
+      </SelectionRow>;
+    })}
     {!filtered.length ? <Text dimColor>{t({en:"No matches",zh:"无匹配项"})}</Text> : null}
     <FeedbackMessage feedback={feedback.message}/>
   </Box>;

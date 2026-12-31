@@ -61,6 +61,10 @@ jobs:
         if: runner.os == 'macOS'
         run: >-
           python -B -m pytest tests/test_update*.py tests/test_macos_forkless_scope.py
+          tests/test_text_diff.py tests/test_scan_and_index_equivalence.py
+          tests/test_trace_block_index.py tests/test_local_file_adapter.py
+          tests/test_workspace_edit_eol.py tests/test_implementation_identity.py
+          tests/test_experience_recall.py tests/test_scan_cache_boundaries.py
           tests/test_unix_process_scope.py tests/test_managed_installation.py
           -q --tb=short --junitxml=macos-source.xml
       - name: Dashboard tests and production build

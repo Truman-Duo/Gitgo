@@ -1,0 +1,2 @@
+[EXPERIENCE SEARCH SCOPE]
+The latest lookup covered project files or project context. If a requested prior check or observation is still missing, search approved shared history with experience_recall before reporting that part unresolved. Proceed directly if current evidence covers the request.

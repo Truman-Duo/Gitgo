@@ -129,6 +129,12 @@ def install(ctx):
         }
 
 
+    def prepare_child_artifact(args: dict) -> dict:
+        if str(args.get("path", "")).startswith("context:agent-outcomes/"):
+            raise ValueError("outcome_ref identifies a child response, not a file. "
+                             "Use context_open(ref=outcome_ref) for more of that response.")
+        return args
+
     tools["read_child_artifact"] = AgentTool(
         execution_contract=data_broker("host.runtime.read_child_artifact"),
         name="read_child_artifact",
@@ -150,6 +156,7 @@ def install(ctx):
             "required": ["path"],
         },
         execute=read_child_artifact,
+        prepare_args=prepare_child_artifact,
         read_only=True,
         effect=ToolEffect.READ,
         idempotent=True,

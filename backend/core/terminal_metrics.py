@@ -6,10 +6,50 @@ import unicodedata
 
 _lock = threading.Lock()
 _cache = {}
+_DASHBOARD_MARKERS = "▸▾▼❯›"
+
+
+def _missing_marker_glyphs(C, W, font):
+    """Report missing glyphs only when GDI resolves the actual console font."""
+    gdi = C.WinDLL("gdi32", use_last_error=True)
+    gdi.CreateCompatibleDC.argtypes, gdi.CreateCompatibleDC.restype = [W.HDC], W.HDC
+    gdi.CreateFontW.argtypes = [C.c_int] * 5 + [W.DWORD] * 8 + [W.LPCWSTR]
+    gdi.CreateFontW.restype = W.HFONT
+    gdi.SelectObject.argtypes, gdi.SelectObject.restype = [W.HDC, W.HGDIOBJ], W.HGDIOBJ
+    gdi.GetTextFaceW.argtypes = [W.HDC, C.c_int, W.LPWSTR]
+    gdi.GetGlyphIndicesW.argtypes = [W.HDC, W.LPCWSTR, C.c_int, C.POINTER(W.WORD), W.DWORD]
+    gdi.GetGlyphIndicesW.restype = W.DWORD
+    gdi.DeleteObject.argtypes, gdi.DeleteDC.argtypes = [W.HGDIOBJ], [W.HDC]
+    dc = gdi.CreateCompatibleDC(None)
+    if not dc:
+        return ()
+    face, previous = None, None
+    try:
+        face = gdi.CreateFontW(-font.cell.y, 0, 0, 0, font.weight, 0, 0, 0, 1, 0, 0, 0, 0, font.face)
+        if not face:
+            return ()
+        previous = gdi.SelectObject(dc, face)
+        actual = C.create_unicode_buffer(32)
+        if (not previous or not gdi.GetTextFaceW(dc, len(actual), actual)
+                or actual.value.casefold() != font.face.casefold()):
+            return ()
+        glyphs = (W.WORD * len(_DASHBOARD_MARKERS))()
+        # GGI_MARK_NONEXISTING_GLYPHS returns 0xffff for a missing glyph.
+        if gdi.GetGlyphIndicesW(dc, _DASHBOARD_MARKERS, len(glyphs), glyphs, 1) == 0xFFFFFFFF:
+            return ()
+        return tuple(char for char, glyph in zip(_DASHBOARD_MARKERS, glyphs) if glyph in (0, 0xFFFF))
+    finally:
+        if previous:
+            gdi.SelectObject(dc, previous)
+        if face:
+            gdi.DeleteObject(face)
+        gdi.DeleteDC(dc)
 
 
 def console_display_metrics():
-    if sys.platform != "win32":
+    # Windows Terminal owns the visible font, even if the piped Host can
+    # attach to a Win32 console while probing its parent.
+    if sys.platform != "win32" or os.environ.get("WT_SESSION"):
         return None
     import ctypes as C
     from ctypes import wintypes as W
@@ -90,7 +130,8 @@ def console_display_metrics():
                     continue
                 if width(char) == 2:
                     measured[str(codepoint)] = 2
-            result = {"kind": "windows_console", "font": font.face, "codepoint_widths": measured}
+            result = {"kind": "windows_console", "font": font.face, "codepoint_widths": measured,
+                      "missing_marker_glyphs": _missing_marker_glyphs(C, W, font)}
             if len(_cache) >= 4:
                 _cache.clear()
             _cache[key] = result

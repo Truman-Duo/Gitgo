@@ -4,7 +4,7 @@ No environment-selected library, PATH search, download or ctypes execution
 fallback. A missing/incompatible native module denies native execution and stable reads.
 """
 from __future__ import annotations
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import ctypes as C
 import hashlib
 import json
@@ -187,38 +187,55 @@ def _hash(fd):
     return digest.hexdigest(), size
 
 
+@contextmanager
+def _pinned_image(path, failed_loads):
+    """Keep each verified image and its pins together, even if ABI binding fails.
+
+    The caller supplies its own failure registry. A missing optional accelerator
+    must never seal (or unseal) the sandbox.
+    """
+    pins = ExitStack()
+    library = None
+    try:
+        if sys.platform == 'win32':
+            fd, expected = _pin_windows(path, pins)
+            load_path = str(path)
+        else:
+            # Bind dyld/dlopen to our retained descriptor, never reopen the input name.
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            pins.callback(os.close, fd)
+            load_path = f'/dev/fd/{fd}' if sys.platform == 'darwin' else f'/proc/self/fd/{fd}'
+        digest, size = _hash(fd)
+        library = C.CDLL(load_path, **({'winmode': 0x100 | 0x800} if sys.platform == 'win32' else {}))
+        if sys.platform == 'win32':
+            # Validate the actual loaded module, including loader reuse.
+            from backend.core.sandbox_read_windows import WindowsReadApi
+            kernel = C.WinDLL('kernel32', use_last_error=True)
+            name = kernel.GetModuleFileNameW
+            name.argtypes, name.restype = [C.c_void_p, C.c_wchar_p, C.c_uint32], C.c_uint32
+            buffer = C.create_unicode_buffer(32768)
+            length = name(library._handle, buffer, len(buffer))
+            if not 0 < length < len(buffer):
+                raise NativeBoundaryError("Loaded native module path is unavailable")
+            loaded_fd, observed = _pin_windows(Path(buffer.value), pins)
+            if observed != expected or _hash(loaded_fd) != (digest, size):
+                raise NativeBoundaryError("Loaded module differs from the pinned artifact")
+        yield library, pins, digest, size
+    except BaseException:
+        if library is None:
+            pins.close()
+        else:
+            failed_loads.append((library, pins))
+        raise
+
+
 class NativeLibrary:
     def __init__(self, path):
-        self._pins = ExitStack()
         self._sealed = False
         self._scratch = threading.local()
         path = Path(path)
-        try:
-            if sys.platform == 'win32':
-                fd, expected = _pin_windows(path, self._pins)
-                load_path = str(path)
-            else:
-                # Bind dyld/
-                # dlopen to our retained descriptor, never reopen the input name.
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-                self._pins.callback(os.close, fd)
-                load_path = f'/dev/fd/{fd}' if sys.platform == 'darwin' else f'/proc/self/fd/{fd}'
-            digest, size = _hash(fd)
-            library = C.CDLL(load_path, **({'winmode': 0x100 | 0x800} if sys.platform == 'win32' else {}))
+        with _pinned_image(path, _failed_loads) as (library, self._pins, digest, size):
             self._library = library
-            if sys.platform == 'win32':
-                # Validate the actual loaded module, including loader reuse.
-                from backend.core.sandbox_read_windows import WindowsReadApi
-                kernel = C.WinDLL('kernel32', use_last_error=True)
-                name = kernel.GetModuleFileNameW
-                name.argtypes, name.restype = [C.c_void_p, C.c_wchar_p, C.c_uint32], C.c_uint32
-                buffer = C.create_unicode_buffer(32768)
-                length = name(library._handle, buffer, len(buffer))
-                if not 0 < length < len(buffer):
-                    raise NativeBoundaryError("Loaded native module path is unavailable")
-                loaded_fd, observed = _pin_windows(Path(buffer.value), self._pins)
-                if observed != expected or _hash(loaded_fd) != (digest, size):
-                    raise NativeBoundaryError("Loaded module differs from the pinned artifact")
             version = library.gitgo_native_abi
             version.argtypes, version.restype = [], C.c_uint32
             if version() != ABI:
@@ -237,14 +254,6 @@ class NativeLibrary:
             if capabilities.get('abi') != ABI or capabilities.get('platform') != {
                     'win32': 'windows', 'darwin': 'macos', 'linux': 'linux'}[sys.platform]:
                 raise NativeBoundaryError("Native module platform contract mismatch")
-        except BaseException:
-            # CDLL may already be loaded. Do not release its pins if any loaded
-            # code escaped verification; keep the failed instance alive below.
-            if not hasattr(self, '_library'):
-                self._pins.close()
-            else:
-                _failed_loads.append(self)
-            raise
 
     def acl(self, operation, token=0, raw=b''):
         if self._sealed:

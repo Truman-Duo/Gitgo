@@ -218,6 +218,22 @@ class PromptCompiler:
         sections.append(PromptSection(
             "Source authority", load_prompt('policy/source_authority'), "host:source-authority",
         ))
+        storage = getattr(process, "bound_storage", None)
+        guidance_mode = ("read" if "read_file" in tools else "delegate" if "delegate_task" in tools else "")
+        if guidance_mode and storage is not None and getattr(process, "role", None) != "btw-sidecar":
+            from backend.core.knowledge.experience_intake import guidance_references
+            from backend.core.storage.models import StorageBlocked, StorageReferenceMissing
+            try:
+                guides = guidance_references(storage)
+            except (OSError, StorageBlocked, StorageReferenceMissing):
+                guides = []
+            if guides:
+                sections.append(PromptSection(
+                    "Project guidance references",
+                    load_prompt("knowledge/project_guidance_" + guidance_mode).strip() + "\n"
+                    + json.dumps(guides, ensure_ascii=False, separators=(',', ':')),
+                    "project:document-inventory",
+                ))
         if "task_mechanism" in tools and (process.runtime_preferences.get("task_maintenance_enabled") or context.get("task_maintenance")):
             sections.append(PromptSection("Task mechanism and maintenance",
                 load_prompt('runtime/task_maintenance'), "runtime:task-maintenance"))

@@ -284,6 +284,14 @@ def _test_ids_for_target(manifest: TestManifest, target: str, required_ids, reta
             or matches)
 
 
+def pytest_configuration(workspace: Path, target: str) -> list[str]:
+    from backend.core.sandbox_read import relative_parts
+    config_names = ('pytest.toml', '.pytest.toml', 'pytest.ini', '.pytest.ini',
+                    'pyproject.toml', 'tox.ini', 'setup.cfg', 'conftest.py')
+    return [(folder / name).as_posix() for folder in Path(*relative_parts(target)).parents for name in config_names
+            if (workspace / folder / name).is_file()]
+
+
 def run_registered_test(workspace_path: str | Path, args: dict, *, execute, before_record=None,
                         required_test_ids=(), retained_targets=()) -> dict:
     """Record results from an explicit trusted executor, never choose a fallback."""
@@ -343,14 +351,9 @@ def run_registered_test(workspace_path: str | Path, args: dict, *, execute, befo
             return error_payload("TEST_EXECUTION_SCOPE_INVALID")
         selected = {}
         try:
-            target_parts = relative_parts(target_path_text)
             # Keep pytest's standard project configuration and ancestor hooks
             # in the private view. Imported helpers and test data are explicit.
-            config_names = ('pytest.toml', '.pytest.toml', 'pytest.ini', '.pytest.ini',
-                            'pyproject.toml', 'tox.ini', 'setup.cfg', 'conftest.py')
-            configuration = [(directory / basename).as_posix()
-                             for directory in Path(*target_parts).parents for basename in config_names
-                             if (workspace / directory / basename).is_file()]
+            configuration = pytest_configuration(workspace, target_path_text)
             for name in [target_path_text, *execution_files, *(declared or []), *configuration]:
                 parts = relative_parts(name)
                 if any(part.casefold() in PROTECTED_METADATA_PARTS for part in parts):

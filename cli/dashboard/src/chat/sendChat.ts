@@ -3,9 +3,9 @@
 // and drives the transient streaming row + final assistant message via callbacks.
 // `useChat` keeps only state and delegates the actual send to this module.
 import type { BackendClient } from "../backend/client.js";
-import { NativeHostClient } from "../backend/client.js";
+import { NativeHostClient, NativeOperationError } from "../backend/client.js";
 import type {
-  PendingDecision, RuntimeNotice, StreamingRow, ToolCallCard,
+  ChatMessage, PendingDecision, RuntimeNotice, StreamingRow, ToolCallCard,
 } from "../types.js";
 import type { ToolEvent } from "../hooks/useLoopData.js";
 import { agentChat, loopStatus } from "../backend/tools.js";
@@ -14,6 +14,11 @@ import { simulateMockStream } from "../mock/mockStream.js";
 import { initStreamState, reduceStreamEvent, finalizeTools } from "../daemon/streamReducer.js";
 import { publishProcessStreamEvent } from "../daemon/processStreams.js";
 import { reduceSupervisorEvent } from "./supervisorProjection.js";
+
+export type DelegationAdmission = "admitted" | "busy" | "rejected" | "unconfirmed";
+// Synchronous results are local refusals. A started request resolves on
+// Host admission, independently of how the subsequent work ends.
+export type SubmitDelegation = (text: string) => "busy" | "waiting" | "rejected" | Promise<DelegationAdmission>;
 
 export type ChatSendCallbacks = {
   onAcknowledged?: (ack: ChatAcknowledgement) => void;
@@ -25,13 +30,16 @@ export type ChatSendCallbacks = {
     pendingDecision?: PendingDecision | null,
     round?: CompletedRound,
   ) => void;
-  onError: (message: string, round?: CompletedRound) => void;
+  onError: (message: string, round?: CompletedRound, code?: string) => void;
 };
 
-export type ChatAcknowledgement = {
+export type ChatExecution = {
   requestId: string;
   processId: string;
   taskId: string;
+};
+
+export type ChatAcknowledgement = ChatExecution & {
   stage: string;
 };
 
@@ -39,6 +47,7 @@ export type CompletedRound = {
   task_id: string;
   status: string;
   duration_ms: number;
+  web_search_change?: ChatMessage["web_search_change"];
   trace_id: string;
   process_id: string;
   reasoning?: string;
@@ -51,6 +60,7 @@ function completedRound(outcome: any, state = initStreamState()): CompletedRound
     task_id: String(outcome?.task_id || ""),
     status: String(outcome?.status || "completed"),
     duration_ms: Number(outcome?.duration_ms || 0),
+    web_search_change: outcome?.metadata?.web_search_change,
     trace_id: String(outcome?.metadata?.trace_id || outcome?.task_id || ""),
     process_id: String(outcome?.process_id || ""),
     reasoning: state.reasoning || undefined,
@@ -83,6 +93,13 @@ export function pendingDecisionFromOutcome(outcome: any): PendingDecision | null
     supersedes_decision_id: raw.supersedes_decision_id ? String(raw.supersedes_decision_id) : undefined,
     display_template: typeof raw.display_template === "string" ? raw.display_template : undefined,
     display_context: raw.display_context && typeof raw.display_context === "object" ? raw.display_context : undefined,
+    manual_unit: raw.kind === "manual_execution" && typeof raw.manual_unit?.tool_name === "string"
+      && typeof raw.manual_unit?.unit_id === "string" && typeof raw.manual_unit?.scope_id === "string"
+      && Number.isSafeInteger(raw.manual_unit?.revision) && raw.manual_unit.arguments
+      && typeof raw.manual_unit.arguments === "object" && !Array.isArray(raw.manual_unit.arguments)
+      ? {unit_id: raw.manual_unit.unit_id, scope_id: raw.manual_unit.scope_id,
+          revision: raw.manual_unit.revision, tool_name: raw.manual_unit.tool_name, arguments: raw.manual_unit.arguments}
+      : undefined,
     permission_request: raw.permission_request && typeof raw.permission_request === "object"
       ? {
           purpose: String(raw.permission_request.purpose || ""),
@@ -92,6 +109,10 @@ export function pendingDecisionFromOutcome(outcome: any): PendingDecision | null
           api_details: String(raw.permission_request.api_details || ""),
           arguments_preview: String(raw.permission_request.arguments_preview || ""),
           approval_scope: String(raw.permission_request.approval_scope || ""),
+          expires_at: typeof raw.permission_request.expires_at === "string"
+            ? raw.permission_request.expires_at : undefined,
+          task_approval: typeof raw.permission_request.task_approval === "string"
+            ? raw.permission_request.task_approval : undefined,
         }
       : undefined,
     question: String(raw.question || ""),
@@ -133,6 +154,12 @@ export async function sendChat(
   cb: ChatSendCallbacks,
   options: {manualDelegation?: boolean; projectId?: string; workspace?: string} = {},
 ): Promise<void> {
+  // A manual delegation needs native admission. The fallback chat operation
+  // cannot carry this request and would silently start a different task.
+  if (options.manualDelegation && (!(client instanceof NativeHostClient) || !client.ready)) {
+    cb.onError("Manual delegation unavailable", undefined, "DELEGATION_UNAVAILABLE");
+    return;
+  }
   // --mock mode: simulate a token stream so the live dashboard is demoed.
   if ((client as unknown) instanceof MockMcpClient) {
     await simulateMockStream({ onStream: cb.onStream, onDone: cb.onDone });
@@ -254,7 +281,11 @@ export async function sendChat(
             }
             cb.onError(outcomeError(outcome), completedRound(outcome, state));
           },
-          onError: (err: Error) => cb.onError(err.message),
+          // Cancellation before admission has no persisted TaskOutcome or trace.
+          onError: (err: Error) => cb.onError(err.message,
+            err instanceof NativeOperationError && err.code === "REQUEST_CANCELLED"
+              ? completedRound({status: "cancelled"}, state) : undefined,
+            err instanceof NativeOperationError ? err.code : undefined),
         },
       );
       return;
@@ -264,7 +295,7 @@ export async function sendChat(
   try {
     const result: any = await agentChat(client, project, text);
     if (!["completed", "degraded", "awaiting_user"].includes(result?.status)) {
-      cb.onError(outcomeError(result));
+      cb.onError(outcomeError(result), result?.status === "cancelled" ? completedRound(result) : undefined);
       return;
     }
     const responseText = result?.status === "degraded"

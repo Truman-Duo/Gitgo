@@ -10,7 +10,7 @@ import json
 
 CALL = 'gitgo_call'
 FUNCTION = {'type':'function', 'function':{'name':CALL,
-    'description':'Propose one currently available Gitgo tool call. runtime.tool_contracts supplies its basic interface. An on_demand tool first returns its exact details without executing; read them and resubmit the complete intended call. This framing grants no capability or permission.',
+    'description':'Propose one currently available Gitgo tool call. runtime.tool_contracts supplies its basic interface. Call immediate_operations directly. For other on_demand calls, read the details returned without execution and resubmit. This framing grants no capability or permission.',
     'parameters':{'type':'object', 'properties':{'name':{'type':'string'},
         'arguments':{'type':'object','additionalProperties':True}},
         'required':['name','arguments'],'additionalProperties':True}}}
@@ -21,7 +21,7 @@ GUIDANCE = (
     'capability_status operation=catalog (optional group, cursor) or search (query) to discover more tools, '
     'then describe with one exact name for its full contract. Search may miss matches; paged catalog is exhaustive. '
     'Without tool_groups, the complete basic catalog is supplied for compatibility. '
-    'Call immediate_interface tools directly; capability_status describe can show their full guidance if needed. '
+    'Call immediate_interface tools and listed immediate_operations directly. Use capability_status describe for full guidance. '
     'Other definitions marked detail_state=on_demand are overviews. '
     'Propose that selected tool with its basic arguments (or an empty object to inspect it); Runtime returns its exact current '
     'definition without executing the untouched calls. Read those details and resubmit the intended complete invocation. '

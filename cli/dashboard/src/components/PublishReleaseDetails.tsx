@@ -1,3 +1,4 @@
+import {usePublishTabLock} from "../hooks/usePublishForm.js";
 import React, {useCallback, useEffect, useLayoutEffect, useRef, useState} from "react";
 import {randomUUID} from "node:crypto";
 import {Box, ScrollBox, Text, type DOMElement, type ScrollBoxHandle} from "@anthropic/ink";
@@ -12,6 +13,7 @@ import {useCopy} from "../ui/PageFrame.js";
 import {PageActions} from "../ui/PageActions.js";
 import type {Copy} from "../ui/pageContract.js";
 import {colors, usePanelSize} from "../theme/index.js";
+import {summaryCommit} from "./publishPresentation.js";
 import {SelectionRow, SelectionText} from "./Selection.js";
 import {FeedbackMessage} from "./FeedbackMessage.js";
 import {PublishOperationDraft} from "./PublishOperationDraft.js";
@@ -39,7 +41,8 @@ type Pending = {operation: string; args: Record<string, unknown>; id: string};
 type Row = {id: string; label: string; detail?: string; run: () => void};
 
 /** One fixed package. Reads only observe; explicit commands use the existing Publish boundary. */
-export function PublishReleaseDetails({client, project, initialItem, packageId, localState, onFooter, onDismiss}: {
+export function PublishReleaseDetails({client, project, initialItem, packageId, localState, onFooter, onDismiss, onLock}: {
+  onLock?:(locked:boolean)=>void;
   client: BackendClient; project: string; initialItem: PublishItem; packageId: string; localState: PublishLocalState;
   onFooter: (value: FooterConfig | null) => void; onDismiss: () => void;
 }) {
@@ -57,6 +60,7 @@ export function PublishReleaseDetails({client, project, initialItem, packageId, 
   const feedback = useFeedback({kind: "page", id: `publish/release/${project}/${initialItem.id}/${packageId}`});
   const readFeedback = useFeedback({kind: "page", id: `publish/release-read/${project}/${initialItem.id}/${packageId}`},
     {tone: "error"});
+  usePublishTabLock(onLock,Boolean(form || choosingCI || confirm || busy));
   const help = useLocalHelpCommand("publish.release", onFooter, !form&&!choosingCI);
   const pkg = item.packages?.find(value => value.id === packageId), control = item.release_controller, job = control?.job;
   const samePackage = control?.plan.package_id === packageId;
@@ -159,6 +163,11 @@ export function PublishReleaseDetails({client, project, initialItem, packageId, 
   const at = Math.max(0, rows.findIndex(row => row.id === selected));
   useLayoutEffect(() => {if (selectedElement.current) scroll.current?.scrollIntoView(selectedElement.current);}, [selected, expanded, w, h]);
   useScrollInput(scroll, !form&&!choosingCI);
+  const activateConfirmation = (id: number) => {
+    if (!confirm || busy) return;
+    if (id === 0) setConfirm(null);
+    else void command("release.run", {through: confirm.phase, expected_revision: confirm.revision});
+  };
   useManagedInput((text, key) => {
     if (help.handle(text, key)) return;
     if (matchChord("escape", text, key)) {if (confirm) setConfirm(null); else onDismiss(); return;}
@@ -166,10 +175,7 @@ export function PublishReleaseDetails({client, project, initialItem, packageId, 
     if (confirm) {
       if (matchChord("left", text, key)) setChoice(0);
       else if (matchChord("right", text, key)) setChoice(1);
-      else if (matchChord("enter", text, key)) {
-        if (choice === 0) setConfirm(null);
-        else void command("release.run", {through: confirm.phase, expected_revision: confirm.revision});
-      }
+      else if (matchChord("enter", text, key)) activateConfirmation(choice);
       return;
     }
     if (matchChord("up", text, key)) setSelected(rows[Math.max(0, at - 1)]!.id);
@@ -196,7 +202,7 @@ export function PublishReleaseDetails({client, project, initialItem, packageId, 
   }
   return <Box flexDirection="column" flexGrow={1} minHeight={0} paddingX={1}>
     <Text bold>{t({en: "Version", zh: "版本"})} · {clean(pkg?.version ?? packageId)}</Text>
-    <Text dimColor wrap="truncate-end">{clean(pkg?.source_oid ?? "")} · {clean(pkg?.tree_oid ?? "")}</Text>
+    <Text dimColor wrap="truncate-end">{t({en:"Source commit",zh:"源提交"})} {summaryCommit(clean(pkg?.source_oid ?? "—"))} · {t({en:"Tree",zh:"内容树"})} {summaryCommit(clean(pkg?.tree_oid ?? "—"))}</Text>
     {loading || busy ? <Text dimColor>{t(busy ? {en: "Saving request…", zh: "正在保存请求…"} : {en: "Reading saved state…", zh: "正在读取已保存状态…"})}</Text> : null}
     <FeedbackMessage feedback={feedback.message}/>
     <FeedbackMessage feedback={readFeedback.message}/>
@@ -232,9 +238,12 @@ export function PublishReleaseDetails({client, project, initialItem, packageId, 
           : confirm.phase === "verified" ? {en:"Advance any unfinished publication phases, then verify public bytes without account credentials?",zh:"完成尚未完成的发布阶段，再以匿名请求核对公开下载字节？"}
           : status?.plan.native ? {en:"Publish this fixed version and replace the displayed channel's four-target signed update feed?",zh:"发布此固定版本，并替换上述频道的四目标签名更新源？"}
           : {en: "Publish this fixed version and its assets to the displayed repository?", zh: "将此固定版本及产物正式发布到上述仓库？"})}</Text>
-        <PageActions items={[{id: 0, enabled: !busy, label: {en: "Back", zh: "返回"}}, {id: 1, enabled: !busy, label: {en: "Confirm", zh: "确认执行"}}]} selected={choice} focused/>
+        <PageActions items={[{id: 0, enabled: !busy, label: {en: "Back", zh: "返回"}}, {id: 1, enabled: !busy, label: {en: "Confirm", zh: "确认执行"}}]}
+          selected={choice} focused onSelect={!busy && !help.active ? setChoice : undefined} onActivate={activateConfirmation}/>
       </> : rows.map((row, index) => <Box key={row.id} flexDirection="column" ref={index === at ? selectedElement : undefined}>
-        <SelectionRow selected={index === at}><SelectionText wrap="wrap">{clean(row.label)}</SelectionText></SelectionRow>
+        <SelectionRow selected={index === at} onSelect={!busy && !loading && !help.active ? () => setSelected(row.id) : undefined} onActivate={row.run}>
+          <SelectionText wrap="wrap">{clean(row.label)}</SelectionText>
+        </SelectionRow>
         {row.detail ? <Text dimColor>{clean(row.detail)}</Text> : null}
       </Box>)}
       {(status?.events ?? []).map(event => <Box key={event.sequence} flexDirection="column">

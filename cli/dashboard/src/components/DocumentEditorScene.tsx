@@ -2,22 +2,32 @@ import React,{useEffect,useLayoutEffect,useMemo,useRef,useState} from "react";
 import {Box,Text,measureElement,type DOMElement} from "@anthropic/ink";
 import {TextInput} from "./TextInput.js";
 import type {FooterConfig} from "./CommandBar.js";
-import {useTextInput} from "../hooks/useTextInput.js";
+import {useTextInput, type UseTextInputReturn} from "../hooks/useTextInput.js";
 import {useManagedInput} from "../input/runtime.js";
-import {matchChord,chordLabel} from "../input/bindings.js";
+import {matchChord} from "../input/bindings.js";
 import {resolveDialogSelectKey} from "../input/overlays/dialogSelect.js";
 import {applyTextOp} from "../hooks/useTextInput.js";
 import {usePanelSize,colors} from "../theme/index.js";
 import {useCopy} from "../ui/PageFrame.js";
 import {documentLayout,documentCaret,moveDocumentLine} from "../input/documentLayout.js";
 
-/** Full-body source editor. Caret/rendering share a lossless wrap map;
- * scrolling never edits the document or moves the caret. */
-export function DocumentEditorScene({title,description,initialValue,onSave,onCancel,onFooter,submitLabel,syntaxLanguage}:{
+type SceneProps = {
  title:string;description?:string;initialValue:string;onSave:(text:string)=>Promise<void>|void;
  onCancel:()=>void;onFooter:(footer:FooterConfig|null)=>void;submitLabel?:string;syntaxLanguage?:string;
+};
+
+export function DocumentEditorScene({initialValue,...props}:SceneProps){
+ const input=useTextInput(initialValue);
+ return <DocumentEditor {...props} input={input}/>;
+}
+
+/** Full-body source editor. Caret/rendering share a lossless wrap map. */
+export function DocumentEditor({title,description,input,onSave,onCancel,onFooter,syntaxLanguage,
+ interactive=true,header,footer,onFocus,onTab}:Omit<SceneProps,"initialValue">&{
+ input:UseTextInputReturn;interactive?:boolean;header?:React.ReactNode;footer?:React.ReactNode;
+ onFocus?:()=>void;onTab?:(backward:boolean)=>void;
 }){
- const t=useCopy(),input=useTextInput(initialValue),fallback=usePanelSize({widthOffset:6,headerRows:5,footerRows:4});
+ const t=useCopy(),fallback=usePanelSize({widthOffset:6,headerRows:5,footerRows:4});
  const body=useRef<DOMElement>(null),[bounds,setBounds]=useState({width:0,height:0});
  // The shell owns the available area. Measure its flex allocation rather
  // than guessing terminal rows minus a fixed number of unrelated UI rows.
@@ -50,6 +60,7 @@ export function DocumentEditorScene({title,description,initialValue,onSave,onCan
   if(savingRef.current)return true;
   if(matchChord("escape",text,key)){onCancel();return true;}
   if(matchChord("formSave",text,key)){void submit();return true;}
+  if(onTab&&matchChord("tabAny",text,key)){onTab(Boolean(key.shift));return true;}
   setNavigation(n=>n+1);
   if(matchChord("enter",text,key)||matchChord("shiftEnter",text,key))input.insert("\n");
   else if(matchChord("tab",text,key))input.insert("  ");
@@ -66,11 +77,15 @@ export function DocumentEditorScene({title,description,initialValue,onSave,onCan
   return true;
  // This standard control owns its document viewport. The shell's passive
  // useScrollInput (+50) must not consume its wheel/page events first.
- },{bindingContext:"form",priority:100,clipboard:!saving,inputTarget:"document"});
+ },{bindingContext:"form",priority:100,isActive:interactive,clipboard:!saving,inputTarget:"document"});
  return <Box flexDirection="column" flexGrow={1} flexBasis={0} minHeight={0}>
   <Box flexShrink={0}><Text bold wrap="truncate-end">{title}</Text></Box>{description?<Box flexShrink={0}><Text dimColor wrap="truncate-end">{description}</Text></Box>:null}
-  <Box ref={body} flexDirection="column" flexGrow={1} flexBasis={0} minHeight={0} overflow="hidden"><TextInput value={input.value} cursorOffset={input.cursor} maxWidth={w} focus={!saving} syntaxLanguage={syntaxLanguage} document={{rows:layout.rows,caret,top:topRef.current,height:contentH}}/></Box>
+  {header}
+  <Box ref={body} flexDirection="column" flexGrow={1} flexBasis={0} minHeight={0} overflow="hidden" clickMode="text"
+   onClick={onFocus}><TextInput value={input.value} cursorOffset={input.cursor} maxWidth={w} focus={interactive&&!saving}
+    syntaxLanguage={syntaxLanguage} document={{rows:layout.rows,caret,top:topRef.current,height:contentH}}/></Box>
   {error?<Box flexShrink={0}><Text color={colors.danger} wrap="truncate-end">{error}</Text></Box>:null}
   <Box flexShrink={0} height={1}>{saving?<Text dimColor wrap="truncate-end">{t({en:"Saving…",zh:"正在保存…"})}</Text>:null}</Box>
+  {footer}
  </Box>;
 }

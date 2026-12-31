@@ -42,7 +42,7 @@ def test_maintenance_hint_uses_current_revision_and_only_deduplicates_displayed_
     process = SimpleNamespace(actor_kind="supervisor", parent_id=None, _nudge_counters={},
         context_snapshot={}, steps_used=1, runtime_preferences={}, active_task_id="current",
         _manager=SimpleNamespace(session_store=SimpleNamespace(_storage=storage)))
-    runtime = ToolOutcomeRuntime(process, session, None, lambda _: None, None, None)
+    runtime = ToolOutcomeRuntime(process, session, None, lambda _: None, None)
 
     def observe(*paths):
         runtime._notify_maintained_files([SimpleNamespace(
@@ -314,7 +314,7 @@ def test_cold_lookup_notice_adoption_and_versioned_delivery(
     cold.session_store = SessionStore(repo, storage=storage)
     if route == "asset" and not transfer_owner:
         observation = _parent(cold, repo)
-        runtime = ToolOutcomeRuntime(observation, observation.session, None, lambda _: None, None, None)
+        runtime = ToolOutcomeRuntime(observation, observation.session, None, lambda _: None, None)
         unrelated = SimpleNamespace(tool_name="read_file", data={"path": "another.txt"}, is_error=False)
         match = SimpleNamespace(tool_name="read_file", data={"path": "app.txt"}, is_error=False)
         runtime.notify_evidence_ready([unrelated])
@@ -352,7 +352,7 @@ def test_cold_lookup_notice_adoption_and_versioned_delivery(
     host = NativeHost(stdout=io.StringIO(), daemon_factory=FakeDaemon)
     host.services = SimpleNamespace(project_list=lambda: [{"name": "booking", "workspace": str(repo)}],
                                     provider_status=lambda: {"providers": [], "active_provider": ""})
-    host._storage_projections["booking"] = storage
+    monkeypatch.setattr(host, "_storage_projection", lambda *_: (storage, "", False))
     try:
         status = host._runtime_status("booking")
         assert status["asset_maintenance"] == [{**found, "execution_active": False}]
@@ -468,7 +468,7 @@ def test_cold_lookup_notice_adoption_and_versioned_delivery(
         host = NativeHost(stdout=io.StringIO(), daemon_factory=FakeDaemon)
         host.services = SimpleNamespace(project_list=lambda: [{"name": "booking", "workspace": str(repo)}],
                                         provider_status=lambda: {"providers": [], "active_provider": ""})
-        host._storage_projections["booking"] = storage
+        monkeypatch.setattr(host, "_storage_projection", lambda *_: (storage, "", False))
         monkeypatch.setattr(type(storage), "read_project_b_processes", lambda _: {
             old: {"process_id": old, "status": "completed", "closeout_state": "pending", "execution_active": True},
         })

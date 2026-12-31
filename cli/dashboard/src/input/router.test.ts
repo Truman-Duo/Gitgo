@@ -69,11 +69,11 @@ describe("central input ownership", () => {
   });
 });
 
-test("footer contains active and user-blocked B while human labels hide UUIDs", () => {
+test("the worker shortcut strip contains running and waiting B while human labels hide UUIDs", () => {
   const states = ["running", "waiting", "awaiting_user", "completed", "failed", "timed_out", "cancelling", "cancelled"];
   const workers = Object.fromEntries(states.map(status => [status, {process_id: status, parent_id: "a", actor_kind: "worker", status, created_at: status}]));
   workers.a = {...workers.running, parent_id: "", actor_kind: "supervisor"};
-  assert.deepStrictEqual(runningWorkers(workers as any).map(p => p.status).sort(), ["awaiting_user", "running", "waiting"]);
+  assert.deepStrictEqual(runningWorkers(workers as any).map(p => p.status).sort(), ["running", "waiting"]);
   assert.strictEqual(agentLabel({display_name: "HTML 页面", process_id: "uuid-hidden"} as any), "HTML 页面");
 });
 

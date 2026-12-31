@@ -8,6 +8,8 @@ import {InputProvider} from "../input/runtime.js";
 import {VirtualConversation} from "./VirtualConversation.js";
 import type {ChatMessage,PendingDecision,StreamingRow} from "../types.js";
 import {toolPreview} from "../chat/toolPreview.js";
+import {initStreamState, reduceStreamEvent} from "../daemon/streamReducer.js";
+import {timelineFromTrace} from "../chat/turnTimeline.js";
 import {TurnTimeline} from "./TurnTimeline.js";
 import {animateNumber} from "../theme/motion.js";
 
@@ -34,11 +36,11 @@ test('new decision preserves earlier open cards, including virtual unmount and r
   expect(allText(state(io.stdout).ink.rootNode)).toContain('question-one');
   expect(allText(state(io.stdout).ink.rootNode)).toContain('question-two');
   root.rerender(draw([user,card('one',true),card('two',true)]));await wait();
-  const click=nodes(state(io.stdout).ink.rootNode).find(n=>n._eventHandlers?.onClick&&/^[▸▾] question-one/.test(allText(n)));
+  const click=nodes(state(io.stdout).ink.rootNode).find(n=>n._eventHandlers?.onClick&&/^question-one/.test(allText(n)));
   expect(click).toBeDefined();click._eventHandlers.onClick({});await wait(230);
   expect(allText(state(io.stdout).ink.rootNode)).toContain('question-one');
   expect(allText(state(io.stdout).ink.rootNode).match(/Please choose a scope/g)).toHaveLength(1);
-  const summary=nodes(state(io.stdout).ink.rootNode).find(n=>n._eventHandlers?.onClick&&/^[▸▾] question-one/.test(allText(n)));
+  const summary=nodes(state(io.stdout).ink.rootNode).find(n=>n._eventHandlers?.onClick&&/^question-one/.test(allText(n)));
   expect(summary).toBeDefined();summary._eventHandlers.onClick({});await wait(230);
   expect(state(io.stdout).text).toContain('question-one');
   expect(allText(state(io.stdout).ink.rootNode)).toContain('question-one');
@@ -53,7 +55,7 @@ test('new decision preserves earlier open cards, including virtual unmount and r
 
 test('live process settles into one folded final capsule without residual previews or history reads',async()=>{
  const io=terminal(),scroll=createRef<ScrollBoxHandle>(),calls:any[]=[];
- const stream:StreamingRow={text:'',reasoning:'private reasoning must stay hidden',timestamp:new Date().toISOString(),tools:[{tool_name:'bash',tool_call_id:'c',target:'python check.py',result_text:Array.from({length:9},(_,i)=>`preview-line-${i}`).join('\n'),state:'completed',allowed:true,status_label:'OK',duration_ms:120,timestamp:''}],notices:[]};
+ const stream:StreamingRow={text:'',reasoning:'private reasoning must stay hidden',timestamp:new Date().toISOString(),tools:[{tool_name:'exec_command',tool_call_id:'c',target:'python check.py',argument_preview:{version:1,program:'python'},result_text:Array.from({length:9},(_,i)=>`preview-line-${i}`).join('\n'),state:'completed',allowed:true,status_label:'OK',duration_ms:120,timestamp:''}],notices:[]};
  const client:any={ready:true,close(){},async callTool(op:any,args:any){calls.push({op,args});
   if(args.action==='summary')return {trace_id:args.trace_id,event_count:0};
   expect(args.action).toBe('index');return {snapshot:{schema:1,trace_id:args.trace_id,process_id:args.process_id||'',first_seq:0,last_seq:0,event_count:0},events:[],next_seq:-1,has_more:false};}};
@@ -61,9 +63,9 @@ test('live process settles into one folded final capsule without residual previe
  const root=renderSync(draw([user],stream),{...io,patchConsole:false,exitOnCtrlC:false});
  try{
   await wait();const before=state(io.stdout).text;
-  expect(before).toContain('┌');expect(before).toContain('│');expect(before).not.toContain('└');
+  expect(before).toContain('┌');expect(before).toContain('│');expect(before.split('\n').some(line=>line.startsWith('└'))).toBe(false);
   expect(before.split('\n').find(line=>line.includes('Inspect this file'))?.[0]).toBe('┌');
-  expect(before).toContain('python check.py');expect(before).not.toContain('preview-line-0');expect(before).not.toContain('preview-line-8');expect(before).not.toContain('private reasoning');
+  expect(before).toContain('exec_command(python)');expect(before).not.toContain('check.py');expect(before).toContain('preview-line-0');expect(before).not.toContain('preview-line-8');expect(before).not.toContain('private reasoning');
   const outcome:ChatMessage={role:'assistant',content:'Verified result\nLast line of answer',message_id:'outcome',timestamp:new Date().toISOString(),status:'completed',trace_id:'task',duration_ms:120,tools:stream.tools};
   root.rerender(draw([{...user,message_id:"persisted-user-1"},outcome],null));await wait(50);
   const during=state(io.stdout).text;expect(during).not.toContain('preview-line-0');expect(during).toContain('Verified result');
@@ -78,9 +80,9 @@ test('verbose composite children retain their explicit parent label and bounded 
  expect(preview.lines.map(l=>l.text)).toEqual(['cmd','hello','second','third','fourth']);expect(preview.more).toBe(true);
  expect(toolPreview({tool_name:'bash',target:'first\nsecond\nthird',allowed:true,status_label:'OK',duration_ms:0,timestamp:''},40).more).toBe(true);
  const io=terminal();const root=renderSync(<InputProvider><Box height={28}><TurnTimeline width={94} verbose activity={[{kind:'tool',toolIndex:0}]} tools={[{tool_name:'read_file',allowed:true,status_label:'OK',timestamp:'',duration_ms:20,state:'completed',target:'child.txt',composite_tool:'inspect_bundle',step_id:'source',execution_id:'exec',result_text:'Nested file content'}]} notices={[]}/></Box></InputProvider>,{...io,patchConsole:false,exitOnCtrlC:false});
- try{await wait();let view=state(io.stdout);expect(view.text).toContain('inspect_bundle / source');expect(view.text).not.toContain('Nested file content');
-  const header=nodes(view.ink.rootNode).find(node=>node._eventHandlers?.onClick&&allText(node).includes('read_file'));
-  expect(header).toBeDefined();header._eventHandlers.onClick({});await wait();
+ try{await wait();let view=state(io.stdout);expect(view.text).toContain('inspect_bundle / source');expect(view.text).toContain('Nested file content');
+  const body=nodes(view.ink.rootNode).find(node=>node._eventHandlers?.onClick&&allText(node).includes('Nested file content'));
+  expect(body).toBeDefined();body._eventHandlers.onClick({targetIsText:true});await wait();
   view=state(io.stdout);expect(view.text).toContain('Nested file content');expect(view.text).toContain('│');
  }finally{root.unmount();root.cleanup();Object.values(io).forEach(s=>s.destroy());}
 });
@@ -117,4 +119,36 @@ test('live phases retain public arrival order and replace earlier thinking in bo
   expect(compact).toContain('First public update');expect(compact).toContain('Second public update');
   expect(compact).not.toContain('private thought');expect(compact).toContain('read_file');expect(compact).toContain('search_text');
  }finally{root.unmount();root.cleanup();Object.values(io).forEach(s=>s.destroy());}
+});
+
+test("live and reopened tool results show one snapshot caveat per exact call and preserve other warnings", async () => {
+  const common = {task_id:"turn", process_id:"worker", tool_name:"workbench", time:"now"};
+  const notice = {...common, seq:1, event:"progress_summary" as const, phase:"tool_notice",
+    execution_id:"unique", code:"WORKBENCH_SOURCE_RECHECK", message:"Internal model guidance"};
+  const receipt = {...common, task_id:"turn:1", execution_id:"unique", succeeded:true};
+  const result = {...common, seq:2, event:"tool_result" as const, tool_call_id:"count", is_error:false, receipt,
+    display_preview:[{kind:"snapshot_count",text:"3"}, {kind:"snapshot_only",text:""}, {kind:"warning",text:"Additional warning"}]};
+  for (const mode of ["live","replay","otherActor","otherCall","otherTask","toolOnly","noticeOnly","otherCode"]) {
+    const first = mode === "otherActor" ? {...notice,process_id:"another"} :
+      mode === "otherCall" ? {...notice,execution_id:"different"} :
+      mode === "otherTask" ? {...notice,task_id:"different"} :
+      mode === "otherCode" ? {...notice,code:"INDEPENDENT_WARNING"} : notice;
+    const events = mode === "toolOnly" ? [result] : mode === "noticeOnly" ? [first] : [first, result];
+    const model = mode === "live" ? events.reduce((state,ev) => reduceStreamEvent(state,ev),initStreamState())
+      : timelineFromTrace(events, "worker");
+    const io = terminal();
+    const root = renderSync(<InputProvider><Box width={100} height={28}>
+      <TurnTimeline {...model} width={100} verbose={false}/>
+    </Box></InputProvider>,{...io, patchConsole:false, exitOnCtrlC:false});
+    try {
+      await wait(160);
+      const out = state(io.stdout).text;
+      expect(out.match(/Snapshot only\./g)?.length).toBe(["otherActor","otherCall","otherTask"].includes(mode) ? 2 : 1);
+      expect(out.includes("Internal model guidance")).toBe(mode === "otherCode");
+      if (mode !== "noticeOnly") {
+        expect(out).toContain("Rows counted · 3");
+        expect(out).toContain("Additional warning");
+      }
+    } finally {root.unmount();root.cleanup();Object.values(io).forEach(stream=>stream.destroy());}
+  }
 });

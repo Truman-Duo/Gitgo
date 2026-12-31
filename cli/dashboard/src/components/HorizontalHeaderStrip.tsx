@@ -1,7 +1,7 @@
 import React from "react";
 import { Box, Text } from "@anthropic/ink";
 import { colors, displayWidth, truncate } from "../theme/index.js";
-import {SelectionText} from "./Selection.js";
+import {selectionClick, SelectionText, usePointerAnchor} from "./Selection.js";
 import {geometry} from "../theme/tokens.js";
 
 export type HeaderStripItem = { id: string; label: string };
@@ -47,27 +47,39 @@ type Props = {
   selected: number;
   width: number;
   contentFocused?: boolean;
+  /** Select a tab at the header. Entering its body is a separate input. */
+  onSelect?: (index: number) => void;
+  onActivate?: (index: number) => void;
 };
 
 /** One non-wrapping, width-aware header language for every dashboard page. */
-export function HorizontalHeaderStrip({ items, selected, width, contentFocused = false }: Props) {
-  const window = fitHeaderWindow(items, selected, width);
+export function HorizontalHeaderStrip({ items, selected, width, contentFocused = false, onSelect, onActivate }: Props) {
+  const anchor = usePointerAnchor(selected,`${width}:${items.map(item=>item.label).join("\n")}`);
+  const window = fitHeaderWindow(items, anchor.center, width);
   const visible = items.slice(window.start, window.end);
   const padding = " ".repeat(geometry.header.padding);
-  const slot = (key: string, child: React.ReactNode) =>
-    <Box key={key} flexGrow={1} flexBasis={window.slotWidth} justifyContent="center">{child}</Box>;
+  const slot = (key: string, index: number, child: React.ReactNode) =>
+    <Box key={key} flexGrow={1} flexBasis={window.slotWidth} justifyContent="center"
+      onClick={selectionClick({
+        onSelect: onSelect ? () => {
+          if (index >= window.start && index < window.end) anchor.hold(index);
+          onSelect(index);
+        } : undefined,
+        // Overflow markers only move the window, never enter an off-screen tab.
+        onActivate: onActivate && index >= window.start && index < window.end ? () => onActivate(index) : undefined,
+      })}>{child}</Box>;
   return <Box flexDirection="row" width="100%" height={1} minHeight={1} flexShrink={0} overflow="hidden">
-    {window.left ? slot("overflow-left", <Text dimColor>...</Text>) : null}
+    {window.left ? slot("overflow-left", window.start - 1, <Text dimColor>...</Text>) : null}
     {visible.map((item, offset) => {
       const index = window.start + offset;
       const active = index === selected;
-      return <Box key={item.id} flexGrow={1} flexBasis={window.slotWidth} justifyContent="center">
-        <SelectionText selected={active} focused={!contentFocused} variant="block" color={colors.tab.detail.fg} dimColor={!active}>
+      return slot(item.id, index,
+        <SelectionText selected={active} focused={!contentFocused} variant="block"
+          color={colors.tab.detail.fg} dimColor={!active}>
           {window.slotWidth < geometry.header.padding * 2 + 1 ? truncate(item.label, window.slotWidth)
             : padding + truncate(item.label, window.slotWidth - geometry.header.padding * 2) + padding}
-        </SelectionText>
-      </Box>;
+        </SelectionText>);
     })}
-    {window.right ? slot("overflow-right", <Text dimColor>...</Text>) : null}
+    {window.right ? slot("overflow-right", window.end, <Text dimColor>...</Text>) : null}
   </Box>;
 }

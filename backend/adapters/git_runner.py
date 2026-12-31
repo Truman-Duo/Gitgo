@@ -10,11 +10,14 @@ from typing import Optional, Sequence
 class CompletedProcess:
     """轻量版 subprocess.CompletedProcess，兼容 paramiko exec 的返回。"""
     def __init__(self, args: Sequence[str], returncode: int,
-                 stdout: str = "", stderr: str = ""):
+                 stdout: str = "", stderr: str = "", *, boundary_code: str = ""):
         self.args = args
         self.returncode = returncode
         self.stdout = stdout
         self.stderr = stderr
+        # Set only by a trusted adapter. Git's exit code and stderr do not
+        # establish that the local execution policy refused an operation.
+        self.boundary_code = boundary_code
 
 
 class GitRunner(ABC):

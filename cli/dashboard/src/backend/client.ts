@@ -4,10 +4,14 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { dirname } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { startupMark, startupTiming } from "../../scripts/runtime.mjs";
 import type { StreamEvent } from "../daemon/streamEvents.js";
 import type { PendingDecision } from "../types.js";
 
 export const NATIVE_PROTOCOL_VERSION = 1;
+
+// A transport deadline says nothing about whether a requested change took effect.
+export class NativeRequestTimeout extends Error {}
 
 export class NativeOperationError extends Error {
   constructor(readonly code: string, message: string, readonly details: Record<string, unknown>) {
@@ -18,6 +22,7 @@ export class NativeOperationError extends Error {
 
 export interface BackendClient {
   readonly ready: boolean;
+  supportsOperation?(operation: string): boolean;
   callTool(
     operation: string,
     args?: Record<string, any>,
@@ -123,6 +128,8 @@ export class NativeHostClient implements BackendClient {
   private startReject?: (error: Error) => void;
   private startTimer?: ReturnType<typeof setTimeout>;
   private eventListeners = new Set<(event: Record<string, any>) => void>();
+  private operations = new Set<string>();
+  private readonly startupRequests = startupTiming ? new Set(["project.overview", "runtime.status"]) : undefined;
   constructor(
     private pythonPath: string,
     private gitgoDir: string,
@@ -131,6 +138,10 @@ export class NativeHostClient implements BackendClient {
 
   get ready(): boolean {
     return this._ready && Boolean(this.proc && this.proc.exitCode === null);
+  }
+
+  supportsOperation(operation: string): boolean {
+    return this.ready && this.operations.has(operation);
   }
 
   subscribeEvents(listener: (event: Record<string, any>) => void): () => void {
@@ -142,8 +153,10 @@ export class NativeHostClient implements BackendClient {
     if (this.proc) return;
     const installedHost = this.hostExecutable.trim();
     const {command, args} = nativeHostCommand(this.pythonPath, installedHost, this.gitgoDir);
+    startupMark("host.spawn.begin");
+    const spawning = performance.now();
     this.proc = spawn(command, args, {
-      stdio: ["pipe", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", startupTiming ? "inherit" : "pipe"],
       cwd: installedHost ? dirname(installedHost) : this.gitgoDir,
       env: {
         ...process.env,
@@ -155,8 +168,10 @@ export class NativeHostClient implements BackendClient {
       },
       windowsHide: true,
     });
+    const spawned = performance.now();
+    startupMark("host.spawn.return");
     this.proc.stdout!.on("data", (chunk: Buffer) => this.onData(this.stdoutDecoder.write(chunk)));
-    this.proc.stderr!.on("data", (chunk: Buffer) => {
+    this.proc.stderr?.on("data", (chunk: Buffer) => {
       process.stderr.write("[native-host] " + chunk.toString());
     });
     this.proc.on("error", (error) => this.failAll(error));
@@ -170,14 +185,19 @@ export class NativeHostClient implements BackendClient {
         this.startResolve = resolve;
         this.startReject = reject;
         this.startTimer = setTimeout(() => {
-          reject(new Error("Native host did not complete its protocol handshake within 30s"));
+          startupMark("host.handshake.timeout");
+          reject(new Error("Native host did not complete its protocol handshake within 30s"
+            + ` (spawn ${Math.round(spawned - spawning)}ms, wait ${Math.round(performance.now() - spawned)}ms)`));
         }, 30000);
       });
 
+      startupMark("host.handshake.received");
       const capabilities = await this.callTool("host.capabilities", {}, 10);
       if (capabilities?.protocol_version !== NATIVE_PROTOCOL_VERSION) {
         throw new Error(`Native host capability mismatch: ${JSON.stringify(capabilities)}`);
       }
+      this.operations = new Set(Array.isArray(capabilities.operations) ? capabilities.operations : []);
+      startupMark("host.capabilities.verified");
     } catch (error) {
       await this.close();
       throw error;
@@ -190,6 +210,11 @@ export class NativeHostClient implements BackendClient {
     timeoutSec = 30,
     onEvent?: (event: Record<string, any>) => void,
   ): Promise<any> {
+    if (this.startupRequests?.delete(operation)) {
+      startupMark(`dashboard.first.${operation}.begin`);
+      return this.request(operation, args, timeoutSec, onEvent)
+        .finally(() => startupMark(`dashboard.first.${operation}.end`));
+    }
     return this.request(operation, args, timeoutSec, onEvent);
   }
 
@@ -211,7 +236,7 @@ export class NativeHostClient implements BackendClient {
         if (operation !== "host.cancel") {
           void this.request("host.cancel", { request_id: requestId }, 10).catch(() => undefined);
         }
-        reject(new Error(`Native operation '${operation}' timed out after ${pending.timeoutSeconds}s`));
+        reject(new NativeRequestTimeout(`Native operation '${operation}' timed out after ${pending.timeoutSeconds}s`));
       };
       const timer = setTimeout(expire, timeoutSec * 1000);
       this.pending.set(requestId, { operation, resolve, reject, timer, expire, timeoutSeconds: timeoutSec, onEvent });

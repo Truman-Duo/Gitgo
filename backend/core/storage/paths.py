@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import os
 import json
+import stat
 import subprocess
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from .models import StorageBlocked
+from .support import _metadata_io
 
 
 PROJECT_ID_FILE = "project-id"
@@ -16,6 +18,30 @@ PROJECT_ID_FILE = "project-id"
 
 class StorageLocationConflict(StorageBlocked):
     code = "STORAGE_LOCATION_CONFLICT"
+
+
+def _same_storage_parent(actual: Path, expected: Path) -> bool:
+    if actual == expected:
+        return True
+    if os.name != "nt":
+        return False
+    # Windows realpath may retain the extended prefix when a transient
+    # journal disappears between the two final-path lookups. Only consider
+    # this spelling, and require both directory IDs to agree. Stripping the
+    # prefix alone can change the meaning of a Windows path.
+    plain = str(expected)
+    if plain.startswith(("\\\\?\\", "\\\\.\\")):
+        return False
+    extended = "\\\\?\\UNC\\" + plain[2:] if plain.startswith("\\\\") else "\\\\?\\" + plain
+    if str(actual) != extended:
+        return False
+    try:
+        original = _metadata_io(expected.stat)
+        observed = _metadata_io(actual.stat)
+    except FileNotFoundError:
+        return False
+    return bool(original.st_ino and original.st_dev and stat.S_ISDIR(original.st_mode)
+                and stat.S_ISDIR(observed.st_mode) and os.path.samestat(original, observed))
 
 
 def validate_storage_location(project_root: Path) -> None:
@@ -28,10 +54,23 @@ def validate_storage_location(project_root: Path) -> None:
     for base in ("state.sqlite3", "observability.sqlite3"):
         for suffix in ("", "-wal", "-shm", "-journal"):
             member = project_root / (base + suffix)
-            if member.exists() and member.resolve().parent != canonical:
+            # SQLite may unlink its rollback journal while another Host
+            # opens the same project. A non-strict resolve can then report
+            # a partial path. Never accept a dangling link as an absent file.
+            try:
+                _metadata_io(member.lstat)
+            except FileNotFoundError:
+                continue
+            try:
+                resolved = _metadata_io(lambda: member.resolve(strict=True))
+            except FileNotFoundError:
+                if member.is_symlink():
+                    raise StorageLocationConflict(f"SQLite file family has a dangling link: {member}")
+                continue
+            if not _same_storage_parent(resolved.parent, canonical):
                 raise StorageLocationConflict(
                     f"SQLite file family is redirected or split: {member} resolves to "
-                    f"{member.resolve()}. Stop all project runtimes and explicitly "
+                    f"{resolved}. Stop all project runtimes and explicitly "
                     "recover/migrate the complete database family to a stable directory."
                 )
 
@@ -91,8 +130,13 @@ def sys_platform() -> str:
     return sys.platform
 
 
+def memory_file_roots(workspace: Path, state_home: Path | None = None) -> dict[str, Path]:
+    return {"instance": workspace / ".gitgo" / "memory" / "instance",
+            "abstract": (state_home or _default_state_home()) / "shared" / "knowledge" / "abstract"}
+
+
 def _read_project_id(path: Path) -> str:
-    raw = path.read_text(encoding="ascii").strip()
+    raw = _metadata_io(lambda: path.read_text(encoding="ascii")).strip()
     try:
         return str(uuid.UUID(raw))
     except (ValueError, AttributeError) as exc:
@@ -181,22 +225,26 @@ def _ensure_project_id(workspace: Path) -> str:
     if path.exists():
         return _read_project_id(path)
 
+    # A concurrent first reader must never observe an empty identity. Publish
+    # a completed file without replacing a competing winner or a corrupt ID.
     project_id = str(uuid.uuid4())
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    try:
-        descriptor = os.open(path, flags, 0o600)
-    except FileExistsError:
-        return _read_project_id(path)
+    temporary = metadata / f".{PROJECT_ID_FILE}.{uuid.uuid4().hex}.tmp"
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(descriptor, "w", encoding="ascii", newline="\n") as handle:
             handle.write(project_id + "\n")
             handle.flush()
             os.fsync(handle.fileno())
-    except BaseException:
-        # A partial identity is never regenerated automatically.  It is better
-        # to fail explicitly than split one project across two state stores.
-        raise
-    return project_id
+        try:
+            if os.name == "nt":
+                os.rename(temporary, path)  # Windows rename never replaces an existing destination.
+            else:
+                os.link(temporary, path)
+        except FileExistsError:
+            return _read_project_id(path)
+        return project_id
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def resolve_storage_paths(

@@ -123,12 +123,13 @@ def _agent_step(
         return result
 
     from .delivery_runtime import DeliveryRuntime
-    capture_recovery = lambda current: _capture_completion_recovery(current, _emit_observation)
+    from .experience_delivery import run_delivery_check
     delivery_runtime = DeliveryRuntime(process, session, loop_guard, governance.active_bus,
         emit=_emit_observation, apply_mailbox=_apply_mailbox_at_boundary,
-        pause_blocked=_pause_blocked_delivery, capture_recovery=capture_recovery,
+        pause_blocked=_pause_blocked_delivery,
         increment_nudge=_inc_nudge_counter, nudge_count=_get_nudge_count,
-        final_review=lambda candidate: _check_alignment(candidate, trigger="completion_after_stages"))
+        final_review=lambda candidate: _check_alignment(candidate, trigger="completion_after_stages"),
+        delivery_check=lambda: run_delivery_check(ctx, surface.known_tools, tool_batch.commit_results, _emit_observation))
 
     alignment_result = _check_alignment()
     if alignment_result is not None and "alignment_repair" not in alignment_result:
@@ -153,8 +154,8 @@ def _agent_step(
     provider_turn = ProviderTurnRuntime(process, session, llm_provider,
         emit=_emit_observation, frontend_emit=on_stream_event,
         route_changed=route.selected,
-        route=lambda: route.route, envelope=lambda: route.envelope,
-        compact=_run_context_compaction)
+        route=lambda: route.route, envelope=lambda: route.request_envelope(workspace_path),
+        compact=_run_context_compaction, verify_recall_input=route.verify_recall_input)
     from .provider_progress import ProviderProgress
     from .tool_proposal_runtime import ToolProposalRuntime
     provider_progress = ProviderProgress(process, session, loop_guard, _emit_observation)
@@ -164,7 +165,7 @@ def _agent_step(
     preparation = TurnPreparation(process, session, llm_provider, lambda: route.window,
         governance, _run_context_compaction, _apply_mailbox_at_boundary, _emit_observation)
     tool_outcomes = ToolOutcomeRuntime(process, session, delivery_runtime, _emit_observation,
-        _pause_blocked_delivery, capture_recovery)
+        _pause_blocked_delivery)
     while process.steps_used < process.max_steps:
         from .execution_allowance import notify_boundary
         notify_boundary(process, session, _emit_observation)
@@ -300,7 +301,7 @@ def _agent_step(
 
 # Compatibility exports; implementations live with their respective responsibility.
 from .loop_bookkeeping import (_apply_pending_instructions, _latest_error_code, _track_step,
-    _repeated_plain_text, _capture_completion_recovery, _inc_nudge_counter, _get_nudge_count)
+    _repeated_plain_text, _inc_nudge_counter, _get_nudge_count)
 from .prompt_admission import (_refresh_compiled_prompt, _inject_tool_prompt, _build_system_message_for_llm)
 from .legacy_policy import _policy_pre_check, _tool_already_called, _tools_already_called
 from .turn_guidance import _BASE_CURRENT_TURN_ENVELOPE, _build_current_turn_envelope

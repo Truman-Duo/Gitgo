@@ -53,10 +53,8 @@ async function renderTimeline(verbose: boolean, renderedTools = tools, openDetai
   if(openDetails){
     const text=(node:any):string=>node.nodeValue ?? (node.childNodes||[]).map(text).join("");
     const nodes=(node:any):any[]=>[node,...(node.childNodes||[]).flatMap(nodes)];
-    for(const label of ["write_file","Completion blocked"]){
-      const target=nodes((instances.get(stdout) as any).rootNode).find(node=>node._eventHandlers?.onClick&&text(node).includes(label));
-      expect(target).toBeDefined();target._eventHandlers.onClick({});
-    }
+    const target=nodes((instances.get(stdout) as any).rootNode).find(node=>node._eventHandlers?.onClick&&text(node).includes("Completion blocked"));
+    expect(target).toBeDefined();target._eventHandlers.onClick({});
     await new Promise(resolve => setTimeout(resolve, 250));
   }
   root.unmount(); root.cleanup(); stdin.destroy(); stdout.destroy(); stderr.destroy();
@@ -77,17 +75,17 @@ describe("shared main/subprocess turn timeline renderer", () => {
     expect(chinese).toContain("子进程");
   });
 
-  test("compact keeps progress and record headers while tool bodies and reasoning remain folded", async () => {
+  test("compact shows public progress and the real diff in the tool preview", async () => {
     const output = await renderTimeline(false);
     expect(output).toContain("Checked the existing file.");
     expect(output).toContain("write_file");
-    expect(output).not.toContain("const value = 1;");
+    expect(output).toContain("const value = 1;");
     expect(output).toContain("Completion blocked");
     expect(output).not.toContain("private chain");
   });
 
   test("verbose retains public progress and explicitly opened details without retaining historical thinking", async () => {
-    expect(await renderTimeline(true)).not.toContain("const value = 1;");
+    expect(await renderTimeline(true)).toContain("const value = 1;");
     const output = await renderTimeline(true,tools,true);
     for (const expected of ["Checked the existing file.", "write_file", "const value = 1;", "Completion blocked"]) {
       expect(output).toContain(expected);
@@ -106,12 +104,11 @@ describe("shared main/subprocess turn timeline renderer", () => {
       return line!.match(/^ */)![0].length;
     };
     const toolIndent = leading("write_file");
-    const toolResultIndent = leading("saved");
     const noticeIndent = leading("Completion blocked");
     const noticeDetailIndent = leading("Required evidence missing");
-    expect(leading("Checked the existing file.")).toBe(toolIndent);
-    expect(toolResultIndent).toBe(toolIndent + 2);
-    expect(noticeDetailIndent).toBe(noticeIndent + 2);
+    expect(leading("Checked the existing file.")+2).toBe(toolIndent);
+    expect(lines.find(line=>line.includes("index.ts"))).toMatch(/^ *└.*index\.ts/u);
+    expect(noticeDetailIndent).toBe(noticeIndent);
   });
 
   test("attaches usage only to current live thinking", async () => {

@@ -89,3 +89,58 @@ def test_dashboard_status_never_uses_recovery_loader_and_decodes_each_transcript
         assert view["main_conversation"][0]["content"] == "main"
         assert all(count == 1 for count in calls.values())
         assert len(calls) == 4
+
+
+@pytest.mark.parametrize("fields,expected", [
+    ({}, None), ({"duration_ms": None}, None), ({"duration_ms": 0}, 0.0),
+    ({"duration_ms": 750}, 750.0), ({"duration_ms": -1}, None),
+])
+def test_duration_needs_an_observation_in_chat_and_stats(tmp_path_factory, fields, expected):
+    ws = tmp_path_factory / "duration"
+    ws.mkdir()
+    with StorageRuntime(ws) as store:
+        store.save_agent_checkpoint({
+            "process_id": "root", "session_id": "s-root", "task_id": "task",
+            "status": "cancelled", "messages": [{"role": "user", "content": "stop"}],
+            "result": {"process_id": "root", "status": "cancelled", "error": "stopped", **fields},
+        })
+    with StorageRuntime(ws) as store:
+        chat = store.read_latest_conversations()["main_conversation"][-1]
+        stats = store.read_task_usage()
+        for row in (chat, stats["tasks"][0]):
+            assert row["status"] == "cancelled"
+            assert row.get("duration_ms") == expected
+            if expected == 0:
+                assert row["duration_recorded"] is True
+        assert stats["summary"]["duration_ms"] == (expected or 0.0)
+        # Legacy records have an outcome without the denormalized usage row.
+        with store._state_lock, store._state:
+            store._state.execute("DELETE FROM task_usage WHERE task_id='task'")
+        legacy = store.read_task_usage()["tasks"][0]
+        assert legacy.get("duration_ms") == expected
+        if expected == 0:
+            assert legacy["duration_recorded"] is True
+
+
+def test_delegated_headers_are_view_only_and_bound_to_the_original_task(tmp_path_factory):
+    with StorageRuntime(tmp_path_factory) as store:
+        sessions = SessionStore(str(tmp_path_factory), storage=store)
+        apm = AgentProcessManager()
+        parent = apm.fork(None, "supervisor", ToolRegistry([]), 3, RingLevel.RING_0, task_id="main")
+        content = "Keep this literal\nAcceptance criteria:\n\nAcceptance criteria:\n- Check only"
+        child = apm.fork(parent.process_id, "executor", ToolRegistry([]), 3, RingLevel.RING_3,
+                         actor_kind="worker", task_id="first", task_description=content)
+        child.instruction_headings = ("first", [{"line": 3, "kind": "acceptance"}])
+        child.session.append_user(content, turn_id="first")
+        child.session.append_user(content, turn_id="first")
+        sessions.save_process_checkpoint(child)
+        child.active_task_id = "second"
+        child.session.append_user(content, turn_id="second")
+        sessions.save_process_checkpoint(child)
+        messages = store.read_project_b_conversations()[child.process_id]
+        assert [m["content"] for m in messages] == [content, content, content]
+        assert messages[0]["instruction_headings"] == [{"line": 3, "kind": "acceptance"}]
+        assert all("instruction_headings" not in m for m in messages[1:])
+        assert all("instruction_headings" not in m for m in child.session.messages)
+        saved = store.load_agent_session_state(child.process_id)
+        assert all("instruction_headings" not in m for m in saved["messages"])

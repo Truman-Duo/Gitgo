@@ -89,8 +89,8 @@ class CapabilityProfiles:
         "scan", "status", "recall_grep", "recall_semantic", "recall_rag",
         "assemble_context", "assemble_return_context", "decompose_task",
         "contract_detect_drift", "contract_get_impact",
-        "contract_get_changed_symbols", "lesson_search", "lesson_list",
-        "privacy_scan", "read_file", "list_files", "search_text", "document_open",
+        "contract_get_changed_symbols", "lesson_search", "lesson_list", "experience_recall", "experience_nominate",
+        "privacy_scan", "read_file", "list_files", "search_text", "document_open", "inspect_native",
         "web_search", "web_fetch",
         "workbench", "lesson_checker", "decision_evidence", "capability_status", "task_mechanism", "harness_mechanism",
         "acknowledge_governance_signal",
@@ -99,7 +99,7 @@ class CapabilityProfiles:
         "publish_items", "publish_item", "publish_operation", "publish_shared_items", "publish_history", "publish_diff",
     ) + _CONTEXT
     _OPERATE = _OBSERVE + (
-        "formalize", "lesson_discard", "lesson_verify", "lesson_harvest",
+        "formalize", "lesson_discard", "lesson_verify",
         "memory_snapshot", "memory_restore", "lesson_promote", "run_test",
         "publish_prepare", "publish_plan", "publish_adopt", "publish_reconcile",
         "publish_verify", "publish_execute",

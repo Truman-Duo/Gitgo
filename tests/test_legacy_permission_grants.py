@@ -89,3 +89,77 @@ def test_new_explicit_user_decision_still_executes(tmp_path_factory):
     result = ToolPipeline().execute({"name": tool.name, "args": {}}, tool, ctx, "new-grant")
     assert not result.is_error and len(calls) == 1
     assert process.approval_grants[0]["remaining_uses"] == 0
+
+
+@pytest.mark.parametrize("change", ["task", "process", "missing_binding", "replaced", "detached", "modified"])
+def test_permission_must_belong_to_live_card_and_original_owner(tmp_path_factory, change):
+    from copy import deepcopy
+
+    tool, process, calls = fixture(tmp_path_factory)
+    args = {"purpose": "check current decision", "tool_name": tool.name, "arguments": {}}
+    create_permission_request(process, args, {tool.name: tool}, str(tmp_path_factory))
+    card = deepcopy(process.pending_decision)
+    if change == "task":
+        process.active_task_id = "different-task"
+    elif change == "process":
+        process.process_id = "different-process"
+    elif change == "missing_binding":
+        process.pending_decision.pop("task_id")
+        card = process.pending_decision
+    elif change == "replaced":
+        process.pending_decision = None
+        create_permission_request(process, args, {tool.name: tool}, str(tmp_path_factory))
+    elif change == "detached":
+        process.pending_decision = None
+    else:
+        card["permission_request"]["resource"] = "capability://different"
+    assert grant_from_decision(process, card, "allow_once") is None
+    assert not process.approval_grants and not calls
+
+
+def test_repeating_one_permission_answer_cannot_mint_a_second_grant(tmp_path_factory):
+    from concurrent.futures import ThreadPoolExecutor
+    from copy import deepcopy
+    from threading import Barrier
+
+    tool, process, _ = fixture(tmp_path_factory)
+    create_permission_request(process, {"purpose": "single reply", "tool_name": tool.name,
+                              "arguments": {}}, {tool.name: tool}, str(tmp_path_factory))
+    card = deepcopy(process.pending_decision)
+    replies = Barrier(2)
+
+    def approve():
+        replies.wait(timeout=10)
+        return grant_from_decision(process, deepcopy(card), "allow_once")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [pool.submit(approve) for _ in range(2)]
+        assert sum(job.result() is not None for job in jobs) == 1
+    assert len(process.approval_grants) == 1
+    assert consume_exact_grant(process, tool.name, {}) is not None
+    assert grant_from_decision(process, card, "allow_task") is None
+    assert consume_exact_grant(process, tool.name, {}) is None
+
+
+def test_public_permission_result_is_detached_and_only_exact_envelope_can_be_answered(tmp_path_factory):
+    from copy import deepcopy
+
+    tool, process, calls = fixture(tmp_path_factory)
+    result = create_permission_request(process, {
+        "purpose": "use the public request result", "tool_name": tool.name, "arguments": {},
+    }, {tool.name: tool}, str(tmp_path_factory))
+    expected = deepcopy(process.pending_decision)
+    public = deepcopy(result)
+    assert public == {"status": "awaiting_user", **expected}
+    result["permission_request"]["arguments_digest"] = arguments_digest({"different": True})
+    result["options"][0]["action"] = "deny"
+    assert process.pending_decision == expected
+    for stale in (result, {**public, "status": "completed"}, {**public, "extra": 1},
+                  {**public, "decision_id": "other"}, {**public, "task_id": "other"}):
+        assert grant_from_decision(process, stale, "allow_once") is None
+    assert not process.approval_grants and not calls
+    assert grant_from_decision(process, public, "allow_once")
+    assert consume_exact_grant(process, tool.name, {})
+    assert grant_from_decision(process, public, "allow_once") is None
+    assert grant_from_decision(process, process.pending_decision, "allow_task") is None
+    assert consume_exact_grant(process, tool.name, {}) is None

@@ -59,35 +59,6 @@ def _repeated_plain_text(process: AgentProcess, response: str,
     return len(set(recent)) == 1
 
 
-def _capture_completion_recovery(process: AgentProcess, on_event=None) -> None:
-    """Record the durable rejected-then-corrected sequence exactly once."""
-    if not process.completion_rejections:
-        return
-    context, _version = process.read_context_snapshot()
-    project_name = str(context.get("project_name", "")).strip()
-    if not project_name:
-        return
-    try:
-        from backend.core.knowledge.harvest import capture_signal
-        capture_signal(
-            "completion_recovery",
-            {
-                "trigger": process.task_description[:240],
-                "diagnostic_scope": "gitgo_runtime",
-                "task_id": process.active_task_id or process.process_id,
-                "rejections": list(process.completion_rejections),
-                "resolved_at_step": process.steps_used,
-            },
-            project_name,
-            source_event_id=(process.active_task_id or process.process_id),
-        )
-    except Exception as exc:
-        # This observer cannot invalidate delivery, but its failure is retained.
-        from .engineering_workflow import EngineeringWorkflow
-        EngineeringWorkflow(process, on_event).notice('KNOWLEDGE_CAPTURE_FAILED',
-            '交付完成，但恢复经验未能保存；失败已记录。', error_type=type(exc).__name__)
-
-
 def _inc_nudge_counter(process: AgentProcess, nudge_type: str) -> None:
     process._nudge_counters[nudge_type] = process._nudge_counters.get(nudge_type, 0) + 1
 

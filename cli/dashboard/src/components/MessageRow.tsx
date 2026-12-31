@@ -5,15 +5,16 @@ import React, { useMemo, useState } from "react";
 import { Box, Text } from "@anthropic/ink";
 import type { ChatMessage, StreamingRow } from "../types.js";
 import type { BackendClient } from "../backend/client.js";
-import { roundLabel } from "../chat/roundTrajectory.js";
+import { roundLabel,roundDisplayContent,recordedTaskDuration } from "../chat/roundTrajectory.js";
 import {Disclosure} from "./Disclosure.js";
 import {timelineFromTrace,withProcessMessages} from "../chat/turnTimeline.js";
 import {useTraceHistory} from "../hooks/useTraceHistory.js";
 import { RoundDetails } from "./RoundDetails.js";
-import { colors, formatDuration } from "../theme/index.js";
+import { colors, displayWidth } from "../theme/index.js";
 import { MarkdownText } from "./MarkdownText.js";
 import {useCopy} from "../ui/PageFrame.js";
 import {geometry} from "../theme/tokens.js";
+import {userMessageMarker} from "../theme/terminalMarkers.js";
 import {expandedValue, type ExpandedChange} from "../hooks/useDisclosureState.js";
 
 type Props = {
@@ -48,7 +49,9 @@ export function MessageRow({
     onExpandedChange?.(value);
   };
   const label = roundLabel(msg, t);
+  const duration = recordedTaskDuration(msg.status, msg.duration_ms, msg.duration_recorded);
   const processOnly = msg.role === "assistant" && msg.kind === "progress";
+  const cancellationReceipt = msg.role === "assistant" && msg.status === "cancelled" && msg.kind === "error";
   const detailMessage = streamSnapshot
     ? {
         ...msg,
@@ -82,8 +85,8 @@ export function MessageRow({
   }, [history.index, detailMessage, msg, processOnly]);
   const isUser = msg.role === "user";
   const isSystem = msg.role === "system";
-  const prefix = isUser ? "❯ " : isSystem ? "sys " : "● ";
-  const prefixW = prefix.length;
+  const prefix = isUser ? userMessageMarker() + " " : isSystem ? "sys " : "● ";
+  const prefixW = displayWidth(prefix);
   const prefixColor = isUser
     ? colors.chat.userMarker
     : isSystem
@@ -100,8 +103,9 @@ export function MessageRow({
     >
       {label ? (
         <Disclosure headerInset={geometry.record.indent} contentInset={geometry.record.indent}
-          label={label + (typeof msg.duration_ms === "number" ? ` · ${formatDuration(msg.duration_ms)}` : "")}
+          label={duration ? `${label} · ${duration}` : label}
           expanded={expanded} onToggle={() => setExpanded(current => !current)}>
+          {cancellationReceipt && msg.content ? <Text dimColor>{msg.content}</Text> : null}
           <RoundDetails
             message={detailMessage}
             client={client}
@@ -113,13 +117,13 @@ export function MessageRow({
           />
         </Disclosure>
       ) : null}
-      {!processOnly ? <Box flexDirection="row">
+      {!processOnly && !cancellationReceipt ? <Box flexDirection="row">
         <Text color={prefixColor} dimColor={isSystem}>
           {prefix}
         </Text>
         <Box flexDirection="column" flexGrow={1}>
           <MarkdownText
-            content={msg.content}
+            content={roundDisplayContent(msg,t)}
             width={Math.max(10, contentWidth - prefixW)}
             dimColor={isSystem}
           />

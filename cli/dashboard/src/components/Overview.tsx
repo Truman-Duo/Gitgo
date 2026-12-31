@@ -10,18 +10,20 @@ import { usePanelSize, truncate, padEndWidth } from "../theme/index.js";
 import {SelectionRow, SelectionText, TableHeaderText} from "./Selection.js";
 import { projectRuntimeCategory } from "../projectRuntimeState.js";
 
-type Props = { projects: ProjectRow[]; sel: number; mode: "NORMAL" | "COMMAND"; cols: number; listActive: boolean; language?: "en" | "zh" };
+type Props = { viewport?: React.RefObject<ScrollBoxHandle|null>; projects: ProjectRow[]; sel: number; mode: "NORMAL" | "COMMAND"; cols: number; listActive: boolean;
+  onSelectProject?: (index: number) => void; onOpenProject?: (name: string) => void; onRetry?: () => void; language?: "en" | "zh" };
 
-export const Overview = memo(function Overview({ projects, sel, mode, cols: _cols, listActive, language = "en" }: Props) {
+export const Overview = memo(function Overview({ viewport,projects, sel, mode, cols: _cols, listActive, onSelectProject, onOpenProject, onRetry, language = "en" }: Props) {
   const t=(value:Copy)=>copy(value,language);
   const { w: terminalWidth, h } = usePanelSize({ minWidth: 60 });
   const w = Math.max(1, Math.min(terminalWidth, _cols) - 2);
-  const scrollRef = useRef<ScrollBoxHandle>(null);
+  const local = useRef<ScrollBoxHandle>(null);
+  const scrollRef=viewport??local;
   const selectedRow = useRef<DOMElement>(null);
   useLayoutEffect(() => {
     if (selectedRow.current) scrollRef.current?.scrollIntoView(selectedRow.current);
   }, [sel, w, h, projects[sel]?.name]);
-  const procW = 7;
+  const procW = Math.min(7, Math.max(0,w - 5));
   const fixedW = procW;
   const flexW = w - fixedW;
   const nameW = Math.floor(flexW * 0.5);
@@ -31,11 +33,13 @@ export const Overview = memo(function Overview({ projects, sel, mode, cols: _col
   // Projects arrive pre-ordered by the same canonical state projection.
   const running = projects.filter(p => projectRuntimeCategory(p) === "running");
   const pending = projects.filter(p => projectRuntimeCategory(p) === "pending");
+  const reading = projects.filter(p => projectRuntimeCategory(p) === "reading");
   const unavailable = projects.filter(p => projectRuntimeCategory(p) === "unavailable");
   const groups = [
     { label: language === "zh" ? "运行中" : "Running", items: running, start: 0 },
     { label: language === "zh" ? "已完成 / 等待" : "Completed / Waiting", items: pending, start: running.length },
-    { label: language === "zh" ? "不可用" : "Unavailable", items: unavailable, start: running.length + pending.length },
+    { label: language === "zh" ? "正在读取运行状态" : "Reading runtime status", items: reading, start: running.length + pending.length },
+    { label: language === "zh" ? "不可用" : "Unavailable", items: unavailable, start: running.length + pending.length + reading.length },
   ];
 
   return (
@@ -46,7 +50,8 @@ export const Overview = memo(function Overview({ projects, sel, mode, cols: _col
 
       {projects.length === 0 ? (
         <Box flexDirection="column" paddingTop={1}>
-          <Text dimColor>{t({en:"No projects yet.",zh:"还没有项目。"})}</Text>
+          {onRetry ? <Box onClick={onRetry} clickMode="action"><Text dimColor>{t({en:"Press Enter to retry",zh:"按 Enter 重试"})}</Text></Box>
+            : <Text dimColor>{t({en:"No projects yet.",zh:"还没有项目。"})}</Text>}
 
         </Box>
       ) : null}
@@ -74,7 +79,9 @@ export const Overview = memo(function Overview({ projects, sel, mode, cols: _col
               const pathStr = truncate(pathBase, pathW);
 
               return (
-                <SelectionRow key={p.name} ref={isSelected ? selectedRow : undefined} selected={isSelected} focused={tableFocused} flexDirection="row">
+                <SelectionRow key={p.name} ref={isSelected ? selectedRow : undefined} selected={isSelected} focused={tableFocused} flexDirection="row"
+                  onActivate={tableFocused && onOpenProject ? () => onOpenProject(p.name) : undefined}
+                  onSelect={tableFocused && onSelectProject ? () => onSelectProject(i) : undefined}>
                   <SelectionText>
                     {paddedName}
                   </SelectionText>

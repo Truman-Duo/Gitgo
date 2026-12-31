@@ -76,7 +76,9 @@ def test_load_pairs_correlation_match():
             },
         }, correlation_id="uuid-1"),
         _make_entry("Test", "formalize", {
-            "commit": "[T-1] feat: add X",
+            "commit": "[T-1]",
+            "commit_type": "feat",
+            "commit_scope": "core",
             "source_indices": [0, 1],
         }, correlation_id="uuid-1"),
     ]
@@ -84,7 +86,9 @@ def test_load_pairs_correlation_match():
         pairs = load_suggestion_pairs("Test")
     assert len(pairs) == 1
     assert pairs[0]["human_decision"]["indices"] == [0, 1]
-    assert pairs[0]["human_decision"]["commit"] == "[T-1] feat: add X"
+    assert pairs[0]["human_decision"]["commit"] == "[T-1]"
+    assert pairs[0]["human_decision"]["commit_scope"] == "core"
+    assert group_by_commit_type(pairs) == {"feat": 1}
 
 
 def test_load_pairs_filters_by_project():
@@ -264,14 +268,17 @@ def test_by_commit_type():
          "human_decision": {"indices": [1], "commit": "[T-2] fix: patch Y"}},
         {"suggest_type": "formalize",
          "ai_proposal": {"groups": [{"indices": [2]}]},
-         "human_decision": {"indices": [2], "commit": "[T-3] docs: update README"}},
+         "human_decision": {"indices": [2], "commit": "[T-3] docs(docs): update README"}},
+        {"suggest_type": "formalize",
+         "ai_proposal": {"groups": [{"indices": [3]}]},
+         "human_decision": {"indices": [3], "commit": "[T-4] docs(runtime): document cancellation"}},
     ]
     result = compute_quality_metrics(pairs)
     by_type = result["by_commit_type"]
     assert "feat" in by_type
     assert "fix" in by_type
-    assert "docs" in by_type
-    assert by_type["feat"]["total"] == 1
+    assert {kind: stats["total"] for kind, stats in by_type.items()} == {"feat": 1, "fix": 1, "docs": 2}
+    assert group_by_commit_type(pairs) == {"feat": 1, "fix": 1, "docs": 2}
 
 
 def test_by_commit_type_unknown():

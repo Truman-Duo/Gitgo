@@ -5,10 +5,10 @@ import React from "react";
 import {ModuleHelpBoundary} from "./ModuleHelpBoundary.js";
 import {isFooterDrawer} from "../ui/overlayLayout.js";
 import type { BackendClient } from "../backend/client.js";
+import type { ChatExecution } from "../chat/sendChat.js";
 import type { UseTextInputReturn } from "../hooks/useTextInput.js";
 import type { ProjectRow } from "../hooks/useGitgoData.js";
 import type { ProcessInfo, ToolEvent } from "../hooks/useLoopData.js";
-import { runCommandEffect, type RunCommandDeps } from "../effects/run.js";
 import type { Scene, AppState, AppAction } from "../state/store.js";
 import type { FooterConfig } from "./CommandBar.js";
 import type { DialogItem } from "./DialogSelect.js";
@@ -17,7 +17,6 @@ import { HelpPanel } from "./HelpPanel.js";
 import {ModelPicker} from "./ModelPicker.js";
 import {EffortPicker} from "./EffortPicker.js";
 import { QuitPanel } from "./QuitPanel.js";
-import { InlineContext } from "./InlineContext.js";
 import { ConfigPanel } from "./ConfigPanel.js";
 import { BinPanel } from "./BinPanel.js";
 import { PublishWorkspacePanel } from "./PublishWorkspacePanel.js";
@@ -30,25 +29,26 @@ import { CompactPanel } from "./CompactPanel.js";
 import { InterruptPanel } from "./InterruptPanel.js";
 import { UndoPanel } from "./UndoPanel.js";
 import { ExportPanel } from "./ExportPanel.js";
-import { GovernancePanel } from "./GovernancePanel.js";
-import { MemoryPanel } from "./MemoryPanel.js";
 import { TrialPanel } from "./TrialPanel.js";
 import { FormalPanel } from "./FormalPanel.js";
-import { LessonsPanel } from "./LessonsPanel.js";
-import { RuntimeMenu } from "./RuntimeMenu.js";
-import { RuntimeContextPanel } from "./RuntimeContextPanel.js";
-import { RuntimeToolsPanel } from "./RuntimeToolsPanel.js";
-import { RuntimeChildShell } from "./RuntimeShell.js";
+import { RuntimeMenu, type RuntimeEntry } from "./RuntimeMenu.js";
 import { DialogSelect } from "./DialogSelect.js";
 import { getCommands } from "../commands.js";
 import { getKeybindings } from "../keybindings.js";
 import type {PublishStateStore} from "../state/publishLocalState.js";
+import type {ExperiencePending} from "../hooks/useExperiencePending.js";
+import type {CreatedProject} from "../backend/tools.js";
+import { NotificationDrawer, type NotificationGroup } from "./NotificationDrawer.js";
 
 export interface OverlayCtx {
   publishState?: PublishStateStore;
   client: BackendClient;
   scene: Scene;
   activeProject: string | null;
+  experiencePending?: ExperiencePending | null;
+  notificationGroups?: readonly NotificationGroup[];
+  notificationSelection?: string;
+  setNotificationSelection?: (id: string) => void;
   w: number;
   h: number;
   llmCmdInput: UseTextInputReturn;
@@ -56,6 +56,7 @@ export interface OverlayCtx {
   dispatch: (action: AppAction) => void;
   popOverlay: () => void;
   refresh: () => void;
+  onProjectCreated?: (project: CreatedProject) => void;
   navigate: (
     scene: Scene,
     patch?: Partial<Pick<AppState, "activeProject" | "activeAgentId" | "processListSelIdx">>,
@@ -64,10 +65,9 @@ export interface OverlayCtx {
   setScreenStatusText: (text: string) => void;
   exit: () => void;
   projects: ProjectRow[];
-  runCommandEffect: (cmd: string, deps: RunCommandDeps) => Promise<void>;
-  runCommandDeps: RunCommandDeps;
   toolEvents: ToolEvent[];
   processes: Record<string, ProcessInfo>;
+  activeExecution?: ChatExecution | null;
   sendChat: (text: string) => void;
   verbose: boolean;
   onBrowseParent?: (delta:number)=>number;
@@ -96,9 +96,35 @@ function renderOverlayContent(
   overlay: { type: string; props?: Record<string, any> },
   ctx: OverlayCtx,
 ) {
+  const experiencePendingFor = (project: string | null) =>
+    project && project === ctx.activeProject ? ctx.experiencePending : null;
+  const runtime = (project: string, entry?: RuntimeEntry) =>
+    <RuntimeMenu
+      key={`${overlay.type}:${ctx.projects.find(item => item.name === project)?.project_id || project}`}
+      cols={ctx.w}
+      rows={ctx.h}
+      client={ctx.client}
+      project={project}
+      experiencePending={experiencePendingFor(project)}
+      openExperiencePending={overlay.props?.openExperiencePending === true}
+      entry={entry}
+      processes={ctx.processes}
+      toolEvents={project===ctx.activeProject ? ctx.toolEvents : undefined}
+      cmdInput={ctx.llmCmdInput}
+      onFooter={ctx.setFooterOverride}
+      onDismiss={ctx.popOverlay}
+    />;
   switch (overlay.type) {
+    case "notificationDrawer":
+      return ctx.setNotificationSelection ? <NotificationDrawer groups={ctx.notificationGroups ?? []}
+        selection={ctx.notificationSelection ?? ""} onSelect={ctx.setNotificationSelection} onDismiss={ctx.popOverlay}/> : null;
     case "modelPicker":
-      return <ModelPicker client={ctx.client} onFooter={ctx.setFooterOverride} onDismiss={ctx.popOverlay} onSelected={()=>{ctx.dispatch({type:"bump_refresh_key"});ctx.refresh();}}/>;
+      return <ModelPicker client={ctx.client} kind={overlay.props?.kind} onFooter={ctx.setFooterOverride} onDismiss={ctx.popOverlay} onSelected={boundary=>{
+        ctx.dispatch({type:"bump_refresh_key"});
+        ctx.dispatch({type:"set_cmd_result",text:boundary==="next_model_request"
+          ? (ctx.language==="zh"?"已保存，将从下一次模型请求生效。":"Saved; applies from the next model request.")
+          : (ctx.language==="zh"?"已保存，将从下一个任务生效。":"Saved; applies from the next task.")});
+      }}/>;
     case "effortPicker":
       return <EffortPicker client={ctx.client} options={overlay.props?.options} onFooter={ctx.setFooterOverride} onDismiss={ctx.popOverlay} onSelected={()=>{ctx.dispatch({type:"bump_refresh_key"});ctx.refresh();ctx.dispatch({type:"set_cmd_result",text:ctx.language==="zh"?"思考强度已保存，将从下一次模型请求生效。":"Effort saved; applies from the next model request."});}}/>;
     case "undoPanel":
@@ -106,10 +132,18 @@ function renderOverlayContent(
         project={overlay.props?.project || ctx.activeProject || ""}
         processId={overlay.props?.processId || ""} preview={overlay.props?.preview || {}}
         onDismiss={ctx.popOverlay}
-        onCommitted={() => { ctx.dispatch({type: "bump_refresh_key"}); ctx.refresh(); }} />;
+        onCommitted={() => {
+          ctx.dispatch({type:"bump_refresh_key"});
+          ctx.dispatch({type:"set_cmd_result",text:ctx.language==="zh"
+            ? "已从当前上下文撤回最近一轮，历史记录仍可查看。"
+            : "The last turn was removed from active context. It remains in history."});
+          ctx.refresh();
+        }} />;
     case "interruptConfirm":
-      return <ModuleHelpBoundary inline onFooter={ctx.setFooterOverride}>{onFooter=><InterruptPanel onFooter={onFooter} client={ctx.client} project={overlay.props?.project || ctx.activeProject || ""}
+      return <ModuleHelpBoundary key={JSON.stringify([overlay.props?.project,overlay.props?.requestId,overlay.props?.processId])}
+        inline onFooter={ctx.setFooterOverride}>{onFooter=><InterruptPanel onFooter={onFooter} client={ctx.client} project={overlay.props?.project || ctx.activeProject || ""}
         processId={overlay.props?.processId || ""} requestId={overlay.props?.requestId || ""}
+        activeProject={ctx.activeProject} processes={ctx.processes} activeExecution={ctx.activeExecution ?? null}
         subtree={!!overlay.props?.subtree} onDismiss={ctx.popOverlay} />}</ModuleHelpBoundary>;
     case "compactPanel":
       return <CompactPanel client={ctx.client}
@@ -135,19 +169,17 @@ function renderOverlayContent(
       );
     case "context": {
       const ctxProject = overlay.props?.project || ctx.activeProject;
-      const panel = ctxProject ? (
-        <InlineContext project={ctxProject} client={ctx.client} cols={ctx.w}
-          toolEvents={ctx.toolEvents} initialTab={overlay.props?.initialTab ?? 0} onDismiss={ctx.popOverlay} />
-      ) : null;
-      return panel && overlay.props?.runtimeTab
-        ? <RuntimeChildShell tab="contract">{panel}</RuntimeChildShell>
-        : panel;
+      if (!ctxProject) return null;
+      // Compatibility for callers with a saved index in the former three-tab view.
+      if (overlay.props?.initialTab === 1) return runtime(ctxProject, {tab:"lesson", legacy:true});
+      if (overlay.props?.initialTab === 2) return runtime(ctxProject, {tab:"governance", subTab:4});
+      return runtime(ctxProject, {tab:"contract"});
     }
     case "configPanel": {
       const llmProject = overlay.props?.project || ctx.activeProject || "";
       return (
         <ConfigPanel client={ctx.client} project={llmProject}
-          initialTab={overlay.props?.initialTab ?? "general"}
+          initialTab={overlay.props?.initialTab}
           initialSetting={overlay.props?.initialSetting}
           onSettingSaved={ctx.onSettingSaved}
           cmdInput={ctx.llmCmdInput}
@@ -158,18 +190,18 @@ function renderOverlayContent(
       );
     }
     case "runtimeContext": {
-      const runtimeProject=overlay.props?.project||ctx.activeProject;
-      return runtimeProject?<RuntimeChildShell tab="context"><RuntimeContextPanel project={runtimeProject} processes={ctx.processes} onDismiss={ctx.popOverlay}/></RuntimeChildShell>:null;
+      const project = overlay.props?.project || ctx.activeProject;
+      return project ? runtime(project, {tab: "context"}) : null;
     }
     case "binPanel":
       return (
-        <BinPanel client={ctx.client} cmdInput={ctx.llmCmdInput}
+        <BinPanel initialTab={overlay.props?.initialTab} client={ctx.client} cmdInput={ctx.llmCmdInput}
           onFooter={ctx.setFooterOverride} onDismiss={ctx.popOverlay}
           onRefresh={ctx.refresh} />
       );
     case "publishPanel": {
       const publishProject=overlay.props?.project||ctx.activeProject;
-      return publishProject?<PublishWorkspacePanel client={ctx.client} project={publishProject}
+      return publishProject?<PublishWorkspacePanel initialWatch={overlay.props?.watchId} initialRow={overlay.props?.initialRow} client={ctx.client} project={publishProject}
         localState={ctx.publishState?.scope(publishProject, ctx.projects.find(row => row.name === publishProject)?.workspace)}
         cmdInput={ctx.llmCmdInput} onFooter={ctx.setFooterOverride} onDismiss={ctx.popOverlay}
         onOpenTrial={()=>ctx.dispatch({type:"push_overlay",overlay:"trialPanel",props:{project:publishProject}})}
@@ -230,7 +262,7 @@ function renderOverlayContent(
           client={ctx.client}
           defaultWorkspace=""
           onDismiss={ctx.popOverlay}
-          onCreated={() => { ctx.refresh(); ctx.popOverlay(); }}
+          onCreated={project => {ctx.onProjectCreated?.(project); ctx.refresh(); ctx.popOverlay();}}
           cmdInput={ctx.llmCmdInput}
           onFooter={ctx.setFooterOverride}
         />
@@ -241,7 +273,7 @@ function renderOverlayContent(
         cols={ctx.w} onDismiss={ctx.popOverlay} /> : null;
     }
     case "statsOverview":
-      return <StatsOverview client={ctx.client} cols={ctx.w} onDismiss={ctx.popOverlay} onInspect={project => ctx.dispatch({type: "push_overlay", overlay: "statsPanel", props: {project}})} />;
+      return <StatsOverview client={ctx.client} cols={ctx.w} onDismiss={ctx.popOverlay} />;
     case "updatePanel":
       return ctx.scene === "projects"
         ? <UpdatePanel language={ctx.language} client={ctx.client} cols={ctx.w} onDismiss={ctx.popOverlay} onUpdateExit={ctx.onUpdateExit} /> : null;
@@ -270,22 +302,12 @@ function renderOverlayContent(
       ) : null;
     }
     case "governancePanel": {
-      const govProject = overlay.props?.project || ctx.activeProject;
-      return govProject ? (
-        <RuntimeChildShell tab="governance"><GovernancePanel
-          client={ctx.client}
-          project={govProject}
-          cols={ctx.w}
-          initialTab={overlay.props?.initialTab ?? 0}
-          onDismiss={ctx.popOverlay}
-        /></RuntimeChildShell>
-      ) : null;
+      const project = overlay.props?.project || ctx.activeProject;
+      return project ? runtime(project, {tab: "governance", subTab: overlay.props?.initialTab}) : null;
     }
     case "memoryPanel": {
-      const memProject = overlay.props?.project || ctx.activeProject;
-      return memProject ? (
-        <RuntimeChildShell tab="memory"><MemoryPanel client={ctx.client} project={memProject} cols={ctx.w} onDismiss={ctx.popOverlay} /></RuntimeChildShell>
-      ) : null;
+      const project = overlay.props?.project || ctx.activeProject;
+      return project ? runtime(project, {tab: "memory"}) : null;
     }
     case "trialPanel": {
       const trialProject = overlay.props?.project || ctx.activeProject;
@@ -300,39 +322,15 @@ function renderOverlayContent(
       ) : null;
     }
     case "lessonsPanel": {
-      const lessonsProject = overlay.props?.project || ctx.activeProject;
-      return lessonsProject ? (
-        <RuntimeChildShell tab="lesson"><LessonsPanel client={ctx.client} project={lessonsProject} cols={ctx.w}
-          initialQuery={overlay.props?.initialQuery} onDismiss={ctx.popOverlay}
-          cmdInput={ctx.llmCmdInput} onFooter={ctx.setFooterOverride} /></RuntimeChildShell>
-      ) : null;
+      const project = overlay.props?.project || ctx.activeProject;
+      return project ? runtime(project, {tab: "lesson", query: overlay.props?.initialQuery}) : null;
     }
     case "runtimeToolsPanel": {
-      const toolsProject = overlay.props?.project || ctx.activeProject;
-      return toolsProject ? (
-        <RuntimeChildShell tab="tools"><RuntimeToolsPanel client={ctx.client} project={toolsProject} cols={ctx.w}
-          onDismiss={ctx.popOverlay} /></RuntimeChildShell>
-      ) : null;
+      const project = overlay.props?.project || ctx.activeProject;
+      return project ? runtime(project, {tab: "tools"}) : null;
     }
     case "runtimeMenu":
-      return (
-        <RuntimeMenu
-          cols={ctx.w}
-          rows={ctx.h}
-          client={ctx.client}
-          project={String(overlay.props?.project || ctx.activeProject || "")}
-          processes={ctx.processes}
-          cmdInput={ctx.llmCmdInput}
-          onFooter={ctx.setFooterOverride}
-          onSelect={(sub) => {
-            // Keep the runtime root below its child. Esc from lesson/context/
-            // tools returns one level to the tab shell; a second Esc returns
-            // to the conversation.
-            void ctx.runCommandEffect("/runtime " + sub, ctx.runCommandDeps);
-          }}
-          onDismiss={ctx.popOverlay}
-        />
-      );
+      return runtime(String(overlay.props?.project || ctx.activeProject || ""));
     default:
       return null;
   }

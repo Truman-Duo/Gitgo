@@ -39,6 +39,8 @@ export function resolveCreateProjectKey(field: string, input: string, key: any, 
         return [{ type: "text", op: { op: "move_to_start" } }];
     if (matchChord("end", input, key))
         return [{ type: "text", op: { op: "move_to_end" } }];
+    if (matchChord("ctrlU", input, key))
+        return [{ type: "text", op: { op: "kill_to_start" } }];
     if (input && !key.ctrl && !key.meta)
         return [{ type: "text", op: { op: "insert", text: input } }];
     return [];

@@ -64,7 +64,10 @@ def reset_disposable(workspace: Path, *, expected_project_id: str, discard_test_
             with closing(sqlite3.connect(staging / name, isolation_level=None)) as connection:
                 connection.row_factory = sqlite3.Row
                 connection.execute("PRAGMA synchronous=FULL")
-                StorageRuntime._apply_migrations(connection, migrations)
+                if name == "state.sqlite3":
+                    StorageRuntime._apply_state_migrations(connection)
+                else:
+                    StorageRuntime._apply_migrations(connection, migrations)
                 if name == "state.sqlite3":
                     timestamp = datetime.now(timezone.utc).isoformat()
                     connection.execute("INSERT INTO projects VALUES(?,?,?,?)",

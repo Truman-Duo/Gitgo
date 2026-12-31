@@ -578,3 +578,136 @@ ALTER TABLE command_receipts ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX command_receipts_process ON command_receipts(process_id);
 """),
 )
+
+# These migrations own only experience tables and an index on the existing
+# reference table. Keep the SQL, checksums and original identifiers. An older
+# writer can still use the core tables without owning the extension's history.
+EXPERIENCE_MIGRATIONS = (
+    Migration(14, "project_experience_cases", """
+CREATE TABLE experience_cases (
+    ordinal INTEGER PRIMARY KEY,
+    case_id TEXT NOT NULL UNIQUE,
+    trace_id TEXT NOT NULL,
+    first_sequence INTEGER NOT NULL,
+    last_sequence INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    manifest_ref TEXT NOT NULL,
+    integrity TEXT NOT NULL CHECK (integrity IN ('complete', 'excerpt', 'missing')),
+    event_count INTEGER NOT NULL,
+    added_bytes INTEGER NOT NULL,
+    UNIQUE(trace_id, first_sequence, last_sequence)
+);
+CREATE INDEX experience_object_owners ON object_refs(owner_type, digest);
+"""),
+    Migration(15, "experience_transfers_and_shared_views", """
+ALTER TABLE experience_cases ADD COLUMN state TEXT NOT NULL DEFAULT 'committed'
+    CHECK(state IN ('pending', 'committed'));
+CREATE TABLE experience_pending (
+    pending_id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('run_to_instance', 'instance_to_abstract')),
+    version TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending', 'committed', 'discarded', 'expired')),
+    summary TEXT NOT NULL,
+    creation_time TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    result_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX experience_pending_scope ON experience_pending(owner_id, kind, status, expires_at);
+CREATE TABLE experience_shared_views (
+    share_id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    version TEXT NOT NULL,
+    published_at TEXT NOT NULL,
+    revoked_at TEXT,
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE experience_shared_grants (
+    share_id TEXT NOT NULL REFERENCES experience_shared_views(share_id),
+    target_id TEXT NOT NULL,
+    access TEXT NOT NULL CHECK(access IN ('discover', 'excerpt', 'original')),
+    PRIMARY KEY(share_id, target_id)
+);
+CREATE INDEX experience_grants_target ON experience_shared_grants(target_id, share_id);
+CREATE TABLE experience_shared_egress (
+    share_id TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    purpose TEXT NOT NULL CHECK(purpose IN ('summary', 'embedding')),
+    provider_id TEXT NOT NULL,
+    provider_revision TEXT NOT NULL,
+    PRIMARY KEY(share_id, target_id, purpose),
+    FOREIGN KEY(share_id,target_id) REFERENCES experience_shared_grants(share_id,target_id) ON DELETE CASCADE
+);
+"""),
+    Migration(16, "experience_use_and_corrections", """
+ALTER TABLE experience_pending RENAME TO experience_pending_previous;
+DROP INDEX experience_pending_scope;
+CREATE TABLE experience_pending (
+    pending_id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('run_to_instance', 'instance_to_abstract', 'abstract_to_instance')),
+    version TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending', 'committed', 'discarded', 'expired')),
+    summary TEXT NOT NULL,
+    creation_time TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    result_json TEXT NOT NULL DEFAULT '{}'
+);
+INSERT INTO experience_pending SELECT * FROM experience_pending_previous;
+DROP TABLE experience_pending_previous;
+CREATE INDEX experience_pending_scope ON experience_pending(owner_id, kind, status, expires_at);
+CREATE TABLE experience_uses (
+    case_id TEXT PRIMARY KEY REFERENCES experience_cases(case_id) ON DELETE CASCADE,
+    pending_id TEXT NOT NULL UNIQUE,
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE experience_corrections (
+    case_id TEXT NOT NULL REFERENCES experience_cases(case_id) ON DELETE CASCADE,
+    case_version TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(case_id, case_version, subject)
+);
+CREATE INDEX experience_correction_subject ON experience_corrections(subject);
+"""),
+    Migration(17, "experience_lifecycle", """
+ALTER TABLE experience_cases ADD COLUMN cold INTEGER NOT NULL DEFAULT 0 CHECK(cold IN (0,1));
+ALTER TABLE experience_cases ADD COLUMN retain_until TEXT;
+ALTER TABLE experience_cases ADD COLUMN removed_at TEXT;
+ALTER TABLE experience_cases ADD COLUMN removed_version TEXT;
+ALTER TABLE experience_cases ADD COLUMN sharing_cleaned INTEGER NOT NULL DEFAULT 0 CHECK(sharing_cleaned IN (0,1));
+CREATE INDEX experience_case_deadline ON experience_cases(retain_until)
+    WHERE removed_at IS NULL AND retain_until IS NOT NULL;
+CREATE INDEX experience_case_sharing_cleanup ON experience_cases(removed_at)
+    WHERE removed_at IS NOT NULL AND sharing_cleaned=0;
+ALTER TABLE experience_shared_views ADD COLUMN source_case_id TEXT;
+ALTER TABLE experience_shared_views ADD COLUMN source_removed INTEGER NOT NULL DEFAULT 0 CHECK(source_removed IN (0,1));
+UPDATE experience_shared_views SET source_case_id=json_extract(payload_json,'$.case_id')
+    WHERE revoked_at IS NULL AND json_valid(payload_json);
+CREATE INDEX experience_shared_case ON experience_shared_views(owner_id,source_case_id);
+CREATE INDEX experience_pending_deadline ON experience_pending(kind,expires_at) WHERE status='pending';
+"""),
+    Migration(18, "experience_model_read_egress", """
+ALTER TABLE experience_shared_egress RENAME TO experience_shared_egress_previous;
+CREATE TABLE experience_shared_egress (
+    share_id TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    purpose TEXT NOT NULL CHECK(purpose IN ('summary', 'embedding', 'model_read')),
+    provider_id TEXT NOT NULL,
+    provider_revision TEXT NOT NULL,
+    PRIMARY KEY(share_id, target_id, purpose),
+    FOREIGN KEY(share_id,target_id) REFERENCES experience_shared_grants(share_id,target_id) ON DELETE CASCADE
+);
+INSERT INTO experience_shared_egress SELECT * FROM experience_shared_egress_previous;
+DROP TABLE experience_shared_egress_previous;
+"""),
+)
+
+# The signed update contract and guarded stores cover the complete catalogue.
+STATE_CATALOGUE = STATE_MIGRATIONS + EXPERIENCE_MIGRATIONS

@@ -6,6 +6,8 @@ Pass the executable and each argument as separate argv entries. This tool does n
 
 Preserve stderr, exit status and truncation evidence. Inspect the actual invocation before deciding how to handle a nonzero status or timeout.
 
+The execution copy excludes .git and .gitgo. Where protected Git inventory is available, git ls-files lists tracked names in the current workspace view. Use literal relative paths, optional -z, or --others --exclude-standard for nonignored untracked names. An unavailable or incomplete view cannot establish a clean checkout.
+
 For Git inspection, establish the requested checkout and diff scope and preserve unrelated changes. Mutating Git subcommands remain subject to the tool's governed-workflow restriction. Do not evade a denial by changing interpreters or executables. Stash entries are shared across worktrees; do not assume the top entry is yours. Destructive cleanup, history changes, commits and publication must stay within the user's authorization and the existing policy path.
 
 ${native_publication}

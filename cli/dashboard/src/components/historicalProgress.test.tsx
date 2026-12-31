@@ -35,7 +35,7 @@ const source = [
   {event:"text_delta",visibility:"public",delta:"Intermediate public "},
   {event:"text_delta",visibility:"public",delta:"explanation"},
   {event:"toolcall_start",tool_name:"read_file",tool_call_id:"ok"},
-  {event:"tool_result",tool_name:"read_file",tool_call_id:"ok",result_preview:"PRIVATE SUCCESS BODY"},
+  {event:"tool_result",tool_name:"read_file",tool_call_id:"ok",result_preview:"ORIGINAL TOOL BODY"},
   {event:"text_delta",visibility:"verbose",delta:"PRIVATE DRAFT"},
   {event:"toolcall_start",tool_name:"write_file",tool_call_id:"failure"},
   {event:"tool_result",tool_name:"write_file",tool_call_id:"failure",is_error:true,error:"Recorded access failure"},
@@ -70,7 +70,7 @@ function fixture(events = source) {
   return {client,calls};
 }
 
-test("an old folded turn hides all process records and expands exact public bodies on demand", async () => {
+test("an old turn reads its public reports and tool previews when the turn opens", async () => {
   const {client,calls} = fixture();
   const draw = (expanded = false, includeDescendants = false) => <MessageRow msg={message} client={client}
     project="history" contentWidth={94} expanded={expanded} includeDescendants={includeDescendants}/>;
@@ -78,22 +78,23 @@ test("an old folded turn hides all process records and expands exact public bodi
   try {
     await delay(35); expect(calls).toHaveLength(0); expect(io.text()).not.toContain("Historical public stage");
     io.rerender(draw(true));
-    await until(() => io.text().includes("EXACT PUBLIC TAIL") && io.text().includes("Intermediate public explanation"));
+    await until(() => ["EXACT PUBLIC TAIL","Intermediate public explanation","ORIGINAL TOOL BODY"].every(text=>io.text().includes(text)));
     expect(io.text()).toContain("write_file");
-    expect(io.text()).not.toContain("Recorded access failure");
-    for (const hidden of ["PRIVATE REASONING","PRIVATE DRAFT","PRIVATE SUCCESS BODY","FINAL TRACE DRAFT","Child public stage"]) {
+    expect(io.text()).toContain("Recorded access failure");
+    for (const hidden of ["PRIVATE REASONING","PRIVATE DRAFT","FINAL TRACE DRAFT","Child public stage"]) {
       expect(io.text()).not.toContain(hidden);
     }
     const readSequences = calls.filter(call=>call.action==="block").map(call=>call.body_ref.first_seq);
-    for (const hiddenSequence of [3,6,7,8,11,13]) expect(readSequences).not.toContain(hiddenSequence);
+    for (const hiddenSequence of [3,8,11,13]) expect(readSequences).not.toContain(hiddenSequence);
+    expect(readSequences).toContain(7);
     expect(calls.slice(0,2).map(call=>call.action)).toEqual(["summary","index"]);
-    const tool=nodes(io.tree()).find(node=>node._eventHandlers?.onClick && nodeText(node).includes("read_file"));
-    expect(tool).toBeDefined();tool._eventHandlers.onClick({}); await until(() => io.text().includes("PRIVATE SUCCESS BODY"));
+    const tool=nodes(io.tree()).find(node=>node._eventHandlers?.onClick && nodeText(node).includes("ORIGINAL TOOL BODY"));
+    expect(tool).toBeDefined();tool._eventHandlers.onClick({targetIsText:true}); await until(() => io.text().includes("ORIGINAL TOOL BODY"));
     expect(io.text().match(/Historical public stage/g)).toHaveLength(1);
     expect(io.text().match(/Intermediate public explanation/g)).toHaveLength(1);
     expect(io.text()).not.toContain("PRIVATE REASONING");
     expect(io.text()).not.toContain("PRIVATE DRAFT");
-    io.rerender(draw()); await until(() => !io.text().includes("PRIVATE SUCCESS BODY") && !io.text().includes("EXACT PUBLIC TAIL"));
+    io.rerender(draw()); await until(() => !io.text().includes("ORIGINAL TOOL BODY") && !io.text().includes("EXACT PUBLIC TAIL"));
     expect(calls.filter(call=>call.action==="index")).toHaveLength(1);
     io.close(); io = mount(draw());
     await delay(30);expect(io.text()).not.toContain("EXACT PUBLIC TAIL");io.rerender(draw(true));

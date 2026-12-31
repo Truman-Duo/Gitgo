@@ -32,7 +32,8 @@ def test_index_compacts_only_adjacent_same_source_fragments_without_loading_bodi
         _append(storage, 5, "toolcall_start", tool_name="read_file", tool_call_id="read", accepted=False)
         _append(storage, 6, "reasoning_delta", delta="AFTER-TOOL")
         _append(storage, 7, "tool_result", tool_name="read_file", tool_call_id="read", is_error=True,
-                result_preview="FULL-TOOL-BODY-" * 1000, diff="LARGE-DIFF-" * 500, error="failed")
+                result_preview="FULL-TOOL-BODY-" * 1000, diff="LARGE-DIFF-" * 500, error="failed",
+                display_preview=[{"kind":"content","text":"DISPLAY-BODY"}])
         original = storage.read_trace_events("trace")
         page = storage.read_trace_index("trace")
         assert not page["has_more"]
@@ -40,7 +41,7 @@ def test_index_compacts_only_adjacent_same_source_fragments_without_loading_bodi
         assert page["events"][3]["accepted"] is False
         assert page["events"][-1]["is_error"] is True
         encoded = json.dumps(page)
-        for text in ("FIRST-PRIVATE", "SECOND-PRIVATE", "CHILD-PRIVATE", "FULL-TOOL-BODY", "LARGE-DIFF"):
+        for text in ("FIRST-PRIVATE", "SECOND-PRIVATE", "CHILD-PRIVATE", "FULL-TOOL-BODY", "DISPLAY-BODY", "LARGE-DIFF"):
             assert text not in encoded
         assert len(encoded) < 8000
         assert storage.read_trace_events("trace") == original
@@ -51,11 +52,11 @@ def test_tool_title_arguments_survive_index_without_reading_full_payload(tmp_pat
     with StorageRuntime(_workspace(tmp_path_factory), state_home=tmp_path_factory / "state") as storage:
         arguments={'path':'src/中文.ts','offset':10,'limit':20,'content':'BODY'*100000}
         stored=storage.append_trace_record('trace',{'seq':1,'event':'toolcall_done','process_id':'A',
-                'tool_name':'read_file','tool_call_id':'read','argument_preview':tool_argument_preview(arguments)},
+                'tool_name':'read_file','tool_call_id':'read','argument_preview':tool_argument_preview(arguments,'read_file')},
                 detail={'arguments':arguments})
         assert stored is not None
         entry=storage.read_trace_index('trace')['events'][0]
-        assert entry['argument_preview']=={'path':'src/中文.ts','offset':10,'limit':20}
+        assert entry['argument_preview']=={'version':1,'path':'src/中文.ts','offset':10,'limit':20}
         assert 'BODY' not in json.dumps(entry)
 
 
@@ -185,3 +186,20 @@ def test_summary_index_and_body_survive_the_actual_native_request_envelope(tmp_p
         assert request("mismatch", action="block", body_ref=changed)["error"]["code"] == "TRACE_BLOCK_REFERENCE_MISMATCH"
     finally:
         host.close()
+
+
+def test_large_terminal_index_retains_only_status_and_preserves_raw_body(tmp_path_factory):
+    with StorageRuntime(_workspace(tmp_path_factory), state_home=tmp_path_factory / "state") as storage:
+        payload = "PRIVATE-FINAL-BODY" * 300
+        for seq, status in enumerate(("completed", "failed", "awaiting_user", "cancelled", None, "x" * 3000), 1):
+            _append(storage, seq, "agent_complete", outcome={"status": status, "response": payload})
+        _append(storage, 7, "agent_complete", outcome={"status": "degraded", "response": "short"})
+        _append(storage, 8, "unrelated", outcome={"status": "failed", "response": payload})
+        page = storage.read_trace_index("trace")
+        assert "PRIVATE-FINAL-BODY" not in json.dumps(page)
+        events = page["events"]
+        for event, status in zip(events, ("completed", "failed", "awaiting_user", "cancelled")):
+            assert event["outcome"] == {"status": status}
+        assert [event["outcome"] for event in (events[4], events[5], events[7])] == [None, None, None]
+        assert events[6]["outcome"] == {"status": "degraded", "response": "short"}
+        assert payload in json.dumps(storage.read_trace_block("trace", events[0]["body_ref"]))

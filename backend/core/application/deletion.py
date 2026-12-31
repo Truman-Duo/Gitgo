@@ -17,7 +17,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from backend.core.config import ConfigManager
-from backend.core.storage import StorageRuntime, get_storage
+from backend.core.storage import StorageDatabaseError, StorageRuntime, get_storage, read_archived_processes
 from backend.core.storage.bindings import release_storage
 from backend.core.storage.paths import _default_state_home
 from .services import OperationError
@@ -108,12 +108,12 @@ class DeletionService:
         projects = [self._project(project)[1]] if project else list(cfg.projects)
         for p in projects:
             try:
-                rows = get_storage(p.workspace_path).read_project_b_processes().values()
-            except (OSError, RuntimeError, ValueError):
+                rows = read_archived_processes(p.workspace_path)
+            except (OSError, RuntimeError, ValueError, StorageDatabaseError):
                 continue
             result["processes"].extend(
                 {**item, "project": p.name}
-                for item in rows if bool(item.get("archived", False))
+                for item in rows
             )
         return result
 

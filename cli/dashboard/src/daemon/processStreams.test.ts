@@ -2,6 +2,66 @@ import { describe, expect, test } from "bun:test";
 import { getProcessStream, publishProcessStreamEvent } from "./processStreams.js";
 
 describe("process-scoped streams", () => {
+  test("shows the completed subprocess response while its saved conversation is still loading", () => {
+    const project = "outcome-gap", process_id = "worker";
+    const send = (e: Parameters<typeof publishProcessStreamEvent>[1]) => publishProcessStreamEvent(project, e, "test");
+    const response = "Example\n\n~~~text\nTASK_COMPLETE\n~~~\n\nCount: 3";
+    send({event:"tool_result",process_id,tool_call_id:"check",tool_name:"inspect_native",is_error:false,result_preview:"3 exports"});
+    send({event:"text_delta",process_id,visibility:"public",delta:response});
+    send({event:"text_delta",process_id,visibility:"public",delta:"\nTASK_COMPLETE"});
+    const before = getProcessStream(project,process_id)!;
+    expect(before.text).toBe(response+"\nTASK_COMPLETE");
+    send({event:"agent_terminal",process_id,status:"completed",outcome:{status:"completed",process_id,response}});
+    const after = getProcessStream(project,process_id)!;
+    expect(after.text).toBe(response);
+    expect(after.activity?.filter(item=>item.kind==="draft")).toEqual([
+      expect.objectContaining({text:response,visibility:"public",process_id}),
+    ]);
+    expect(after.tools).toHaveLength(1);
+    expect(after.notices.at(-1)?.label).toBe("Subprocess finished");
+    expect(before.text).toBe(response+"\nTASK_COMPLETE");
+  });
+
+  test("never publishes another actor's outcome, private text, or an unconfirmed edit to a draft", () => {
+    const project = "outcome-boundaries";
+    const examples = [
+      {status:"completed",process_id:"other",response:"Example"},
+      {status:"failed",response:"Example"},
+      {status:"completed",response:"not present in public text"},
+      {status:"completed",response:""},
+      {status:"completed",response:"Example",privateDraft:true},
+      {status:"completed",response:"Example",failed:true},
+    ];
+    examples.forEach((item,i) => {
+      const process_id = "worker-"+i, draft = "Example\nTASK_COMPLETE";
+      publishProcessStreamEvent(project,{event:"text_delta",process_id,delta:draft,visibility:item.privateDraft?"verbose":"public"},"test");
+      publishProcessStreamEvent(project,{event:"agent_terminal",process_id,status:item.failed?"failed":"completed",
+        outcome:{process_id,...item}},"test");
+      const row = getProcessStream(project,process_id)!;
+      expect(row.text).toBe(draft);
+      expect(row.activity?.find(entry=>entry.kind==="draft")).toMatchObject({text:draft});
+    });
+  });
+
+  test("separates a genuine call ID from a tool name on the restored index", () => {
+    const project="receipt-restore", process_id="worker";
+    const tool={process_id,tool_name:"read_file"};
+    const send=(e: Parameters<typeof publishProcessStreamEvent>[1])=>publishProcessStreamEvent(project,e,"test");
+    send({...tool,event:"toolcall_start",tool_call_id:"read_file",target:"first.txt"});
+    send({...tool,event:"toolcall_start",tool_call_id:"next",target:"second.txt"});
+    const second=getProcessStream(project,process_id)!.tools[1];
+    expect(second).toMatchObject({target:"second.txt",tool_call_id:"next"});
+    send({...tool,event:"tool_result",tool_call_id:"read_file",is_error:true,
+      receipt:{succeeded:false,execution_state:"not_started",tool_name:"read_file",error_code:"TOOL_PERMISSION_DENIED"}});
+    send({...tool,event:"toolcall_start"});
+    send({...tool,event:"tool_result",is_error:false,result_preview:"legacy"});
+    const tools=getProcessStream(project,process_id)!.tools;
+    expect(tools).toHaveLength(3);
+    expect(tools[0]).toMatchObject({target:"first.txt",approval:"denied"});
+    expect(tools[1]).toEqual(second);
+    expect(tools[1]?.approval).toBeUndefined();
+    expect(tools[2]?.result_text).toBe("legacy");
+  });
   test("keeps concurrent A and B text isolated", () => {
     const project = "stream-isolation-test";
     publishProcessStreamEvent(project, {

@@ -3,9 +3,11 @@ from __future__ import annotations
 
 from backend.core.prompt_templates import load_prompt, render_prompt
 import json
+import logging
 from .models import AgentProcess
 
 _BASE_CURRENT_TURN_ENVELOPE = load_prompt('runtime/current_turn')
+logger = logging.getLogger(__name__)
 
 
 def _build_current_turn_envelope(
@@ -144,6 +146,7 @@ def _build_current_turn_envelope(
         ) + sheet_tail + advancement_tail + maintenance_tail
     )
     from .provider_context import ContextSections
+    transient = []
     sections = {
         'runtime.instructions': _BASE_CURRENT_TURN_ENVELOPE.rstrip(),
         'runtime.snapshot_rules':render_prompt('runtime/capability_snapshot',
@@ -167,11 +170,40 @@ def _build_current_turn_envelope(
     # unchanged map fields; it does not summarize or drop task requirements.
     if current is not None:
         sections['runtime.maintenance'] = current
-    from .task_execution_policy import projection as execution_policy
-    if (policy := execution_policy(process)):
+    from .task_execution_policy import can_propose, projection as execution_policy
+    policy = execution_policy(process)
+    if policy:
         sections['runtime.task_execution_policy'] = policy
+    if "task_mechanism" in name_set and can_propose(process):
+        if "request_user_decision" not in name_set:
+            sections["runtime.capability"]["business_questions"] = (
+                "No business question tool here. Ask for missing facts in your reply. "
+                "Questions cannot set tool rules or grant permission."
+            )
+        # Keep current limits visible alongside the live capability list,
+        # including on answer turns with no contract-admission phase.
+        sections["runtime.capability"]["task_rules"] = {
+            "current": "see runtime.task_execution_policy" if policy else "no task rules set",
+            "scope": "Cannot guarantee every access path. 例如，要求从任何入口访问都先问，"
+                     "应回答「无法保证。规则只匹配指定工具和原样参数，换工具或换路径写法可能不命中。"
+                     "是否接受这个较窄范围？」先等用户答复，不提案、不访问。",
+            "change": "For a specific tool rule, submit task_mechanism(operation=propose_execution_policy) "
+                      "alone and await Apply. 只设条件或例外时，确认后简述范围即可，不试读。",
+        }
     if snapshot is not None and snapshot['sheets']:
         sections['runtime.workbench'] = sheet_tail
+    if 'experience_recall' in name_set:
+        recall_hint = load_prompt('tools/experience_recall').splitlines()[0]
+        sections['runtime.experience_recall'] = recall_hint
+        text += '\n\n' + recall_hint
+    if 'experience_nominate' in name_set:
+        nomination_guidance = load_prompt('knowledge/experience_nomination').strip()
+        sections['runtime.experience_nomination'] = nomination_guidance
+        text += '\n\n' + nomination_guidance
+    if name_set & {'experience_recall', 'experience_nominate'}:
+        index_topics = load_prompt('knowledge/experience_index_topics').strip()
+        sections['runtime.experience_index_topics'] = index_topics
+        text += '\n\n' + index_topics
     from .dialogue_context import dialogue_view, GUIDANCE, reply_guidance
     dialogue = dialogue_view(process)
     if dialogue:
@@ -181,4 +213,4 @@ def _build_current_turn_envelope(
         if instruction:
             sections['runtime.reply_guidance'] = instruction
             text += '\n' + instruction
-    return ContextSections(text, sections, scope=process.active_task_id or process.process_id)
+    return ContextSections(text, sections, scope=process.active_task_id or process.process_id, transient=transient)

@@ -2,23 +2,31 @@
 export type LessonProposalRef = {proposal_id: string; proposal_version: string; candidate_index: number;
   draft?: {trigger: string; rule: string; qualification: Record<string, string>}};
 import type { BackendClient } from "./client.js";
+import type { ExperienceBtwRef } from "./experiencePending.js";
 
 export const listProjects = (c: BackendClient) => c.callTool("project.list");
 // The Host's internal aggregation deadline remains 1s.  This outer allowance
 // also covers cold Python scheduling and IPC on a busy Windows machine; it is
 // not permission for any individual project to block the list.
-export const projectOverview = (c: BackendClient) => c.callTool("project.overview", {}, 10);
+export const projectOverview = (c: BackendClient, deferCold = false) =>
+  c.callTool("project.overview", deferCold ? {defer_cold_summaries:true} : {}, 10);
+export type CreatedProject = {ok: true; name: string; workspace: string};
 export const createProject = (c: BackendClient, p: {
   name: string;
   workspace_path: string;
   workspace_mode: "attach_existing" | "create_new";
   release_url?: string;
   llm_provider?: string;
-}) => c.callTool("project.create", p);
+}): Promise<CreatedProject> => c.callTool("project.create", p);
 export const publishGet = (c: BackendClient, project: string) => c.callTool("publish.get", {project});
 export const publishSet = (c: BackendClient, project: string, section: string, value: unknown, expectedValue?: unknown) =>
   c.callTool("publish.set", {project, section, value, ...(expectedValue !== undefined ? {expected_value: expectedValue} : {})});
 export const listArchivedProjects = (c: BackendClient) => c.callTool("project.list_archived");
+export const shareLesson = (c: BackendClient, project: string, lessonId: string, version: string,
+  draft: {trigger: string; rule: string; tech_stack: string}) =>
+  c.callTool("lesson.share", {project, lesson_id:lessonId, expected_version:version, ...draft});
+export const revokeSharedLesson = (c: BackendClient, project: string, lessonId: string) =>
+  c.callTool("lesson.share.revoke", {project, lesson_id:lessonId});
 export const enterProject = (c: BackendClient, name: string) => c.callTool("project.enter", {name});
 export const archiveProject = (c: BackendClient, name: string) => c.callTool("project.archive", { name });
 export const deleteProject = (c: BackendClient, name: string, mode: "soft" | "hard") => c.callTool("project.delete", { name, mode });
@@ -28,8 +36,6 @@ export const lessonList = (c: BackendClient, project: string) => c.callTool("les
 export const lessonSearch = (c: BackendClient, project: string, query: string) => c.callTool("lesson.search", { project, query });
 export const lessonVerify = (c: BackendClient, project: string, lessonId: string, expectedVersion: string) =>
   c.callTool("lesson.verify", { project, lesson_id: lessonId, expected_version: expectedVersion });
-export const lessonHarvestPreview = (c: BackendClient, project: string, observation: string) =>
-  c.callTool("lesson.harvest.preview", { project, observation });
 export const lessonHarvestResolve = (
   c: BackendClient, project: string, proposalId: string, action: "accept" | "discard", expectedVersion: string,
   candidateReviews?: any[],
@@ -55,12 +61,36 @@ export const customToolArchive = (c: BackendClient, project: string, name: strin
   c.callTool("runtime.tools.archive", { project, name });
 export const customToolRestore = (c: BackendClient, project: string, name: string) =>
   c.callTool("runtime.tools.restore", { project, name });
+// A slash command can follow a closed panel. Retain only the last displayed
+// revisions for each list and client. A confirmation carries its own row and
+// must never fall back to a later refresh.
+type LegacyKind = "formal" | "trial";
+type ReviewedRows = {project: string; revisions: Map<number, string>};
+const reviewed = new WeakMap<BackendClient, Partial<Record<LegacyKind, ReviewedRows>>>();
+export function rememberLegacyRows(c: BackendClient, project: string, kind: LegacyKind,
+    rows: {index:number; revision?:string}[]) {
+  const lists = reviewed.get(c) ?? {};
+  const revisions = new Map<number, string>();
+  for (const row of rows) if (typeof row.revision === "string") revisions.set(row.index, row.revision);
+  lists[kind] = {project, revisions};
+  reviewed.set(c, lists);
+}
+function legacyTarget(c: BackendClient, project: string, kind: LegacyKind, index: number, revision?: string) {
+  const list = reviewed.get(c)?.[kind];
+  const displayed = list?.project === project ? list.revisions.get(index) : undefined;
+  return {project, index, expected_revision: revision ?? displayed ?? ""};
+}
+
 export const trialList = (c: BackendClient, project: string) => c.callTool("trial.list", { project });
-export const trialTriage = (c: BackendClient, project: string, index: number, action: string) => c.callTool("trial.triage", { project, index, action });
+export const trialTriage = (c: BackendClient, project: string, index: number, action: string, revision?: string) =>
+  c.callTool("trial.triage", { ...legacyTarget(c, project, "trial", index, revision), action });
 export const formalList = (c: BackendClient, project: string) => c.callTool("formal.list", { project });
-export const formalEditMessage = (c: BackendClient, project: string, index: number, message: string) => c.callTool("formal.edit_message", { project, index, message });
-export const formalDelete = (c: BackendClient, project: string, index: number) => c.callTool("formal.delete", { project, index });
-export const formalDissolve = (c: BackendClient, project: string, index: number) => c.callTool("formal.dissolve", { project, index });
+export const formalEditMessage = (c: BackendClient, project: string, index: number, message: string) =>
+  c.callTool("formal.edit_message", { ...legacyTarget(c, project, "formal", index), message });
+export const formalDelete = (c: BackendClient, project: string, index: number, revision?: string) =>
+  c.callTool("formal.delete", legacyTarget(c, project, "formal", index, revision));
+export const formalDissolve = (c: BackendClient, project: string, index: number, revision?: string) =>
+  c.callTool("formal.dissolve", legacyTarget(c, project, "formal", index, revision));
 export const loopStatus = (c: BackendClient, project: string) => c.callTool("runtime.status", { project });
 export const taskMechanism = (c: BackendClient, project: string, processId: string, args: Record<string, unknown> = {}) =>
   c.callTool("runtime.mechanism", {project, process_id: processId, ...args});
@@ -87,11 +117,12 @@ export const btwAsk = (
   c: BackendClient, project: string, question: string,
   sidecarId = "", history: Array<{ role: "user" | "assistant"; content: string }> = [],
   processIds: string[] = [], onEvent?: (event: Record<string, any>) => void,
-  lessonProposal?: LessonProposalRef,
+  lessonProposal?: LessonProposalRef, experienceReview?: ExperienceBtwRef,
 ) => c.callTool("runtime.btw", {
   project, question, sidecar_id: sidecarId, history,
   process_ids: processIds, process_id: processIds[0] || "",
   ...(lessonProposal ? {lesson_proposal: lessonProposal} : {}),
+  ...(experienceReview ? {experience_review: experienceReview} : {}),
 }, 140, onEvent);
 export const cancelBtw = (
   c: BackendClient, project: string, sidecarId: string,
@@ -142,17 +173,29 @@ export const llmModels = (c: BackendClient, draft: Record<string, unknown>, requ
 export const llmProbe = (c: BackendClient, draft: Record<string, unknown>, requestId: string) => c.callTool("provider.probe", {draft, request_id: requestId}, 65);
 export const llmConnection = (c: BackendClient, draft: Record<string, unknown>, requestId: string) => c.callTool("provider.connection", {draft, request_id: requestId}, 40);
 export const llmCancel = (c: BackendClient, requestId: string) => c.callTool("provider.cancel", {request_id: requestId});
-export const llmModelOptions = (c: BackendClient) => c.callTool("provider.model.options");
-export type EffortOptions = {
-  provider_id: string;
+export type ModelEffort = {
   model_id: string;
-  revision: string;
   levels: string[];
   state: string;
   effort: string;
   default_effort?: string;
   effective_effort?: string;
 };
+export type EffortOptions = ModelEffort & {provider_id: string; revision: string};
+export type RouteProvider = {
+  provider_id: string;
+  provider_name: string;
+  model_id: string;
+  revision: string;
+  models: ModelEffort[];
+};
+export type RouteOptions = {active_provider: string; providers: RouteProvider[]};
+export const llmModelOptions = (c: BackendClient): Promise<Omit<RouteProvider, "models"> & {models: {model_id: string}[]}> =>
+  c.callTool("provider.model.options");
+export const llmRouteOptions = (c: BackendClient): Promise<RouteOptions> => c.callTool("provider.route.options");
+export const llmRouteSelect = (c: BackendClient, p: {
+  provider_id: string; model_id: string; expected_revision: string; expected_active_provider: string; effort?: string;
+}): Promise<{effective_from: "next_task" | "next_model_request"}> => c.callTool("provider.route.select", p);
 export const llmEffortOptions = (c: BackendClient): Promise<EffortOptions> => c.callTool("provider.effort.options");
 export const llmEffortSelect = (c: BackendClient, providerId:string, modelId:string, effort:string, revision:string) => c.callTool("provider.effort.select", {provider_id:providerId,model_id:modelId,effort,expected_revision:revision});
 export const llmModelSelect = (c: BackendClient, providerId:string, modelId:string, revision:string) => c.callTool("provider.model.select", {provider_id:providerId,model_id:modelId,expected_revision:revision});

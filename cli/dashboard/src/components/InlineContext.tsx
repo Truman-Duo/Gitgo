@@ -1,82 +1,50 @@
+import React, {memo, useEffect, useRef, useState} from "react";
+import {Box, ScrollBox, Text, type ScrollBoxHandle} from "@anthropic/ink";
+import {useManagedInput, useScrollInput} from "../input/runtime.js";
+import {matchChord} from "../input/bindings.js";
+import type {BackendClient} from "../backend/client.js";
+import {contractShow} from "../backend/tools.js";
+import {ContractTab} from "./ContractTab.js";
+import {usePanelSize} from "../theme/index.js";
+import {useCopy} from "../ui/PageFrame.js";
 import {useLocalHelpCommand} from "../hooks/useLocalHelpCommand.js";
-// src/components/InlineContext.tsx — v4 blueprint inline-context: tabbed Contract/Lessons/Events
-// Opened via /context command, replaces screen content, Esc to dismiss
-import React, { memo, useState, useEffect } from "react";
-import { Box, Text } from "@anthropic/ink";
-import { useManagedInput as useInput } from "../input/runtime.js";
-import type { BackendClient } from "../backend/client.js";
-import { contractShow, lessonList, historyList } from "../backend/tools.js";
-import { ContractTab } from "./ContractTab.js";
-import { LessonsTab } from "./LessonsTab.js";
-import { EventsTab } from "./EventsTab.js";
-import type { ToolEvent } from "../hooks/useLoopData.js";
-import { resolveInlineContextKey } from "../input/overlays/inlineContext.js";
-import { usePanelSize } from "../theme/index.js";
-import { HorizontalHeaderStrip } from "./HorizontalHeaderStrip.js";
 
-type Props = {
-  project: string;
-  client: BackendClient;
-  cols: number;
-  toolEvents: ToolEvent[];
-  initialTab?: number;
-  onDismiss: () => void;
-};
+type Props = {project:string; client:BackendClient; interactive:boolean; onDismiss:()=>void};
 
-const TABS = ["Contract", "Lessons", "Events"] as const;
+/** The same project document is read in preview, menu and direct command. */
+export const InlineContext = memo(function InlineContext({project,client,interactive,onDismiss}:Props) {
+  const t=useCopy();
+  const {w}=usePanelSize({minWidth:20,widthOffset:4});
+  const [page,setPage]=useState<{data?:any;code?:string}>();
+  const scroll=useRef<ScrollBoxHandle>(null);
+  useEffect(()=>{
+    let live=true;
+    scroll.current?.scrollTo(0);
+    setPage(undefined);
+    void contractShow(client,project).then((data:any)=>{
+      if(live)setPage(data?.error ? {code:data.error} : {data});
+    }).catch(reason=>{if(live)setPage({code:reason?.code});});
+    return ()=>{live=false;};
+  },[client,project]);
 
-export const InlineContext = memo(function InlineContext({
-  project, client, cols, toolEvents, initialTab = 0, onDismiss,
-}: Props) {
-  const [activeTab, setActiveTab] = useState(initialTab);
-  const [contract, setContract] = useState<any>(null);
-  const [lessons, setLessons] = useState<any>(null);
-  const [events, setEvents] = useState<any[]>([]);
+  const help=useLocalHelpCommand("contract",undefined,interactive);
+  useScrollInput(scroll,interactive&&!help.active);
+  useManagedInput((input,key)=>{
+    if(help.handle(input,key))return;
+    if(matchChord("escape",input,key))onDismiss();
+    else if(matchChord("up",input,key))scroll.current?.scrollBy(-1);
+    else if(matchChord("down",input,key))scroll.current?.scrollBy(1);
+    else return false;
+  },{isActive:interactive});
 
-  // Lazy load on tab switch
-  useEffect(() => {
-    if (activeTab === 0 && !contract) {
-      contractShow(client, project)
-        .then(setContract).catch((error) => setContract({error:String(error)}));
-    } else if (activeTab === 1 && !lessons) {
-      lessonList(client, project)
-        .then(setLessons).catch((error) => setLessons({error:String(error)}));
-    } else if (activeTab === 2 && events.length === 0) {
-      historyList(client, project)
-        .then((h: any) => setEvents(Array.isArray(h) ? h : h?.entries || [])).catch(() => {});
-    }
-  }, [activeTab, project, client, contract, lessons, events.length]);
-
-  const menuHelp=useLocalHelpCommand("context",undefined,true);
-  useInput((input: string, key: any) => {
-    if(menuHelp.handle(input,key))return;
-    for (const a of resolveInlineContextKey(input, key)) {
-      if (a.type === "dismiss") {
-        onDismiss();
-      } else if (a.type === "move") {
-        setActiveTab((t) => Math.max(0, Math.min(2, t + a.delta)));
-      }
-    }
-  });
-
-  const { w } = usePanelSize({ minWidth: 40, widthOffset: 4 });
-
-  return (
-    <Box flexDirection="column" paddingLeft={1} paddingRight={1} flexGrow={1}>
-      {/* Header */}
-      <HorizontalHeaderStrip
-        items={TABS.map(label => ({id: label, label}))}
-        selected={activeTab}
-        width={w}
-      />
-      <Text dimColor>{project}</Text>
-
-      {/* Content */}
-      <Box flexDirection="column" flexGrow={1}>
-        {activeTab === 0 && <ContractTab contract={contract} width={w} />}
-        {activeTab === 1 && <LessonsTab lessons={lessons} width={w} />}
-        {activeTab === 2 && <EventsTab events={events} toolEvents={toolEvents} width={w} />}
-      </Box>
-    </Box>
-  );
+  return <Box flexDirection="column" paddingX={1} flexGrow={1} flexBasis={0} minHeight={0}>
+    <Box flexShrink={0}><Text dimColor wrap="truncate-end">{project}</Text></Box>
+    <ScrollBox ref={scroll} flexDirection="column" flexGrow={1} flexBasis={0} minHeight={0}>
+      {!page ? <Text dimColor>{t({en:"Reading…",zh:"正在读取…"})}</Text>
+        :!page.data ? <Text dimColor>{page.code==="CONTRACT_STATE_UNAVAILABLE"
+          ? t({en:"Unable to read the project contract. Check access and the format of contract.yaml.",zh:"无法读取项目契约，请检查 contract.yaml 的访问权限和格式。"})
+          : t({en:"Unable to read the project contract. Reopen Contract to retry.",zh:"无法读取项目契约，请重新进入契约页重试。"})}</Text>
+        :<ContractTab contract={page.data} width={w}/>}
+    </ScrollBox>
+  </Box>;
 });

@@ -33,7 +33,21 @@ function mount({events = [event(1)], stats = false, language = "en", read = asyn
     calls.push({name, args});
     if (name === "runtime.usage") return {tasks: [{task_id: "turn", status: "completed", provider_calls: events.length, tool_calls: 0}], page: {}};
     if (name === "runtime.trace" && args.action === "read") return {events, has_more: false};
-    if (name === "runtime.trace" && args.action === "detail") return {detail: await read(args.ref)};
+    if (name === "runtime.trace" && args.action === "detail") {
+      const saved = await read(args.ref);
+      if (!saved.input_provenance) throw Object.assign(new Error("missing"),{code:"TRACE_INPUT_SNAPSHOT_UNAVAILABLE"});
+      if (args.view==="input_sources") return {detail:{representation:"canonical_provider_input_sources",
+        input_provenance:saved.input_provenance,has_tools:Boolean(saved.tools?.length || saved.tools_reused)}};
+      if (args.view==="input_source" || args.view==="input_tools") {
+        const tools=args.view==="input_tools";
+        const {message_index}=saved.input_provenance.sources[args.source_index] || {};
+        const value=tools ? JSON.stringify(saved.tools,null,2) : saved.messages[message_index].content;
+        const chars=Array.from(value), end=Math.min(chars.length,args.offset+8192);
+        return {detail:{representation:tools?"canonical_provider_tools_page":"canonical_provider_input_source_page",
+          offset:args.offset,source_index:args.source_index,total_chars:chars.length,next_offset:end,has_more:end<chars.length,
+          text:chars.slice(args.offset,end).join(""),before:chars.slice(Math.max(0,args.offset-64),args.offset).join(""),after:chars.slice(end,end+64).join("")}};
+      }
+    }
     throw Error("No current config/file reads are permitted: " + name);
   }};
   const view = () => <LanguageContext.Provider value={language}><InputProvider><Box width={stdout.columns} height={stdout.rows} flexDirection="column">
@@ -53,14 +67,63 @@ for (const language of ["en", "zh"] as const) test(`saved request values and sou
   const io = mount({language});
   try {
     await wait(); expect(io.calls).toHaveLength(0); await io.send("\r");
-    expect(io.calls).toEqual([{name: "runtime.trace", args: {project: "test", action: "detail", ref: "saved-1"}}]);
+    expect(io.calls).toEqual([{name: "runtime.trace", args: {project: "test", action: "detail", ref: "saved-1",view:"input_sources"}}]);
     const text = io.text(); expect(text).toContain("fixed-model"); expect(text).toContain("medium"); expect(text).toContain("512000");
     expect(text).toContain(language === "zh" ? "服务端是否接受仍未确认" : "server acceptance is unconfirmed");
     expect(text).not.toContain("Rules from the old request");
     await io.send("\r"); expect(io.text()).toContain("old-version"); expect(io.text()).toContain("Rules from the old request");
     expect(io.text()).toContain(language === "zh" ? "版本: 未记录" : "Version: Not recorded");
     await io.send("\x1b"); await io.send("\x1b"); expect(io.text()).toContain(language === "zh" ? "已记录的模型输入" : "Recorded model inputs");
-    expect(io.calls).toHaveLength(1);
+    expect(io.calls.map(c=>c.args.view)).toEqual(["input_sources","input_source"]);
+  } finally {io.close();}
+});
+
+test("the synchronous fallback opens the original reused tool schema only on request",async()=>{
+  const io=mount({read:async()=>({...snapshot(),tools:[{name:"frozen_tool"}],tools_reused:true})});
+  try {
+    await wait(); await io.send("\r");
+    expect(io.text()).toContain("Tool declarations");
+    expect(io.text()).not.toContain("frozen_tool");
+    await io.send("\x1b[B"); await io.send("\x1b[B"); await io.send("\r");
+    expect(io.text()).toContain("frozen_tool");
+    expect(io.calls.map(c=>c.args.view)).toEqual(["input_sources","input_tools"]);
+  } finally {io.close();}
+});
+
+test("one request opens its dispatch snapshot directly without exposing internal process IDs", async () => {
+  const id = "11223344-5555-4444-abcd-123456789012";
+  const prepare: TraceRecord = {...event(1), process_id: id};
+  delete prepare.request_parameters;
+  const io = mount({events: [prepare, {...event(2), process_id: id, event: "provider_request_parameters"}]});
+  try {
+    await wait();
+    expect(io.text()).not.toContain(id);
+    expect(io.text()).not.toContain("Model unknown");
+    expect(io.text().match(/fixed-model/g)).toHaveLength(1);
+    await io.send("\r");
+    expect(io.calls.map(c => c.args.ref)).toEqual(["saved-2"]);
+    expect(io.text()).not.toContain(id);
+  } finally {io.close();}
+});
+
+test("different processes, retries and unmatched dispatch rows stay distinct", async () => {
+  const start: TraceRecord = {...event(1), model: "early"};
+  delete start.request_parameters;
+  const io = mount({events: [
+    start, {...start, seq: 2, process_id: "side", model: "side-model"},
+    {...event(3), event: "provider_request_parameters"},
+    {...start, seq: 4, model: "retry"},
+    {...event(5), event: "provider_request_parameters", model: "new-model"},
+    {...start, seq: 6, model: "no-response"}, {...event(7), event: "provider_usage"},
+    {...event(8), event: "provider_request_parameters"}
+  ]});
+  try {
+    await wait();
+    expect(io.text()).not.toContain("early");
+    for (const name of ["side-model", "retry", "no-response"]) expect(io.text()).toContain(name);
+    expect(io.text().match(/fixed-model/g)).toHaveLength(3);
+    await io.send("\r");
+    expect(io.calls[0]?.args.ref).toBe("saved-3");
   } finally {io.close();}
 });
 
@@ -81,7 +144,7 @@ test("leaving a pending detail prevents its late snapshot from replacing another
     await wait(); await io.send("\r"); await io.send("\x1b"); await io.send("\x1b[B"); await io.send("\r");
     complete(snapshot("Stale first request")); await wait(); await io.send("\r");
     expect(io.text()).toContain("Second request content"); expect(io.text()).not.toContain("Stale first request");
-    expect(io.calls.map(call => call.args.ref)).toEqual(["saved-1", "saved-2"]);
+    expect(io.calls.map(call => call.args.ref)).toEqual(["saved-1", "saved-2", "saved-2"]);
   } finally {io.close();}
 });
 
@@ -91,7 +154,7 @@ test("large saved source text uses bounded chunks and remains readable after res
     await wait(); await io.send("\r"); await io.send("\r"); expect(io.text()).toContain("FIRST"); expect(io.text()).not.toContain("SECOND");
     await io.send("\x1b[C"); expect(io.text()).toContain("SECOND"); expect(io.text()).not.toContain("FIRST");
     await io.resize(38, 14); await io.send("\x1b"); await io.resize(110, 32);
-    expect(io.calls).toHaveLength(1); expect(io.text()).toContain("Project rules");
+    expect(io.calls.map(c=>c.args.offset)).toEqual([undefined,0,8192,12000]); expect(io.text()).toContain("Project rules");
   } finally {io.close();}
 });
 

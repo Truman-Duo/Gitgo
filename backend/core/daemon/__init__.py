@@ -10,8 +10,6 @@ The main loop owns the SyncSession and dispatches events to step methods.
 
 from __future__ import annotations
 
-from backend.core.loop.execution_contract import NATIVE_PROCESS, data_broker
-
 import atexit
 import os
 import queue
@@ -19,51 +17,14 @@ import signal
 import sys
 import threading
 import time
-import uuid
 from contextlib import ExitStack, nullcontext
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from backend.core.config import Config, ProjectConfig
-from backend.core.prompt_templates import load_prompt
-from backend.core.sync_session import SyncSession, SessionStage
-from backend.core.daemon.watcher import WorkspaceWatcher
-from backend.core.daemon.poller import TrialPoller
-from backend.core.daemon.commands import CommandReader
-from backend.core.daemon.emit import _emit, _emit_v2, _flush_emit_buffer
-from backend.core.daemon.pidfile import _pid_file_path, _acquire_pid_file, _release_pid_file
-from backend.core.daemon.persist import _scan_incomplete_sessions
-from backend.core.daemon.cleanup import _cleanup_resources
-from backend.core.daemon.executors import (
-    _exec_scan, _exec_status, _exec_formalize,
-    _exec_recall_grep, _exec_recall_semantic, _exec_recall_rag,
-    _exec_assemble_context, _exec_assemble_return_context,
-    _exec_decompose_task,
-)
-from backend.core.daemon.dispatch import _handle_command
-
-
-# ── Policy Engine ─────────────────────────────────────────
-
-from backend.core.policy import PolicyEngine, build_policy_message
-from backend.core.loop.manager import AgentProcessManager
-from backend.core.loop.agent_tool import AgentTool, ToolEffect, CancellationMode
-from backend.core.loop.tool_wrappers import (
-    contract_detect_drift,
-    contract_get_impact,
-    contract_get_changed_symbols,
-    lesson_search,
-    lesson_discard,
-    lesson_verify,
-    lesson_harvest,
-    lesson_promote,
-    lesson_list,
-    privacy_scan,
-)
-from backend.core.dispatch import ToolDispatcher
-from backend.core.tools.catalog import build_workspace_tools
-from backend.core.storage import StorageRuntime, assess_repository_scope
+if TYPE_CHECKING:
+    from backend.core.config import Config, ProjectConfig
 
 
 def _is_traced_runtime_event(event: dict) -> bool:
@@ -75,21 +36,6 @@ def _is_traced_runtime_event(event: dict) -> bool:
         and isinstance(event.get("seq"), int)
         and isinstance(event.get("schema_version"), int)
     )
-
-
-def _background_llm_provider(daemon_ctx: dict):
-    """Return the provider shared by foreground and event-driven work.
-
-    A project daemon may observe a workspace change before its first chat turn,
-    or while a different Native Host instance owns the foreground request.
-    Requiring ``llm_configure``/task admission to have populated the in-memory
-    slot makes automatic knowledge harvest silently dependent on that ordering.
-    Resolve the encrypted active provider lazily at the safe event boundary and
-    cache only the runtime client. Saved route changes are resolved at this
-    boundary without retiring the daemon or rebuilding its project state.
-    """
-    from backend.core.daemon.policy_helpers import _refresh_runtime_llm
-    return _refresh_runtime_llm(daemon_ctx, str(daemon_ctx.get('workspace_path') or '.'))
 
 
 def _publish_governance_snapshot(
@@ -129,167 +75,6 @@ def _publish_governance_snapshot(
     return fresh
 
 
-def _start_queued_knowledge_harvest(daemon_ctx, *, event_queue, workspace_path, project_name,
-                                     provider_factory=_background_llm_provider) -> bool:
-    """Closed-task facts are already durable; no parallel scheduler ledger."""
-    if daemon_ctx.get("knowledge_harvest_inflight"):
-        return False
-    from backend.core.history import HistoryManager
-    from backend.core.knowledge.harvest import get_unprocessed_signals
-    with HistoryManager.workspace_scope(workspace_path):
-        closed = [item for item in get_unprocessed_signals(project_name)
-                  if item.get("signal_type") == "task_closed"
-                  and not item.get("harvest_retry_count") and item.get("task_id")]
-    if not closed:
-        return False
-    provider = provider_factory(daemon_ctx)
-    return _start_background_harvest(daemon_ctx, event_queue=event_queue, provider=provider,
-        workspace_path=workspace_path, project_name=project_name, signal_type="task_closed",
-        task_id=str(closed[0]["task_id"]))
-
-
-def _observe_task_closure(event, process, *, workspace_path, project_name) -> bool:
-    """One completed user request is a sampling boundary, not a knowledge verdict."""
-    if process is None or process.parent_id or process.cancel_requested:
-        return False
-    status = str((event.get("outcome") or {}).get("status") or "")
-    if status not in {"completed", "failed"}:
-        return False
-    task_id = str(event.get("task_id") or "")
-    if not task_id or task_id != process.active_task_id:
-        return False
-    from backend.core.history import HistoryManager
-    from backend.core.knowledge.harvest import get_unprocessed_signals, capture_signal
-    with HistoryManager.workspace_scope(workspace_path):
-        observations = [item for item in get_unprocessed_signals(project_name)
-                        if item.get("task_id") == task_id
-                        and item.get("signal_type") in {"execution_failure", "execution_followup", "completion_recovery", "workbench_material"}]
-        if not observations:
-            return False  # greetings and ordinary successful answers cost no harvest call
-        context, version = process.read_context_snapshot()
-        from backend.core.knowledge.evidence_context import task_context_snapshot
-        capture_signal("task_closed", {"task_id": task_id, "outcome_status": status,
-            "task_request": process.task_description[:2000],
-            "task_context": task_context_snapshot(context)},
-            project_name, source_event_id=f"{task_id}:{process.process_id}:{version}:{process.steps_used}")
-    return True
-
-
-def _start_background_harvest(
-    daemon_ctx: dict,
-    *,
-    event_queue,
-    provider,
-    workspace_path: str,
-    project_name: str,
-    signal_type: str,
-    thread_factory=threading.Thread,
-    task_id: str = "",
-) -> bool:
-    """Lease and execute one harvest without blocking the daemon command loop.
-
-    SQLite owns the durable lease and retry state. The worker performs only the
-    slow provider call and persistence; it returns a small event so the daemon
-    main loop remains the sole owner of process/governance projection updates
-    and user-visible emissions.
-    """
-    if daemon_ctx.get("knowledge_harvest_inflight"):
-        return False
-
-    from backend.core.knowledge.harvest import (
-        complete_harvest, fail_harvest, harvest_llm_summary,
-        lease_harvest_signals, lease_harvest_signal_ids, get_unprocessed_signals,
-        mark_harvest_triggered, stage_harvest_proposal,
-    )
-
-    from backend.core.history import HistoryManager
-    with HistoryManager.workspace_scope(workspace_path):
-        if task_id:
-            available = [item for item in get_unprocessed_signals(project_name)
-                         if item.get("task_id") == task_id]
-            # Include the actual closure in the bounded evidence batch.
-            closures = [item for item in available if item.get("signal_type") == "task_closed"]
-            rest = [item for item in available if item.get("signal_type") != "task_closed"]
-            selected = rest[-29:] + closures[-1:]
-            batch = lease_harvest_signal_ids(project_name, [item["signal_id"] for item in selected])
-        else:
-            batch = lease_harvest_signals(project_name)
-    if not batch:
-        return False
-
-    harvest_id = "harvest_" + uuid.uuid4().hex
-    daemon_ctx["knowledge_harvest_inflight"] = harvest_id
-    mark_harvest_triggered(project_name)
-
-    def _worker() -> None:
-        with HistoryManager.workspace_scope(workspace_path):
-            _run_worker()
-
-    def _run_worker() -> None:
-        signal_ids = [item["signal_id"] for item in batch]
-        event = {
-            "event": "knowledge_harvest_result",
-            "harvest_id": harvest_id,
-            "time": datetime.now(timezone.utc).isoformat(),
-            "signal_type": signal_type,
-            "summary": {},
-        }
-        try:
-            lessons = harvest_llm_summary(
-                batch,
-                provider,
-                workspace_path,
-                project_name,
-                raise_on_error=True,
-                summary_report=event["summary"],
-                on_provider_notice=lambda notice: event_queue.put({
-                    **notice, "harvest_id": harvest_id, "origin": "background_harvest",
-                    "time": datetime.now(timezone.utc).isoformat(),
-                }),
-            )
-            if lessons:
-                proposal = stage_harvest_proposal(project_name, signal_ids, lessons,
-                                                  summary_report=event["summary"])
-                event.update(status="awaiting_confirmation", count=len(lessons), proposal=proposal)
-            else:
-                complete_harvest(project_name, signal_ids, [], summary_report=event["summary"])
-                event.update(status="no_knowledge", count=0)
-        except Exception as exc:
-            fail_harvest(project_name, signal_ids, str(exc), summary_report=event["summary"])
-            event.update({
-                "status": "failed",
-                "reason": "harvest_failed",
-                "error": str(exc),
-                "retryable": True,
-            })
-        finally:
-            event_queue.put(event)
-
-    try:
-        worker = thread_factory(
-            target=_worker,
-            name=f"gitgo-harvest-{project_name}",
-            daemon=True,
-        )
-        worker.start()
-    except Exception as exc:
-        daemon_ctx.pop("knowledge_harvest_inflight", None)
-        signal_ids = [item["signal_id"] for item in batch]
-        fail_harvest(project_name, signal_ids, str(exc))
-        event_queue.put({
-            "event": "knowledge_harvest_result",
-            "harvest_id": harvest_id,
-            "time": datetime.now(timezone.utc).isoformat(),
-            "signal_type": signal_type,
-            "status": "failed",
-            "reason": "worker_start_failed",
-            "error": str(exc),
-            "retryable": True,
-        })
-        return False
-    return True
-
-
 def _start_usability_collector(storage, event_queue):
     """Optional measurement initialization must never prevent task admission."""
     try:
@@ -318,6 +103,7 @@ def run_daemon(
             try:
                 snapshot_commit = project_scope.enter_context(bind_project(project))
             except (OSError, ValueError) as exc:
+                from backend.core.daemon.emit import _emit_v2
                 _emit_v2({
                     "event": "worktree_unavailable",
                     "severity": "warning",
@@ -334,6 +120,42 @@ def _run_daemon(
 
     Outputs line-delimited JSON events to stdout.
     """
+    # Importing daemon.client in the Host must not initialize the project runtime.
+    from backend.core.loop.execution_contract import NATIVE_PROCESS, data_broker
+    from backend.core.prompt_templates import load_prompt
+    from backend.core.sync_session import SyncSession, SessionStage
+    from backend.core.daemon.watcher import WorkspaceWatcher
+    from backend.core.daemon.poller import TrialPoller
+    from backend.core.daemon.commands import CommandReader
+    from backend.core.daemon.emit import _emit, _emit_v2, _flush_emit_buffer
+    from backend.core.daemon.pidfile import _acquire_pid_file, _release_pid_file
+    from backend.core.daemon.persist import _scan_incomplete_sessions
+    from backend.core.daemon.cleanup import _cleanup_resources
+    from backend.core.daemon.executors import (
+        _exec_scan, _exec_status, _exec_formalize,
+        _exec_recall_grep, _exec_recall_semantic, _exec_recall_rag,
+        _exec_assemble_context, _exec_assemble_return_context,
+        _exec_decompose_task,
+    )
+    from backend.core.daemon.dispatch import _handle_command
+    from backend.core.policy import PolicyEngine, build_policy_message
+    from backend.core.loop.manager import AgentProcessManager
+    from backend.core.loop.agent_tool import AgentTool, ToolEffect, CancellationMode
+    from backend.core.loop.tool_wrappers import (
+        contract_detect_drift,
+        contract_get_impact,
+        contract_get_changed_symbols,
+        lesson_search,
+        lesson_discard,
+        lesson_verify,
+        lesson_promote,
+        lesson_list,
+        privacy_scan,
+    )
+    from backend.core.dispatch import ToolDispatcher
+    from backend.core.tools.catalog import build_workspace_tools
+    from backend.core.storage import StorageRuntime, assess_repository_scope
+
     if not _acquire_pid_file(project):
         _emit({"event": "error", "message": "Daemon already running for this project"})
         sys.exit(1)
@@ -509,7 +331,7 @@ def _run_daemon(
         "recall_grep": AgentTool(
             execution_contract=data_broker("host.daemon.recall_grep"),
             name="recall_grep",
-            description="全文搜索知识库中的历史教训（lessons），按关键词匹配。用于查找相似问题的处理经验。",
+            description=load_prompt("tools/recall_grep"),
             parameters={"type": "object", "properties": {"query": {"type": "string", "description": "搜索关键词"}, "top_k": {"type": "integer"}, "agent_context": {"type": "string"}}, "required": ["query"]},
             execute=partial(_exec_recall_grep, daemon_ctx, session, project),
             read_only=True,
@@ -517,7 +339,7 @@ def _run_daemon(
         "recall_semantic": AgentTool(
             execution_contract=data_broker("host.daemon.recall_semantic"),
             name="recall_semantic",
-            description="语义搜索知识库中的历史教训，按向量相似度匹配。",
+            description=load_prompt("tools/recall_semantic"),
             parameters={"type": "object", "properties": {"query": {"type": "string"}, "top_k": {"type": "integer"}, "agent_context": {"type": "string"}}, "required": ["query"]},
             execute=partial(_exec_recall_semantic, daemon_ctx, session, project),
             read_only=True,
@@ -525,7 +347,7 @@ def _run_daemon(
         "recall_rag": AgentTool(
             execution_contract=data_broker("host.daemon.recall_rag"),
             name="recall_rag",
-            description="RAG（检索增强生成）搜索知识库。",
+            description=load_prompt("tools/recall_rag"),
             parameters={"type": "object", "properties": {"query": {"type": "string"}, "agent_context": {"type": "string"}}, "required": ["query"]},
             execute=partial(_exec_recall_rag, daemon_ctx, session, project),
             read_only=True,
@@ -584,10 +406,9 @@ def _run_daemon(
 
     workspace_bound_existing = {
         "contract_detect_drift", "contract_get_impact", "contract_get_changed_symbols",
-        "lesson_harvest", "privacy_scan", "memory_snapshot", "memory_restore", "run_test",
+        "privacy_scan", "memory_snapshot", "memory_restore", "run_test",
     }
 
-    from backend.core.tools.knowledge_service import build_lesson_harvest_tool
     from backend.core.tools.memory_service import build_memory_tools
     from backend.core.tools.contract_service import build_contract_tools
 
@@ -597,7 +418,7 @@ def _run_daemon(
         "lesson_search": AgentTool(
             execution_contract=data_broker("knowledge.lesson_search"),
             name="lesson_search",
-            description="在知识库中搜索历史经验教训（lessons）。同时搜索抽象层和实例层。用于查找相似问题的处理经验、避免重复错误。",
+            description=load_prompt("tools/lesson_search"),
             parameters={
                 "type": "object",
                 "properties": {
@@ -645,7 +466,6 @@ def _run_daemon(
             read_only=False,
             resources=["filesystem:*"],
         ),
-        "lesson_harvest": build_lesson_harvest_tool(session.workspace_path, project.name),
         **build_memory_tools(session),
         "lesson_promote": AgentTool(
             execution_contract=data_broker("knowledge.lesson_promote"),
@@ -668,7 +488,7 @@ def _run_daemon(
         "lesson_list": AgentTool(
             execution_contract=data_broker("knowledge.lesson_list"),
             name="lesson_list",
-            description="列出所有经验教训（抽象层 + 实例层 + 待确认）。用于查看知识库全貌、盘点现有 lessons。",
+            description=load_prompt("tools/lesson_list"),
             parameters={
                 "type": "object",
                 "properties": {
@@ -808,36 +628,6 @@ def _run_daemon(
             # Reap orphaned agent processes each cycle
             apm.reap()
 
-            # ── v0.35: Pending Digest 定时检查（独立于 harvest 事件）──
-            now_ts = time.time()
-            last_digest = getattr(run_daemon, '_last_pending_digest', 0.0)
-            if now_ts - last_digest >= 3600:  # 每小时
-                run_daemon._last_pending_digest = now_ts
-                try:
-                    from backend.core.knowledge.lesson import LessonManager as _LM
-                    from backend.core.knowledge.harvest import (
-                        auto_discard_invalid, auto_verify_high_confidence,
-                    )
-                    ws = Path(session.workspace_path)
-                    pending_n = _LM.pending_count(ws, project.name)
-                    if pending_n >= 50:
-                        n = auto_discard_invalid(ws, project.name)
-                        if n:
-                            _emit({"event": "lessons_discarded",
-                                   "count": n, "reason": "auto_invalid"})
-                    if pending_n >= 100:
-                        n = auto_verify_high_confidence(ws, project.name)
-                        if n:
-                            _emit({"event": "lessons_verified",
-                                   "count": n, "reason": "auto_verify"})
-                    if pending_n >= 200:
-                        _emit_v2({"event": "pending_overflow",
-                               "count": pending_n,
-                               "message": "Pending 已满，阻塞新 harvest。请 verify 或 discard。"},
-                              priority="immediate")
-                except Exception:
-                    pass
-
             if event_type == "workspace_dirty":
                 # ── Debounce ──
                 now = time.time()
@@ -947,69 +737,6 @@ def _run_daemon(
                             "sources": list(set(s.source for s in signals)),
                         }, priority="immediate")
 
-                    # ── v0.35: Harvest 信号捕获 ──
-                    from backend.core.knowledge.harvest import (
-                        capture_signal, should_trigger_harvest,
-                    )
-
-                    # 捕获 lesson trigger 信号
-                    for index, lt in enumerate(results.get("lesson_triggers", [])):
-                        capture_signal("lesson_trigger", {
-                            "trigger": lt.get("file", ""),
-                            "rule": lt.get("rule", ""),
-                            "severity": lt.get("severity", "medium"),
-                            "detail": lt,
-                        }, project.name, source_event_id=(
-                            f"{session._correlation_id}:lesson_trigger:{index}:"
-                            f"{lt.get('file', '')}:{lt.get('rule', '')}"
-                        ))
-
-                    # 捕获 contract drift 信号
-                    for index, drift in enumerate(results.get("contract_drift", [])):
-                        capture_signal("contract_drift", {
-                            "trigger": drift.get("file", ""),
-                            "rule": drift.get("rule", "contract drift"),
-                            "detail": drift,
-                        }, project.name, source_event_id=(
-                            f"{session._correlation_id}:contract_drift:{index}:"
-                            f"{drift.get('file', '')}:{drift.get('rule', '')}"
-                        ))
-
-                    # 检查是否触发 LLM 总结。Provider resolution belongs to
-                    # this event-driven boundary; it must not depend on whether
-                    # a foreground task happened to populate daemon_ctx first.
-                    for sig_type in ("lesson_trigger", "contract_drift"):
-                        if should_trigger_harvest(sig_type, project.name):
-                            try:
-                                harvest_provider = _background_llm_provider(daemon_ctx)
-                            except Exception as exc:
-                                _emit({
-                                    "event": "lesson_harvest_failed",
-                                    "time": datetime.now(timezone.utc).isoformat(),
-                                    "reason": "provider_unavailable",
-                                    "error": str(exc),
-                                    "retryable": True,
-                                })
-                                break
-                            if harvest_provider is None:
-                                _emit({
-                                    "event": "lesson_harvest_failed",
-                                    "time": datetime.now(timezone.utc).isoformat(),
-                                    "reason": "provider_not_configured",
-                                    "error": "Configure and test an active Provider.",
-                                    "retryable": True,
-                                })
-                                break
-                            _start_background_harvest(
-                                daemon_ctx,
-                                event_queue=evq,
-                                provider=harvest_provider,
-                                workspace_path=ws_path,
-                                project_name=project.name,
-                                signal_type=sig_type,
-                            )
-                            break
-
                     _emit({
                         "event": "operation_complete", "op": "scan",
                         "status": "success",
@@ -1019,40 +746,6 @@ def _run_daemon(
                 except Exception as exc:
                     _emit({"event": "operation_complete", "op": "scan",
                            "status": "failed", "error": str(exc)})
-
-            elif event_type == "knowledge_harvest_result":
-                if daemon_ctx.get("knowledge_harvest_inflight") == ev.get("harvest_id"):
-                    daemon_ctx.pop("knowledge_harvest_inflight", None)
-                if ev.get("status") in {"awaiting_confirmation", "no_knowledge"}:
-                    _publish_governance_snapshot(
-                        session, project, daemon_ctx, apm,
-                        policy_results=daemon_ctx.get("last_policy_results"),
-                    )
-                    _emit({
-                        "event": "lesson_harvest_proposed" if ev.get("status") == "awaiting_confirmation" else "lesson_harvest_completed",
-                        "proposal": ev.get("proposal"),
-                        "harvest_id": ev.get("harvest_id"),
-                        "time": ev.get("time"),
-                        "count": int(ev.get("count", 0)),
-                        "signal_type": ev.get("signal_type", ""),
-                        "summary": ev.get("summary", {}),
-                    })
-                else:
-                    _emit({
-                        "event": "lesson_harvest_failed",
-                        "time": ev.get("time"),
-                        "reason": ev.get("reason", "harvest_failed"),
-                        "error": ev.get("error", "Knowledge harvest failed."),
-                        "retryable": bool(ev.get("retryable", True)),
-                        "summary": ev.get("summary", {}),
-                    })
-
-                try:
-                    _start_queued_knowledge_harvest(daemon_ctx, event_queue=evq,
-                        workspace_path=str(session.workspace_path), project_name=project.name)
-                except Exception as exc:
-                    _emit({"event": "lesson_harvest_failed", "reason": "queued_harvest_failed",
-                           "error_type": type(exc).__name__, "retryable": True})
 
             elif event_type == "trial_check":
                 _emit({"event": "operation_started", "op": "trial_check"})
@@ -1097,16 +790,10 @@ def _run_daemon(
                                 "coordination_event_resolved",
                                 "coordination_observation_failed"):
                 _emit_v2(ev)  # priority="normal" — 微批
+            elif event_type == "experience_pending_changed":
+                _emit_v2(ev, priority="immediate")
             elif event_type == "agent_complete":
                 _emit_v2(ev, priority="immediate")  # 修复：之前无分支→静默丢弃
-                try:
-                    _observe_task_closure(ev, apm.get(str(ev.get("process_id") or "")),
-                        workspace_path=str(session.workspace_path), project_name=project.name)
-                    _start_queued_knowledge_harvest(daemon_ctx, event_queue=evq,
-                        workspace_path=str(session.workspace_path), project_name=project.name)
-                except Exception as exc:
-                    _emit({"event": "lesson_harvest_failed", "reason": "task_closure_harvest_failed",
-                           "error_type": type(exc).__name__, "retryable": True})
                 # Session is durable across tasks (4A). Process checkpoints are
                 # retained until an explicit retention policy reaps them.
 

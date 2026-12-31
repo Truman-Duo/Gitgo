@@ -1,7 +1,22 @@
 import {expect,test} from "bun:test";
-import {recordedInputSources} from "./requestInputs.js";
+import {readRequestChunk,recordedInputSources} from "./requestInputs.js";
 import {initStreamState,reduceStreamEvent} from "../daemon/streamReducer.js";
 import {timelineFromTrace} from "./turnTimeline.js";
+
+test("a display chunk keeps only the 64 adjacent scalars from the second page",async()=>{
+  const points=Array.from("源".repeat(11999)+"🐋"+"🟢".repeat(64)+"后".repeat(5000));
+  const offsets:number[]=[];
+  const chunk=await readRequestChunk(async(_,source_index,offset)=>{
+    offsets.push(offset);
+    const end=Math.min(offset+8192,points.length);
+    return {offset,source_index,next_offset:end,total_chars:points.length,has_more:end<points.length,
+      text:points.slice(offset,end).join(""),after:points.slice(end,end+64).join("")};
+  },"reused",0,0,new AbortController().signal);
+  expect(offsets).toEqual([0,8192]);
+  expect(chunk.text).toBe(points.slice(0,12000).join(""));
+  expect(chunk.next_offset).toBe(12000);
+  expect(chunk.after).toBe("🟢".repeat(64));
+});
 
 test("source content and missing versions come only from the saved canonical request",()=>{
   const detail={representation:"canonical_provider_input",input_provenance:{schema_version:1,sources:[

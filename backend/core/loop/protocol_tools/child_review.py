@@ -8,7 +8,7 @@ import json
 from backend.core.loop.agent_tool import AgentTool, ApprovalMode, ToolEffect
 from backend.core.loop.models import ProcessStatus
 from backend.core.loop.lifecycle import execution_closeout, is_consumable_terminal
-from backend.core.loop.operation_policy import is_effectful_mutation
+from backend.core.loop.operation_policy import is_task_action
 
 def install(ctx):
     process = ctx.process
@@ -83,7 +83,7 @@ def install(ctx):
                 }
             else:
                 owned_ids.append(child_id)
-        from backend.core.loop.assignment_handoff import handoff_status, sealed_delivery_target
+        from backend.core.loop.assignment_handoff import handoff_status, requires_versioned_review, sealed_delivery_target
         from backend.core.loop.coordination import supervisor_wait_interruption
         from backend.core.loop.task_maintenance import state_for
         waited = manager.wait_many(
@@ -120,8 +120,16 @@ def install(ctx):
                 files = child.worktree.get("changed_files") or []
                 review_target = {"draft_id": delivery_target["draft_id"], "result_commit": delivery_target["result_commit"],
                                  "changed_files": files[:64], "changed_files_total": len(files)}
+            assignment = process.delegated_contracts.get(child_id) or {}
+            answer_review = (
+                child is not None and child.task_kind == "answer" and outcome_ref
+                and child.status == ProcessStatus.COMPLETED and is_consumable_terminal(child, manager)
+                and not delivery_target and not requires_versioned_review(process, child)
+                and not assignment.get("superseded_by") and not assignment.get("returned_assignment")
+            )
             results[child_id] = {
                 "status": state.get("status", "not_found"),
+                **({"answer_review": True} if answer_review else {}),
                 **({"display_name": child.session.display_name,
                     "already_promoted": bool((child.worktree or {}).get("promoted"))} if child is not None else {}),
                 "lifecycle_finalized": state.get("lifecycle_finalized", False),
@@ -191,6 +199,10 @@ def install(ctx):
         if not result_ref and args.get("process_id"):
             return review_outcome(args)
         from backend.core.errors import error_payload
+        if isinstance(result_ref, str) and result_ref.startswith("context:agent-outcomes/"):
+            return {"accepted": False, **error_payload("INVALID_TOOL_ARGUMENTS",
+                    message="outcome_ref is a context reference. For a plain answer use process_id, verdict "
+                            "and summary. For a sealed result use its exact result_ref without process_id.")}
         if (not result_ref or manager is None
                 or any(key in args for key in ("process_id", "draft_id", "result_commit"))):
             return {"accepted": False, **error_payload("INVALID_TOOL_ARGUMENTS",
@@ -265,7 +277,7 @@ def install(ctx):
             if item.get("receipt_id")
             and item.get("succeeded") is True
             and item.get("committed") is True
-            and is_effectful_mutation(str(item.get("effect", "read")))
+            and is_task_action(item.get("tool_name", ""), str(item.get("effect", "read")))
         }
         # Receipt selection is mechanical host work.  The reviewer judges
         # semantics; it should not spend provider turns copying opaque IDs

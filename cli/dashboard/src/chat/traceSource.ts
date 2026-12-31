@@ -21,7 +21,7 @@ export type InputSourcePage = {source_index:number;offset:number;next_offset:num
 export const INPUT_SOURCE_PAGE_CHARS=8192;
 export type TraceInputSourceReader=(ref:string,index:number,offset:number,signal:AbortSignal)=>Promise<InputSourcePage>;
 export type TraceBodyReader = ((refs: readonly TraceBodyRef[], signal: AbortSignal) => Promise<TraceRecord[]>) &
-  {detail?: TraceDetailReader;inputSources?:TraceDetailReader;inputSource?:TraceInputSourceReader;
+  {detail?: TraceDetailReader;inputSources?:TraceDetailReader;inputSource?:TraceInputSourceReader;inputTools?:TraceInputSourceReader;
    recordSources?:TraceDetailReader;recordSource?:TraceInputSourceReader};
 type InputRead={signals:Set<AbortSignal>;load:()=>Promise<unknown>;resolve:(value:unknown)=>void;reject:(error:unknown)=>void};
 const inputReads=new WeakMap<object,{active:number;queue:InputRead[];pending:Map<string,Promise<unknown>>;requests:Map<string,InputRead>}>();
@@ -123,18 +123,20 @@ export function traceBodyReader(client: BackendClient, project: string, traceId:
     const key=JSON.stringify([view,project,traceId,reference]);
     const saved=cachedTrace(client,key);
     if(saved && "detail" in saved)return saved.detail;
-    const result:any=await limitedInputRead(client,key,signal,()=>runtimeTrace(client,project,{action:"detail",ref:reference,view}));
+    const result:any=await limitedInputRead(client,key,signal,()=>runtimeTrace(client,project,{action:"detail",ref:reference,view,
+      ...(view==="record_sources" ? {presentation:"tool"} : {})}));
     cancelled(signal);
     if(result?.detail?.representation!==representation)throw new Error("TRACE_INPUT_VIEW_UNAVAILABLE");
     cacheTrace(client,key,{events:[],truncated:false,detail:result.detail});
     return result.detail;
   };
-  const pageReader=(view:"input_source"|"record_source",representation:string):TraceInputSourceReader=>async(reference,index,offset,signal)=>{
+  const pageReader=(view:"input_source"|"input_tools"|"record_source",representation:string):TraceInputSourceReader=>async(reference,index,offset,signal)=>{
     cancelled(signal);
     const key=JSON.stringify([view,project,traceId,reference,index,offset]);
     const saved=cachedTrace(client,key);
     if(saved && "detail" in saved)return saved.detail as InputSourcePage;
-    const result:any=await limitedInputRead(client,key,signal,()=>runtimeTrace(client,project,{action:"detail",ref:reference,view,source_index:index,offset}));
+    const result:any=await limitedInputRead(client,key,signal,()=>runtimeTrace(client,project,{action:"detail",ref:reference,view,source_index:index,offset,
+      ...(view==="record_source" ? {presentation:"tool"} : {})}));
     cancelled(signal);
     const page=result?.detail;
     if(page?.representation!==representation || page.source_index!==index || page.offset!==offset
@@ -149,6 +151,7 @@ export function traceBodyReader(client: BackendClient, project: string, traceId:
   };
   read.inputSources=sources("input_sources","canonical_provider_input_sources");
   read.inputSource=pageReader("input_source","canonical_provider_input_source_page");
+  read.inputTools=pageReader("input_tools","canonical_provider_tools_page");
   read.recordSources=sources("record_sources","trace_record_sources");
   read.recordSource=pageReader("record_source","trace_record_source_page");
   return read;

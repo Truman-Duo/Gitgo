@@ -25,9 +25,15 @@ def history_scope(project, item_id, head="candidate"):
     """Derive the one authorized repository without opening its Git objects."""
     if head == "workspace" and not item_id:
         repository = identity(project.workspace_path)
-        raw, _ = _require(repository, ["log", "--format=%H", "--max-count=1", "HEAD", "--"], limit=16384)
+        code, raw, _ = _run(repository, ["log", "--format=%H", "--max-count=1", "HEAD", "--"], limit=16384)
         oid = raw.decode("ascii", errors="replace").strip()
-        if not OID.fullmatch(oid):
+        if code:
+            from .workspace_selection import head as workspace_head
+            from .git import CandidateGit
+            oid = workspace_head(CandidateGit(repository))
+            if oid:
+                raise PublishError("PUBLISH_HISTORY_UNAVAILABLE")
+        elif not OID.fullmatch(oid):
             raise PublishError("PUBLISH_HISTORY_UNAVAILABLE")
         scope = {"item_id": "", "head": head, "role": "workspace", "repository": repository, "head_oid": oid}
         return {**scope, "snapshot_id": digest(scope)}
@@ -218,6 +224,9 @@ def history_page(project, *, item_id, head="candidate", limit=50, cursor=""):
             raise PublishError("PUBLISH_INVALID_CURSOR") from exc
         if value["snapshot"] != scope["snapshot_id"]:
             raise PublishError("PUBLISH_SNAPSHOT_CHANGED")
+    if not scope["head_oid"] and head == "workspace":
+        return {**_header(scope), "schema_version": 1, "relation": "git_parent", "commits": [],
+                "next_cursor": None, "scope": "unborn", "cache": "miss"}
     cache_key = ("history", scope["repository"], scope["snapshot_id"], offset, limit)
     cached = history_cache.get(cache_key)
     if cached is not None:
@@ -271,7 +280,7 @@ def preview_diff(project, *, item_id, binding=""):
     plan = item["plan"]
     if binding and binding != item["binding"]:
         raise PublishError("PUBLISH_SNAPSHOT_CHANGED")
-    before, after = plan.get("expected_target_oid", ""), plan.get("tree_oid", plan.get("conflict_preview_tree", ""))
+    before, after = plan.get("preview_base", plan.get("expected_target_oid", "")), plan.get("tree_oid", plan.get("conflict_preview_tree", ""))
     if plan.get("destination") != "formal" or not all(isinstance(oid, str) and OID.fullmatch(oid) for oid in (before, after)):
         raise PublishError("PUBLISH_HISTORY_UNAVAILABLE")
     # Both immutable objects are imported/built in Workspace by the saved plan.

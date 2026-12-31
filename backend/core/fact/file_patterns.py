@@ -7,6 +7,8 @@ v0.33 E1-fix: time-window gating — consecutive_policy_warnings requires
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+from backend.core.activity_time import activity_instant
+
 
 @dataclass
 class Fact:
@@ -21,13 +23,7 @@ class Fact:
 
 def _parse_ts(entry) -> datetime | None:
     """从 HistoryEntry 解析 timestamp，失败返回 None。"""
-    ts = getattr(entry, "timestamp", "")
-    if not ts:
-        return None
-    try:
-        return datetime.fromisoformat(ts)
-    except (ValueError, TypeError):
-        return None
+    return activity_instant(getattr(entry, "timestamp", ""))
 
 
 def _in_time_window(events: list, window_hours: float, now_ts: datetime) -> bool:
@@ -41,7 +37,8 @@ def _in_time_window(events: list, window_hours: float, now_ts: datetime) -> bool
             timestamps.append(t)
     if len(timestamps) < 2:
         return False
-    return (now_ts - min(timestamps)) <= timedelta(hours=window_hours)
+    now = activity_instant(now_ts)
+    return now is not None and (now - min(timestamps)) <= timedelta(hours=window_hours)
 
 
 def derive_file_facts(entries: list, project_name: str,

@@ -3,7 +3,8 @@ import {Box, Text, type ScrollBoxHandle} from "@anthropic/ink";
 import type {BackendClient} from "../backend/client.js";
 import type {ProcessInfo} from "../hooks/useLoopData.js";
 import type {ChatMessage} from "../types.js";
-import {useManagedInput as useInput} from "../input/runtime.js";
+import {label} from "../ui/runtimeLabels.js";
+import {useManagedInput as useInput,useScrollInput} from "../input/runtime.js";
 import {useLocalHelpCommand} from "../hooks/useLocalHelpCommand.js";
 import {matchChord} from "../input/bindings.js";
 import {useCopy} from "../ui/PageFrame.js";
@@ -39,6 +40,7 @@ export function PublishTaskPanel({client, project, reference, onFooter, onDismis
     if(!help.active)onFooter({hidden: true});
     return () => onFooter(null);
   }, [onFooter, t, details,help.active]);
+  useScrollInput(scroll,!details&&!help.active);
   useInput((text, key) => {
     if(help.handle(text,key))return;
     if (details) return;
@@ -51,8 +53,9 @@ export function PublishTaskPanel({client, project, reference, onFooter, onDismis
   return <Box flexDirection="column" flexGrow={1} flexBasis={0} minHeight={0}>
     <Box flexDirection="column" flexShrink={0} paddingX={1}>
       <Text bold>{t({en: "Linked task conversation", zh: "关联任务对话"})} · {project}</Text>
-      <Text wrap="truncate-end">{taskId} · {processId}</Text>
-      {verified ? <Text wrap="truncate-end">{process?.display_name} · {process?.status}</Text> : null}
+      <Text wrap="truncate-end">{parent?t({en:"Parent task",zh:"上级任务"}):t({en:"Linked task",zh:"关联任务"})}
+        {verified && process?.display_name && process.display_name!==processId ? " · "+process.display_name : ""}
+        {verified && process?.status ? " · "+label(process.status,t) : ""}</Text>
       {error ? <Text>{error}</Text> : !snapshot ? <Text>{t({en: "Reading saved task…", zh: "正在读取已保存任务…"})}</Text>
         : !verified ? <Text>{t({en: "This exact task is unavailable or its identity changed. Esc returns to Publish.", zh: "该任务已不可用或身份发生变化。Esc 返回 Publish。"})}</Text> : null}
     </Box>

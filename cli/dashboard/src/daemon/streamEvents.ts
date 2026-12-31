@@ -21,6 +21,9 @@ export type ReasoningDeltaEvent = {
 export type ProgressSummaryEvent = {
   event: "progress_summary";
   message: string;
+  tool_name?: string;
+  code?: string;
+  execution_id?: string;
   phase?: string;
   process_id: string;
   step?: number;
@@ -62,6 +65,7 @@ export type ToolProgressEvent = {
   tool_name?: string;
   status: string;
   reason?: string;
+  time?: string;
   process_id: string;
 };
 
@@ -74,12 +78,18 @@ export type StreamRecoveryEvent = {
 
 export type ToolResultEvent = {
   event: "tool_result";
+  task_id?: string;
+  rolled_back?: boolean;
   tool_call_id?: string;
   tool_name: string;
   is_error: boolean;
   error?: string;
   result_preview?: string;
+  display_preview?: import("../types.js").ToolDisplaySection[];
   compact_summary?: string;
+  argument_preview?: Record<string, unknown>;
+  receipt?: Record<string, unknown>;
+  diagnostics?: Record<string, unknown>;
   diff?: string;
   duration_ms?: number;
   process_id: string;

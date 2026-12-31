@@ -6,6 +6,7 @@ import type { BackendClient } from "../../backend/client.js";
 import { useTextInput } from "../../hooks/useTextInput.js";
 import { InputProvider } from "../../input/runtime.js";
 import { GeneralTab } from "./GeneralTab.js";
+import {installedEditors} from "../../utils/externalPromptEditor.js";
 
 function terminalStreams() {
   const stdin: any = new PassThrough();
@@ -18,17 +19,13 @@ function terminalStreams() {
   return {stdin, stdout, stderr};
 }
 
-describe("General product identity", () => {
-  for (const failed of [false, true]) test(`Host version is read-only (${failed ? "unavailable" : "available"})`, async () => {
+describe("Display preferences", () => {
+  test("does not request or duplicate the version page", async () => {
     const calls: any[] = [];
     const streams = terminalStreams(); let output = "";
     streams.stdout.on("data", (data: Buffer) => {output += data.toString();});
     const client: BackendClient = {ready: true, close() {}, async callTool(operation, args = {}) {
       calls.push({operation, args});
-      if (operation === "product.version") {
-        if (failed) throw new Error("private-transport-error");
-        return {product_id: "gitgo-terminal", version: "9.0.0-test.3"};
-      }
       if (operation === "config.get") return {version: "fake-editable-version", verbose: false};
       if (operation === "config.terminals") return {options: [], warnings: []};
       return {ok: true};
@@ -42,12 +39,9 @@ describe("General product identity", () => {
     const root = renderSync(<Fixture/>, {...streams, patchConsole: false, exitOnCtrlC: false});
     try {
       await new Promise(resolve => setTimeout(resolve, 50));
-      expect(output).toContain("Gitgo Version");
-      expect(output).toContain(failed ? "Unavailable" : "9.0.0-test.3");
+      expect(calls.some(call => call.operation === "product.version" || call.operation === "update.status")).toBe(false);
+      expect(output).not.toContain("Gitgo Version");
       expect(output).not.toContain("fake-editable-version");
-      expect(output).not.toContain("private-transport-error");
-      // Version does not occupy an editable navigation row. Enter still
-      // edits Verbose; it never creates a config.version write.
       streams.stdin.write("\r"); await new Promise(resolve => setTimeout(resolve, 40));
       streams.stdin.write("\r"); await new Promise(resolve => setTimeout(resolve, 40));
       expect(calls.filter(v => v.operation === "config.set")).toEqual([
@@ -77,23 +71,25 @@ describe("General network configuration", () => {
       close: () => {},
     };
     const streams = terminalStreams();
-    function Fixture() {
+    function Fixture({focused}:{focused:boolean}) {
       const input = useTextInput();
-      return <InputProvider><GeneralTab
+      return <InputProvider><GeneralTab section="work" initialSetting="web_search_engine"
         client={client} project="test" cmdInput={input}
         onFooter={() => {}} report={() => {}}
         shell={{back() {}, goToTab() {}, tabPrev() {}, tabNext() {}, leaveContent() {}}}
-        contentFocused
+        contentFocused={focused}
       /></InputProvider>;
     }
-    const root = renderSync(<Fixture/>, {...streams, patchConsole: false, exitOnCtrlC: false});
+    const root = renderSync(<Fixture focused={false}/>, {...streams, patchConsole: false, exitOnCtrlC: false});
     const wait = () => new Promise(resolve => setTimeout(resolve, 35));
     try {
       await wait();
-      // Fallback engine follows the Web Search policy row. Enter opens the finite selector;
-      // right moves DuckDuckGo to Google and Enter persists it.
-      for (let index = 0; index < 6; index++) { streams.stdin.write("\x1b[B"); await wait(); }
+      expect(calls.filter(item => item.operation === "config.web_search.test")).toHaveLength(0);
+      root.rerender(<Fixture focused/>); await wait();
+      // Neither the header nor browsing work preferences can contact a search service.
+      expect(calls.filter(item => item.operation === "config.web_search.test")).toHaveLength(0);
       streams.stdin.write("\r"); await wait();
+      expect(calls.filter(item => item.operation === "config.web_search.test")).toHaveLength(1);
       streams.stdin.write("\x1b[C"); await wait();
       streams.stdin.write("\r"); await wait();
       expect(calls).toContainEqual({
@@ -144,7 +140,7 @@ describe("General terminal choices", () => {
       const input = useTextInput();
       return <InputProvider><GeneralTab client={client} project="test" cmdInput={input}
         onFooter={() => {}} report={() => {}} contentFocused
-        initialSetting={firstLaunch ? "terminal" : undefined}
+        section="work" initialSetting={firstLaunch ? "terminal" : undefined}
         onSettingSaved={async key => { notices.push(key); return "Terminal is ready"; }}
         shell={{back() {}, goToTab() {}, tabPrev() {}, tabNext() {}, leaveContent() {}}}
       /></InputProvider>;
@@ -153,7 +149,7 @@ describe("General terminal choices", () => {
     const wait = () => new Promise(resolve => setTimeout(resolve, 40));
     try {
       await wait();
-      if (!firstLaunch) for (let i = 0; i < 8; i++) { streams.stdin.write("\x1b[B"); await wait(); }
+      if (!firstLaunch) { for(let i=0;i<3;i++){streams.stdin.write("\x1b[B"); await wait();} streams.stdin.write("\r"); await wait(); }
       streams.stdin.write("r"); await wait();
       streams.stdin.write("\x1b[C"); await wait();
       streams.stdin.write("\x1b[C"); await wait();
@@ -167,6 +163,44 @@ describe("General terminal choices", () => {
       streams.stdin.destroy(); streams.stdout.destroy(); streams.stderr.destroy();
     }
   });
+});
+
+test("only Custom path in Work preferences invokes free text, accepts literal slashes and restores the choice on cancel",async()=>{
+  const streams=terminalStreams(),writes:any[]=[];
+  let footer:any;
+  const client:BackendClient={ready:true,close(){},async callTool(op,args){
+    if(op==="config.get")return {external_editor:"",launcher:{terminal:"auto"}};
+    if(op==="config.terminals")return {options:[{id:"auto",available:true}],warnings:[]};
+    if(op==="config.set"){writes.push(args);return args;}
+    return {};
+  }};
+  function Fixture(){
+    const input=useTextInput();
+    return <InputProvider><GeneralTab section="work" initialSetting="external_editor" client={client} project="" cmdInput={input}
+      onFooter={state=>footer=state} report={()=>{}} contentFocused
+      shell={{back(){},goToTab(){},tabPrev(){},tabNext(){},leaveContent(){}}}/></InputProvider>;
+  }
+  const root=renderSync(<Fixture/>,{...streams,patchConsole:false,exitOnCtrlC:false});
+  const send=async(key:string)=>{streams.stdin.write(key);await new Promise(r=>setTimeout(r,key==="\x1b"?160:65));};
+  try {
+    await send("");await send("\r");
+    expect(footer.hidden).toBe(true);
+    await send("\x1b[D");expect(footer.hidden).toBe(true);
+    await send("\r");expect(footer.kind).toBe("normal");
+    await send("/opt/my editor");expect(footer.cmdInput.value).toBe("/opt/my editor");
+    await send("\x1b");expect(footer.hidden).toBe(true);
+    expect(writes).toHaveLength(0);
+    await send("\r");expect(footer.cmdInput.value).toBe("");
+    await send("/opt/editor");await send("\r");
+    expect(writes).toEqual([{key:"external_editor",value:"/opt/editor"}]);expect(footer.hidden).toBe(true);
+    await send("\r");await send("\x1b[C");await send("\x1b[C");await send("\r");
+    expect(writes.at(-1)).toEqual({key:"external_editor",value:""});
+    const detected=installedEditors()[0];
+    if(detected){
+      await send("\r");await send("\x1b[C");expect(footer.hidden).toBe(true);
+      await send("\r");expect(writes.at(-1)).toEqual({key:"external_editor",value:detected.path});
+    }
+  } finally { root.unmount();root.cleanup();streams.stdin.destroy();streams.stdout.destroy();streams.stderr.destroy(); }
 });
 
 describe("General prompt instances", () => {
@@ -185,7 +219,7 @@ describe("General prompt instances", () => {
     function Fixture() {
       const input = useTextInput();
       return <InputProvider><GeneralTab client={client} project="test" cmdInput={input}
-        initialSetting="prompt_profile" contentFocused onFooter={() => {}} report={() => {}}
+        section="work" initialSetting="prompt_profile" contentFocused onFooter={() => {}} report={() => {}}
         onStatusUpdate={message => notices.push(message)}
         shell={{back() {}, goToTab() {}, tabPrev() {}, tabNext() {}, leaveContent() {}}}/></InputProvider>;
     }

@@ -2,7 +2,7 @@ import React from "react";
 import {test, expect} from "bun:test";
 import {PassThrough} from "node:stream";
 import chalk from "chalk";
-import {Box, renderSync} from "@anthropic/ink";
+import {Box, renderSync, useTerminalSize} from "@anthropic/ink";
 import instances from "../../vendor/ink/src/core/instances.js";
 import {cellAt} from "../../vendor/ink/src/core/screen.js";
 import {selectedRows,focusedHeader} from "../testing/selectedRows.js";
@@ -70,10 +70,12 @@ test("role flow is separate from Git history and returns from node evidence with
   const io = mount(client);
   try {
     await wait(); await io.commandStart(); await io.send("flow"); await io.send("\r");
-    expect(io.text()).toContain("三角色流转"); expect(io.text()).toContain("TRIAL"); expect(io.text()).toContain("FORMAL");
-    expect(io.text()).not.toContain("WORKSPACE");
+    expect(io.text()).toContain("三角色流转"); expect(io.text()).toContain("试验 · refs/heads/contribution"); expect(io.text()).toContain("正式 · refs/heads/main");
+    expect(io.text()).not.toContain("工作区 · HEAD");
+    expect(io.text()).not.toContain("FIXED_CANDIDATE");
+    expect(io.text()).toContain("记录 · 已记录");
     await io.send('/help');await io.send('\r');expect(io.text()).toContain('查看已保存计划及实际处理步骤');
-    await io.send('\x1b');expect(io.text()).toContain('三角色流转');expect(io.text()).toContain('TRIAL');
+    await io.send('\x1b');expect(io.text()).toContain('三角色流转');expect(io.text()).toContain('试验');
     expect(io.footer()?.hidden).toBe(true);expect(calls).toEqual(['publish.items']);
     await io.resize(40, 20);
     expect(io.viewport().scrollTop).toBe(0);
@@ -86,6 +88,29 @@ test("role flow is separate from Git history and returns from node evidence with
     await io.send("\x1b"); expect(io.text()).toContain("三角色流转");
     expect(calls).toEqual(["publish.items"]);
   } finally { io.close(); }
+});
+
+test("observed checks without a Git result do not become pending integrations",async()=>{
+  const oid="e".repeat(40);
+  const client:any={async callTool(_op:string,args:any){
+    const value=candidate(args.project);
+    Object.assign(value.items[0],{
+      operations:[{id:"environment",kind:"verify",state:"observed",outcome:"passed",binding:"current"}],
+      evidence:[{id:"environment",binding:"current",kind:"project_test",outcome:"passed",
+        checks:[{check:{target:"shelf.py"},passed:true,seed_results:[{seed:42,exit_code:0,duration_ms:469.00000000005,output_tail:"five checks"}]}]}],
+      candidate_oid:oid, plan:{destination:"formal",method:"squash",target_ref:"refs/heads/publish/formal",contributions:[{role:"workspace",source_ref:oid,oid}]},
+      nodes:[{id:"verify",status:"passed",reason:"FORMAL_READY"}]});
+    return value;
+  }};
+  const io=mount(client);
+  try {
+    await wait();await io.commandStart();await io.send("flow");await io.send("\r");await io.send("\r");
+    expect(io.text()).toContain("核对 · 通过");
+    expect(io.text()).toContain("469 毫秒");
+    expect(io.text()).not.toContain("已核对结果: 待核对");
+    expect(io.text()).not.toContain("469.00");
+    expect(io.text().split(oid)).toHaveLength(2);
+  }finally{io.close();}
 });
 
 test("selecting a Flow action uses the same revision-bound command path",async()=>{
@@ -125,6 +150,38 @@ test("platform search pagination preserves its repository query and does not sen
     expect(calls[0].args).toMatchObject({action: "search", query: "release fix", page: 2, item_id: "fixed-item", expected_revision: 1});
     expect(calls[0].args.target.repository).toBe("team/repo");
   } finally { io.close(); }
+});
+
+for(const target of ["package","comment","no-comments"] as const) test(`Publish uses bound ${target} options without asking for record IDs`,async()=>{
+  const writes:any[]=[];
+  const client:any={async callTool(operation:string,args:any){
+    const data=candidate(args.project);
+    Object.assign(data.items[0],{allowed_actions:["collaborate","export"],
+      packages:["one","two"].map(id=>({id,version:id,filename:id+".zip"})),
+      collaboration:{drafts:[],snapshots:[{id:"snapshot",binding:"current",resource:{kind:"issue",number:2},
+        target:{kind:"github",instance:"https://github.com",repository:"team/repo",account:"alice"},
+        comments:target==="comment"?[{id:"123",body:"Heading"},{id:"456",body:"Details"}]:[]}]}});
+    if(operation==="publish.items")return data;
+    writes.push({operation,args});
+    return {request_id:args.request_id,operation_id:"local",effect_state:"committed",item:data.items[0]};
+  }};
+  const io=mount(client);
+  try {
+    await wait();await io.commandStart();await io.send(target==="package"?"export":"reply");await io.send("\r");
+    if(target!=="package")await io.send("\x1b[B");
+    await io.send("\r");expect(io.footer().hidden).toBe(true);
+    if(target==="no-comments"){
+      expect(io.text()).toContain("本次读取没有此类记录");await io.send("\x13");expect(writes).toHaveLength(0);
+      return;
+    }
+    await io.send("\x1b[C");await io.send("\r");expect(io.footer().hidden).toBe(true);
+    expect(writes).toHaveLength(0);
+    expect(io.text()).toContain(target==="package"?"one.zip":"Details");
+    await io.send("\x1b[B");await io.send("\r");expect(io.footer().kind).toBe("normal");
+    await io.send(target==="package"?"local-dir":"Thanks");await io.send("\r");await io.send("\x13");
+    expect(writes[0]).toMatchObject(target==="package"?{operation:"publish.export",args:{package_id:"one"}}:
+      {operation:"publish.collaborate",args:{action:"draft",snapshot_id:"snapshot",draft:{reference:{kind:"comment",id:"456"}}}});
+  } finally {io.close();}
 });
 
 test("closing a platform issue creates a fixed-snapshot draft requiring a separate send", async () => {
@@ -277,9 +334,10 @@ test("combine and selective methods submit the explicitly chosen inputs", async 
     expect(calls.find(row => row.op === "publish.prepare")?.args.contributions).toEqual([{source_role: "trial", source_ref: "refs/heads/peer"}]);
     await command("formal");
     await editField(io, "本地正式分支", "formal");
-    await editField(io, "方式", "partial", ["squash", "ff", "merge", "rebase", "cherry_pick", "partial"]);
+    await editField(io, "方式", "仅选定文件", ["压成一条提交", "快进", "合并", "变基", "逐条摘取提交", "仅选定文件"]);
     await editField(io, "选中的变更文件路径", "src/a.py; tests/test_a.py");
     await editField(io, "接手负责人", "owner"); await io.send("\x13"); await wait();
+    expect(calls.filter(row => row.op === "publish.prepare")[1].args.method).toBe("partial");
     expect(calls.filter(row => row.op === "publish.prepare")[1].args.paths).toEqual(["src/a.py", "tests/test_a.py"]);
   } finally { io.close(); }
 }, 15000);
@@ -423,6 +481,8 @@ async function editField(io: ReturnType<typeof mount>, label: string, value: str
   const current = line.split(": ").at(-1)!.trim();
   await io.send("\r");
   if (choices) {
+    expect(choices).toContain(value);
+    expect(choices).toContain(current);
     const delta = choices.indexOf(value) - choices.indexOf(current);
     for (let index = 0; index < Math.abs(delta); index++) await io.send(delta < 0 ? "\x1b[D" : "\x1b[C");
   } else { expect(io.footer()?.kind).toBe("normal"); await io.send("\x15"); if(value) await io.send(value); }
@@ -438,7 +498,8 @@ function mount(client: any, initial = "one", localState?: PublishLocalState) {
   const onFooter = (value: any) => { footer = value; };
   function Fixture({project}: {project: string}) {
     const input = useTextInput();
-    return <LanguageContext.Provider value="zh"><Box width="100%" height={stdout.rows} flexDirection="column">
+    const {rows} = useTerminalSize();
+    return <LanguageContext.Provider value="zh"><Box width="100%" height={rows} flexDirection="column">
       <PublishWorkspacePanel client={client} project={project} cmdInput={input} onFooter={onFooter}
         localState={localState}
         onDismiss={() => dismissed++} onOpenTrial={() => {}} onOpenFormal={() => {}}/>
@@ -448,6 +509,7 @@ function mount(client: any, initial = "one", localState?: PublishLocalState) {
     {stdin, stdout, stderr, patchConsole: false, exitOnCtrlC: false});
   return {
     async send(key: string) { stdin.write(key); await wait(); },
+    enableMouse(){const ink:any=instances.get(stdout);ink.setAltScreenActive(true);ink.onRender();},
     async commandStart() { if (focusedHeader(instances.get(stdout))) {stdin.write("\r"); await wait();} stdin.write("/"); await wait(); },
     async project(project: string) { root.rerender(<InputProvider><Fixture project={project}/></InputProvider>); await wait(); },
     async resize(width: number, height = 24) { stdout.columns = width; stdout.rows = height; stdout.emit("resize"); await wait(); },
@@ -508,10 +570,13 @@ test("linked task opens the exact existing conversation, parent and details then
   const io = mount(client, "one", state);
   try {
     await wait(); await io.send("\r"); await io.send("\r"); for (let i = 0; i < 6; i++) await io.send("\x1b[B");
-    const top = io.viewport().scrollTop; expect(top).toBeGreaterThan(0);
+    const beforeWheel=io.viewport().scrollTop;
+    await io.send("\x1b[<65;4;10M");
+    const top = io.viewport().scrollTop; expect(top).toBeGreaterThan(beforeWheel);
     await io.commandStart(); await io.send("task 1"); await io.send("\r");
     expect(io.text()).toContain("EXACT-CHILD-CONVERSATION"); expect(io.text()).not.toContain("actor-task");
-    await io.send("d"); expect(io.text()).toContain("进程 ID"); await io.send("\x1b");
+    expect(io.text()).not.toContain("child-task");expect(io.text()).toContain("Linked process");
+    await io.send("d"); expect(io.text()).toContain("此会话的执行次数");expect(io.text()).not.toContain("进程 ID"); await io.send("\x1b");
     await io.send("p"); expect(io.text()).toContain("EXACT-PARENT-CONVERSATION"); expect(io.text()).not.toContain("UNRELATED-PRIVATE-CONVERSATION");
     await io.send("\x1b"); expect(io.viewport().scrollTop).toBe(top);
     expect(calls).toEqual(["publish.items", "publish.task", "publish.task"]);
@@ -567,6 +632,103 @@ test("saved item, node and scroll restore without running a business operation",
     expect(state.get<any>("view").selectedId).toBe("one-1"); expect(io.viewport().scrollTop).toBe(top);
     expect(state.get<any>("view").nodeId).toBe("integrate"); expect(calls).toEqual(["publish.items", "publish.items"]);
   } finally { io.close(); }
+});
+
+test("a history title single-click stays on the selected commit, double-click uses its recorded parent",async()=>{
+  const calls:any[]=[];
+  const commit={oid:"a".repeat(40),subject:"Shelf commit",parents:["c".repeat(40)],author:{name:"Tester",email:"",timestamp:0}};
+  const client={async callTool(op:string,args:any){
+    calls.push({op,args});
+    if(op==="publish.items")return candidate("one");
+    if(op==="publish.history")return {snapshot_id:"review-v1",head_oid:commit.oid,relation:"git_parent",commits:[commit],next_cursor:null};
+    if(op==="publish.diff")return {text:"Shelf title comparison",base_oid:args.base_oid,head_oid:args.head_oid};
+    throw Error(op);
+  }};
+  const io=mount(client);
+  try{
+    io.enableMouse();await wait();await io.commandStart();await io.send("history");await io.send("\r");
+    const at=io.text().split("\n").findIndex(s=>s.includes("Shelf commit"));
+    expect(at).toBeGreaterThan(0);
+    const click="\x1b[<0;5;"+(at+1)+"M\x1b[<0;5;"+(at+1)+"m";
+    await io.send(click);
+    expect(calls.filter(c=>c.op==="publish.diff")).toHaveLength(0);
+    await io.send(click);
+    expect(calls.filter(c=>c.op==="publish.diff").map(c=>c.args)).toEqual([expect.objectContaining({
+      project:"one",item_id:"fixed-item",snapshot_id:"review-v1",base_oid:commit.parents[0],head_oid:commit.oid
+    })]);
+    expect(io.text()).toContain("Shelf title comparison");
+    expect(io.text()).toContain("cccccccccccc → aaaaaaaaaaaa");
+    expect(io.text()).not.toContain(commit.oid);
+    await io.send("\x1b");expect(io.text()).toContain("Shelf commit");
+  }finally{io.close();}
+});
+
+test("Git comparison titles keep distinct identities even with identical short hashes", async () => {
+  const prefix="d".repeat(12), parent=prefix+"b".repeat(28), oid=prefix+"a".repeat(28);
+  const commit={oid,subject:"Twin prefixes",parents:[parent],author:{name:"Tester",email:"",timestamp:0}};
+  const io=mount({async callTool(op:string,args:any){
+    if(op==="publish.items")return candidate("one");
+    if(op==="publish.history")return {snapshot_id:"fixture",head_oid:oid,relation:"git_parent",commits:[commit],next_cursor:null};
+    if(op==="publish.diff")return {text:"unchanged body: "+oid,base_oid:args.base_oid,head_oid:args.head_oid};
+    throw Error(op);
+  }});
+  try {
+    await wait();await io.commandStart();await io.send("history");await io.send("\r");
+    expect(io.text()).toContain(prefix+"a");
+    expect(io.text()).toContain(prefix+"b");
+    await io.send("\r");
+    expect(io.text()).toContain(prefix+"b → "+prefix+"a");
+    expect(io.text()).toContain("unchanged body: "+oid);
+  }finally{io.close();}
+});
+
+test("a second click opens the selected item despite inline step information",async()=>{
+  const data=snapshot("one","Book",12),ops:string[]=[];
+  const io=mount({async callTool(op:string){ops.push(op);return data;}});
+  try{
+    io.enableMouse();await wait();await io.send("\r");
+    const at=io.text().split("\n").findIndex(s=>s.includes("Book 5"));
+    expect(at).toBeGreaterThan(0);
+    const click="\x1b[<0;5;"+(at+1)+"M\x1b[<0;5;"+(at+1)+"m";
+    await io.send(click);
+    expect(io.selected().some(line=>line.includes("Book 5"))).toBe(true);
+    await io.send(click);
+    expect(io.text()).toContain("源提交与目标");
+    expect(io.text()).toContain("Book 5");
+    expect(ops).toEqual(["publish.items"]);
+  }finally{io.close();}
+});
+
+test("same-title items are distinguishable by their Git sources and old record labels stay intact", async () => {
+  const data = snapshot("one", "Minutes", 3);
+  for (let i=0; i<2; ++i) Object.assign(data.items[i], {identity_kind:"stable_item", label:"internal",
+    title:"Book list", candidate_oid: (i ? "a" : "b").repeat(40)});
+  const io = mount({async callTool() { return data; }});
+  try {
+    await wait();
+    expect(io.text()).toContain("aaaaaaaaaaaa · Book list");
+    expect(io.text()).toContain("bbbbbbbbbbbb · Book list");
+    expect(io.text()).not.toContain("internal");
+    expect(io.text()).toContain("TEST-2 Minutes 2");
+  } finally { io.close(); }
+});
+
+test("a publish list scrolls past the original slice and uses titles instead of internal item hashes",async()=>{
+  const data=snapshot("one","Shelf",38),ops:string[]=[];
+  for(const [i,row] of data.items.entries())Object.assign(row,{
+    identity_kind:"stable_item",label:"bcde1234",title:"Shelf record "+i,candidate_oid:"b".repeat(40),target:"refs/heads/shelf",
+  });
+  const io=mount({async callTool(op:string){ops.push(op);return data;}});
+  try{
+    io.enableMouse();await wait();await io.send("\r");await io.resize(68,18);
+    expect(io.text()).toContain("Shelf record 0");
+    await io.send("\x1b[<65;6;8M".repeat(18));await wait();await wait();
+    expect(io.text()).toContain("Shelf record 37");
+    expect(io.text()).not.toContain("bcde1234");
+    await io.send("\x1b[B");await wait();
+    expect(io.selected().some(line=>line.includes("Shelf record 1"))).toBe(true);
+    expect(ops).toEqual(["publish.items"]);
+  }finally{io.close();}
 });
 
 test("history retains merge lanes across pages and restores the selected parent diff after remount", async () => {
@@ -703,7 +865,7 @@ test("branch deletion is a reviewed plan before a separate application", async (
   const command = async (name: string) => { await io.commandStart(); await io.send(name); await io.send("\r"); };
   try {
     await wait(); await command("branch");
-    await editField(io, "分支操作", "prepare_delete", ["retain_source", "retain_work", "prepare_archive", "prepare_delete", "prepare_publish", "prepare_remote_delete"]);
+    await editField(io, "分支操作", "准备删除本地分支", ["保留来源", "保留工作分支", "准备归档", "准备删除本地分支", "准备发布分支", "准备删除远端分支"]);
     await editField(io, "保留或变更原因", "Merged and retained in archive"); await io.send("\x13");
     expect(calls.find(c => c.op === "publish.branch")!.args).toMatchObject({action: "prepare_delete", branch: "refs/heads/publish/work", owner: "maintainer"});
     expect(calls.some(c => c.op === "publish.branch.apply")).toBe(false);
@@ -847,7 +1009,7 @@ test("review drafts send scoped decisions with notes and owner", async () => {
   try {
     await wait(); await io.commandStart(); await io.send("decide"); await io.send("\r");
     expect(io.text()).toContain("审阅固定候选");
-    await editField(io, "审阅决定", "rework", ["accept", "rework", "defer"]);
+    await editField(io, "审阅决定", "返工", ["接纳", "返工", "暂缓"]);
     await editField(io, "审阅说明", "修复失败测试"); await io.send("\x13");
     expect(saved.decision).toBe("rework"); expect(saved.note).toBe("修复失败测试");
     expect(saved.item_id).toBe("fixed-item"); expect(saved.expected_revision).toBe(1);

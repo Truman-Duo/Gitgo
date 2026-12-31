@@ -12,6 +12,7 @@ import {TraceSourceText} from "./TraceSourceText.js";
 import {DetailViewport} from "./DetailViewport.js";
 import {DisclosureScope} from '../hooks/disclosureScope.js';
 import {useDisclosureState} from '../hooks/useDisclosureState.js';
+import {inputSourceLabel} from "../chat/requestInputs.js";
 export {inputPageDisplayText} from "./TraceSourceText.js";
 
 const inline=(value:unknown)=>String(value ?? "").replace(/[\x00-\x1f\x7f-\x9f]/g," ");
@@ -23,8 +24,8 @@ function InputSource({source,index,reference,read,width}: {
   const [expanded,setExpanded]=useDisclosureState(false,'source:'+index);
   const onToggle=()=>setExpanded(previous=>!previous);
   const sections=Array.isArray(source.sections) ? source.sections.map(inputRecord) : [];
-  const label=sections.length ? sections.map(section=>inline(section.name || t({en:"Unnamed source",zh:"未命名来源"}))).join(" · ")
-    : inline(source.message_type || t({en:"Source not recorded",zh:"来源未记录"}));
+  const label=sections.length ? sections.map(section=>inline(inputSourceLabel(section.name,t) || t({en:"Unnamed source",zh:"未命名来源"}))).join(" · ")
+    : inline(inputSourceLabel(source.message_type,t) || t({en:"Source not recorded",zh:"来源未记录"}));
   return <Disclosure label={label} expanded={expanded} onToggle={onToggle}
     contentInset={geometry.record.indent}>
     {expanded ? <DetailViewport maxRows={geometry.record.contextMaxRows} width={Math.max(1,width-geometry.record.indent)} onClose={onToggle}>

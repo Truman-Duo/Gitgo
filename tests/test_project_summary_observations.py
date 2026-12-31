@@ -48,6 +48,20 @@ def events(host):
             if json.loads(line).get('payload', {}).get('event') == 'project_summary_updated']
 
 
+def test_initial_overview_returns_selectable_registration_before_runtime_summary(projection, monkeypatch):
+    host, reads = projection
+    project = {'name': 'ready', 'workspace': '/old', 'project_id': 'owner'}
+    monkeypatch.setattr(host.services, 'project_list', lambda: [project])
+    overview = host._dispatch({'operation': 'project.overview', 'arguments': {'defer_cold_summaries': True}})
+    assert overview['projects'] == [{**project, 'runtime_summary': {'summary_pending': True}}]
+    assert events(host) == []
+    reads.finish(0)
+    observation = events(host)[0]
+    assert observation['project_id'] == 'owner'
+    assert observation['summary']['finished_process_count'] == 1
+    assert 'summary_pending' not in observation['summary']
+
+
 @pytest.mark.parametrize('identity', ['uuid', 'workspace'])
 def test_replacement_does_not_reuse_or_publish_old_inflight_observation(projection, identity):
     host, reads = projection

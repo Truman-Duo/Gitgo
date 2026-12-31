@@ -4,7 +4,7 @@
 """
 from __future__ import annotations
 
-from backend.core.history import HistoryManager
+from backend.core.history import HistoryManager, formal_commit_type
 
 
 def load_suggestion_pairs(project_name: str) -> list[dict]:
@@ -59,6 +59,7 @@ def _extract_decision(entry, suggest_type: str) -> dict | None:
         return {
             "indices": detail.get("source_indices", []),
             "commit": detail.get("commit", ""),
+            **{field: detail[field] for field in ("commit_type", "commit_scope") if field in detail},
         }
     if suggest_type == "triage" and entry.operation.startswith("triage_"):
         action = entry.operation.replace("triage_", "")
@@ -89,11 +90,10 @@ def compute_quality_metrics(pairs: list[dict]) -> dict:
         result["by_type"]["triage"] = _aggregate_verdicts(verdicts)
         result["by_type"]["triage"]["total"] = len(triage_pairs)
 
-    # 按 commit type 切片 — 从 formalize pairs 的 human_decision.commit 解析
+    # 按 formalize 历史记录中的提交类型切片
     by_commit_type = {}
     for p in formalize_pairs:
-        commit = p["human_decision"].get("commit", "")
-        ct = _parse_commit_type(commit)
+        ct = formal_commit_type(p["human_decision"])
         by_commit_type.setdefault(ct, []).append(_judge_formalize(p))
     result["by_commit_type"] = {
         ct: {"total": len(vs), "acceptance_rate": _acceptance_rate(vs)}
@@ -189,14 +189,6 @@ def _acceptance_rate(verdicts: list[dict]) -> float:
     return round(sum(1 for v in verdicts if v["verdict"] == "accepted") / len(verdicts), 2)
 
 
-def _parse_commit_type(commit_tag: str) -> str:
-    """从 '[PREFIX-123] type: subject' 中提取 commit type。"""
-    rest = commit_tag.split("] ", 1)[-1] if "] " in commit_tag else commit_tag
-    if ":" in rest:
-        return rest.split(":")[0].strip()
-    return "unknown"
-
-
 def _empty_report() -> dict:
     return {
         "suggestion_count": 0,
@@ -212,8 +204,7 @@ def group_by_commit_type(pairs: list[dict]) -> dict:
     for p in pairs:
         if p["suggest_type"] != "formalize":
             continue
-        commit = p["human_decision"].get("commit", "")
-        ct = _parse_commit_type(commit)
+        ct = formal_commit_type(p["human_decision"])
         result.setdefault(ct, []).append(p)
     return {ct: len(ps) for ct, ps in result.items()}
 

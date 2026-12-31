@@ -91,3 +91,22 @@ def test_formal_native_trace_dispatch_keeps_the_same_project_boundary(monkeypatc
     assert calls == [(tmp_path_factory.resolve(), "saved")]
     result = host._runtime_trace("fixture", {"action": "detail", "ref": "saved", "view": "input_source", "source_index": 0})
     assert result["detail"]["text"] == "SAVED RULES"
+
+
+def test_tools_follow_only_the_saved_declaration_chain_and_page_the_original_schema():
+    original = snapshot()
+    delta = {**snapshot(), "representation": "canonical_provider_delta", "tools_reused": True,
+             "tools": [], "base_detail_ref": "original"}
+    later = {**delta, "base_detail_ref": "delta"}
+    by_key = {"later": later, "delta": delta, "original": original}
+    meta = read_request_input_view(by_key.get, "later")
+    assert meta["has_tools"] and "tools" not in meta
+    page = read_request_input_view(by_key.get, "later", tools=True)
+    assert page["representation"] == "canonical_provider_tools_page"
+    assert page["has_more"] and len(page["text"]) == INPUT_SOURCE_PAGE_CHARS
+    assert page["text"] == json.dumps(original["tools"], indent=2)[:INPUT_SOURCE_PAGE_CHARS]
+    delta["base_detail_ref"] = "later"
+    with pytest.raises(ValueError, match="DELTA_INVALID"):
+        read_request_input_view(by_key.get, "later", tools=True)
+    delta.update(tools_reused=False, tools=[{"name": "newer"}])
+    assert json.loads(read_request_input_view(by_key.get, "later", tools=True)["text"]) == delta["tools"]

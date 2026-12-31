@@ -187,6 +187,7 @@ class SearchPage:
     scope: dict = field(default_factory=dict)
     boundary: Path | None = None
     target: Path | None = None
+    memory_roots: tuple[Path, ...] = ()
 
     def warn(self, code, message):
         self.warnings.setdefault(code, {"code": code, "message": message})
@@ -236,8 +237,10 @@ def _failure(code, detail, **facts):
     }]), "detail": detail, "complete": False, "partial": True}
 
 
-def search(args, workspace, root, ignored_dirs, *, listing=False):
+def search(args, workspace, root, ignored_dirs, *, listing=False, protected_roots=()):
     """Return stable, compatible rows plus explicit coverage/recovery facts."""
+    if any(root.is_relative_to(path) for path in protected_roots):
+        return _failure("READ_ACCESS_DENIED", "Use experience_recall to search approved memory file versions.")
     mode = "files" if listing else args.get("output_mode", "content")
     if not isinstance(mode, str) or mode not in {"content", "files", "count"}:
         return _failure("INVALID_SEARCH_ARGUMENTS", "invalid output_mode")
@@ -263,6 +266,7 @@ def search(args, workspace, root, ignored_dirs, *, listing=False):
         return _failure("INVALID_SEARCH_ARGUMENTS", str(exc))
     key = "files" if mode == "files" else "counts" if mode == "count" else "matches"
     page = SearchPage(key, offset, limit)
+    page.memory_roots = tuple(path for path in protected_roots if path.is_relative_to(root))
     page.boundary = root if root.is_dir() else root.parent
     page.target = None if root.is_dir() else root
     page.scope = {"path": _relative(workspace, root), "include_hidden": args.get("include_hidden", False),
@@ -298,6 +302,8 @@ def _checked_path(raw, root, page):
     if not path.is_absolute():
         path = boundary / path
     resolved = path.resolve()
+    if any(resolved.is_relative_to(domain) for domain in page.memory_roots):
+        return None
     try:
         resolved.relative_to(boundary)
     except ValueError:
@@ -337,6 +343,10 @@ def _ripgrep(rg, args, workspace, root, ignored, listing, mode, pattern, include
         command.append("--glob=" + glob)
     for glob in excludes:
         command.append("--glob=!" + glob)
+    for domain in page.memory_roots:
+        relative = domain.relative_to(page.boundary).as_posix()
+        literal = "".join("\\" + ch if ch in "*?[]{}\\" else ch for ch in relative)
+        command.append(f"--glob=!/{literal}/")
     for directory in sorted(ignored):
         # Prune the directory itself before ripgrep tries to read it. The
         # Windows read view intentionally never grants these directories.
@@ -482,6 +492,8 @@ def _fallback(args, workspace, root, ignored, listing, mode, pattern, includes, 
             if entry.is_symlink() or entry.name in ignored or (not args.get("include_hidden", False) and entry.name.startswith(".")):
                 continue
             path = Path(entry.path)
+            if path in page.memory_roots:
+                continue
             if getattr(path, "is_junction", lambda: False)():
                 continue
             if entry.is_dir(follow_symlinks=False):

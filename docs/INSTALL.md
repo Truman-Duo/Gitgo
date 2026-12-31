@@ -2,7 +2,7 @@
 
 ## 当前公开预览
 
-[Alpha 3.2.1 发布页](https://github.com/Truman-Duo/Gitgo/releases/tag/v1.0.0-alpha.3.2.1)提供安装包、SHA-256 校验文件和各平台的切换说明。下载后按对应校验文件核对安装包。
+[Alpha 3.3 发布页](https://github.com/Truman-Duo/Gitgo/releases/tag/v1.0.0-alpha.3.3)提供安装包、SHA-256 校验文件和各平台的切换说明。下载后按对应校验文件核对安装包。
 
 | 平台 | 安装方式 |
 | --- | --- |
@@ -10,9 +10,9 @@
 | macOS 26 ARM64 | 解压对应归档，按发布页说明运行 `install.sh`。 |
 | Linux x86_64 与 ARM64 | 解压对应归档，按发布页说明运行 `install.sh`。 |
 
-从旧版切换时先退出 Gitgo，再按发布页的步骤操作。Alpha 3.2.1 默认保留配置。需要清理配置、凭据或项目元数据时，见[退出与卸载](#退出与卸载)。
+从旧版切换时先退出 Gitgo，再按发布页的步骤操作。Alpha 3.3 默认保留配置。需要清理配置、凭据或项目元数据时，见[退出与卸载](#退出与卸载)。
 
-首次启动后在 `/config` 设置模型服务商和模型。原生执行与受保护 Git 的平台前提见[原生沙箱要求](NATIVE_SANDBOX.md)。
+首次启动后在 `/config` 设置模型服务商和模型。用 `/preferences`（简写 `/prefs`）调整显示、工作偏好和按键。在 `/prefs work` 直接选择终端、编辑器和搜索服务。更改终端会在下次启动生效。项目列表首页用 `/version` 查看当前版本与更新选项。原生执行与受保护 Git 的平台前提见[原生沙箱要求](NATIVE_SANDBOX.md)。
 
 ## Alpha 3.1 Windows 受管 ZIP（历史说明）
 

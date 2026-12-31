@@ -1,4 +1,4 @@
-import {SelectionRow, SelectionText} from "./Selection.js";
+import {SelectionRow, SelectionText, usePointerAnchor} from "./Selection.js";
 // src/components/DialogSelect.tsx — Generic fuzzy-search selection panel
 // Used by: which-key (? key), command palette (/ key)
 // Owns keyboard input while the parent suppresses global overlay shortcuts.
@@ -52,8 +52,9 @@ export const DialogSelect = memo(function DialogSelect({
   }, [items, query.value]);
 
   const activeIndex = Math.min(selIdx, Math.max(0, filtered.length - 1));
+  const anchor = usePointerAnchor(activeIndex, `${contentH}/${filtered.length}/${query.value}`);
   let maxVisible = Math.max(1, contentH - 1);
-  const windowStart = () => Math.max(0, Math.min(activeIndex - Math.floor((maxVisible - 1) / 2), filtered.length - maxVisible));
+  const windowStart = () => Math.max(0, Math.min(anchor.center - Math.floor((maxVisible - 1) / 2), filtered.length - maxVisible));
   let start = windowStart();
   let visible = filtered.slice(start, start + maxVisible);
   // Category headings consume terminal rows as well as the result items.
@@ -124,7 +125,8 @@ export const DialogSelect = memo(function DialogSelect({
             {catItems.map((item) => {
               const selected = item.id === filtered[activeIndex]?.id;
 
-              return <SelectionRow selected={selected} key={item.id} flexDirection="row" justifyContent="space-between" paddingLeft={2} >
+              return <SelectionRow selected={selected} key={item.id} flexDirection="row" justifyContent="space-between" paddingLeft={2}
+                onSelect={() => {const index = filtered.indexOf(item); anchor.hold(index);setSelIdx(index);}} onActivate={() => onSelect(item.id)}>
                 <SelectionText selected={selected}   >{item.title}</SelectionText>
                 {item.hint ? <SelectionText dimColor>{item.hint}</SelectionText> : null}
               </SelectionRow>;

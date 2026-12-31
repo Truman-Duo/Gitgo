@@ -10,7 +10,7 @@ import { exportData } from "../backend/tools.js";
 import { chordLabel } from "../input/bindings.js";
 import { applyTextOp, type UseTextInputReturn } from "../hooks/useTextInput.js";
 import { useStagedForm } from "../hooks/useStagedForm.js";
-import { FormFieldRow, fieldLabelWidth } from "./FormFieldRow.js";
+import { EnumValue, FormFieldRow, fieldLabelWidth } from "./FormFieldRow.js";
 import {cycleChoiceIndex} from "../input/choice.js";
 import type { FooterConfig } from "./CommandBar.js";
 import { useCopy } from "../ui/PageFrame.js";
@@ -60,8 +60,9 @@ export const ExportPanel = memo(function ExportPanel({ client, project, cols, cm
         try {
             const value: any = await exportData(client, project, { minimal: current.scope === "Minimal", output_path: outputPath, output_format: current.format as "json" | "yaml" | "markdown" });
             if (value?.error || value?.ok === false)
-                throw new Error(String(value.message || value.error || "Export failed"));
-            setResult(`${value.path}   ${value.size} bytes   sha256 ${String(value.sha256 || "").slice(0, 12)}`);
+                throw new Error(String(value.message || value.error || t({en:"Export failed",zh:"导出失败"})));
+            if(typeof value?.path!=="string" || !value.path)throw new Error(t({en:"Export path not confirmed",zh:"未确认导出位置"}));
+            setResult(t({en:"Exported",zh:"已导出"})+" · "+value.path+(typeof value.size==="number" ? " · "+value.size+" "+t({en:"bytes",zh:"字节"}) : ""));
             setExportState("done");
             form.cancel();
         }
@@ -74,7 +75,11 @@ export const ExportPanel = memo(function ExportPanel({ client, project, cols, cm
         }
     };
 
-  useInput((input, key) => {
+    const stepOption = (delta: number) => {
+        const choices = form.field === "scope" ? SCOPES : FORMATS;
+        form.setChoice(choices[cycleChoiceIndex(choices.indexOf(current[form.field]), delta, choices.length)]!);
+    };
+    useInput((input, key) => {
     if(menuHelp.handle(input,key))return;
         for (const action of resolveExportKey(status, form.field, input, key, form.editing)) {
             if (action.type === "dismiss")
@@ -91,19 +96,22 @@ export const ExportPanel = memo(function ExportPanel({ client, project, cols, cm
                 void submit();
             else if (action.type === "text")
                 applyTextOp(action.op, cmdInput);
-            else if (action.type === "cycle") {
-                const choices = form.field === "scope" ? SCOPES : FORMATS;
-                form.setChoice(choices[cycleChoiceIndex(choices.indexOf(current[form.field]), action.delta, choices.length)]!);
-            }
+            else if (action.type === "cycle") stepOption(action.delta);
         }
     }, { bindingContext: "form",clipboard:form.editing&&!form.isChoice&&status!=="exporting",inputTarget:form.editing?form.field:"" });
+    const scopeLabel=current.scope==="Minimal" ? t({en:"Minimal",zh:"精简"}) : t({en:"Full",zh:"完整"});
     const labels = { scope: t({ en: "Scope", zh: "范围" }), format: t({ en: "Format", zh: "格式" }), destination: t({ en: "Destination", zh: "导出路径" }) };
     return <Box flexDirection="column" padding={1} width={cols}>
     <Box marginBottom={1}><Text bold>{t({ en: "Export", zh: "导出" })} — {project}</Text></Box>
-    {FIELDS.map(field => {
+    {FIELDS.map((field, index) => {
             const active = form.field === field;
-            return <FormFieldRow key={field} label={labels[field]} labelWidth={fieldLabelWidth(Object.values(labels), Math.max(1, cols - 12))} selected={active} editing={active && form.editing}>
-      <SelectionText  wrap="truncate-end">{current[field]}</SelectionText>
+            const editing = active && form.editing;
+            return <FormFieldRow key={field} label={labels[field]} labelWidth={fieldLabelWidth(Object.values(labels), Math.max(1, cols - 12))}
+              selected={active} editing={editing} enumField={field !== "destination"}
+              onSelect={!form.editing && !submitting.current && status !== "done" && !menuHelp.active ? () => form.select(index) : undefined}
+              onActivate={() => form.begin(index)}>
+      {field === "destination" ? <SelectionText wrap="truncate-end">{current[field]}</SelectionText>
+        : <EnumValue value={field==="scope"?scopeLabel:current[field]} editing={editing} onStep={editing ? stepOption : undefined}/>}
     </FormFieldRow>;
         })}
     <Box marginTop={1}></Box>

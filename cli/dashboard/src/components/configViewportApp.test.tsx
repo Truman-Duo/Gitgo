@@ -39,12 +39,19 @@ test("config keeps one bounded viewport through held navigation, resizing and ta
   try {
     await wait();
     await key("/"); await key("config keybindings"); await key("\r"); await key("\r");
-    expect(frame()).toContain("Restore all defaults");
+    expect(frame()).not.toContain("Restore all defaults");
     const viewport = scrolls(ink.rootNode).at(-1);
     const last = BINDING_DEFINITIONS.at(-1)!;
     const lastLabel = `${last.label.en} · ${applicationBindings.displayLabel(last.id)}`;
-    const header = frame().split("\n").findIndex(line => line.includes("General") && line.includes("Providers"));
-    await key("\x1b[B".repeat(100));
+    const header = frame().split("\n").findIndex(line => line.includes("Display") && line.includes("Work preferences"));
+    // A burst can span several Ink frames. Wait for the final frame without sending more input.
+    const hold = async (arrow: string, reached: () => boolean) => {
+      stdin.write(arrow.repeat(100));
+      const deadline = performance.now() + 2000;
+      while (!reached() && performance.now() < deadline) await Bun.sleep(16);
+      expect(reached()).toBe(true);
+    };
+    await hold("\x1b[B", () => viewport.scrollTop === bottom(viewport) && frame().includes(lastLabel));
     expect(frame()).toContain(lastLabel);
     expect(scrolls(ink.rootNode)).toHaveLength(1);
     expect(viewport.scrollHeight).toBeGreaterThan(viewport.scrollViewportHeight);
@@ -71,16 +78,17 @@ test("config keeps one bounded viewport through held navigation, resizing and ta
       expect(viewport.scrollTop).toBe(bottom(viewport));
       expect(viewport.pendingScrollDelta || 0).toBe(0);
     }
-    await key("\x1b[A".repeat(100)); expect(viewport.scrollTop).toBe(0);
+    await hold("\x1b[A", () => viewport.scrollTop === 0 && frame().includes(BINDING_DEFINITIONS[0]!.label.en));
+    expect(viewport.scrollTop).toBe(0);
     // Keep legacy long-form tabs scrollable while the config shell/header stays fixed.
-    await key("\x1b"); await key("\x1b[D"); await key("\x1b[D"); await key("\r");
+    await key("\x1b"); await key("\x1b[D"); await key("\r");
     expect(scrolls(ink.rootNode)).toHaveLength(1);
-    stdout.rows = 12; stdout.emit("resize"); await wait(); await wait();
+    stdout.rows = 9; stdout.emit("resize"); await wait(); await wait();
     const generalViewport = scrolls(ink.rootNode)[0];
     expect(bottom(generalViewport)).toBeGreaterThan(0);
     await key("\x1b[6~");
     expect(generalViewport.scrollTop).toBeGreaterThan(0);
-    expect(frame()).toContain("General"); expect(frame()).toContain("Providers");
+    expect(frame()).toContain("Display"); expect(frame()).toContain("Work preferences");
     await key("\x1b"); await key("\x1b");
   } finally {root.unmount(); root.cleanup(); stdin.destroy(); stdout.destroy(); stderr.destroy();}
 }, 15000);

@@ -108,9 +108,11 @@ class ContextWindow:
             self.last_compaction_error = "not_enough_foldable_history"
             return False
 
+        # The summarizer has no implicit right to read task-scoped sources.
+        from .experience_context import quoted_content
         text_parts = []
         for m in foldable:
-            text_parts.append(f"[{m.get('role', '?')}]: {m.get('content', '')[:300]}")
+            text_parts.append(f"[{m.get('role', '?')}]: {quoted_content(m)[:300]}")
         foldable_text = "\n".join(text_parts)
 
         compact_prompt = (
@@ -254,8 +256,9 @@ class ContextWindow:
             str(item.get("content", "")) for item in reversed(messages)
             if item.get("role") == "user" and item.get("message_type", "") in {"", "conversation"}
         ), "")
+        from .experience_context import quoted_content
         latest_assistant = next((
-            str(item.get("content", "")) for item in reversed(messages)
+            quoted_content(item) for item in reversed(messages)
             if item.get("role") == "assistant" and item.get("content")
         ), "")
         summary = (

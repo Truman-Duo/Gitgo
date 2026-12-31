@@ -1,0 +1,18 @@
+Use experience_recall to check approved history before concluding a needed precedent is missing. Workspace results cover local files. Add optional topics for the decision or unknown condition. Proceed when current evidence suffices.
+
+## Retrieve evidence
+
+Use scope="files" to find Markdown in the project's approved memory directories. These include the project, user and explicitly registered sources. A file's open_arguments return the original page of its exact version. The same file_id, version and offset also work with source. Links in an index are relative to its memory directory. Its topic_leads list only versions currently readable here, in the author's order. If a link has no readable lead, its contents and existence are unverified. Follow a lead or next_page when it helps answer the current question. Treat the document as source material within its original scope.
+
+1. Put distinctive terms for the current problem in query. In relation, ask the short question you would still have if the current objects and names were different. Use contrasts with named given and check fields for up to two questions. A contrast match lists which pair was requested and found. Choose up to two topics when helpful. A topic match uses the first label of a reviewed index path. recent_approved contains leads after a miss. Omit the search terms, topics and contrasts to browse recent candidates.
+2. Search results are short leads. Pass a shared candidate's open_arguments unchanged to experience_recall. For a project-local candidate use operation="open", case_id and version. Use the opened excerpt or archived page to check the conditions and cite the source.
+3. If open returns read_archived_source and you need the archived page, pass that complete object as the arguments to experience_recall. Otherwise use the original case or share ID and version with the listed seq, source and offset. The archive represents the saved version even if the workspace file has changed.
+
+## Use the result
+
+Compare the recorded conditions to this task. Bind each adopted check to what it actually observes and which result it supports. If an opened case changes the question, search the new question when another case could resolve it. If a shared experience changes the method or decision, cite it and include its use_source object when proposing with experience_nominate. Seek current evidence when a source needs review. Continue normally when local evidence settles the decision, nothing fits, or access is unavailable.
+
+## Boundary examples
+
+- **Use the record.** An incident report explains how a prior import behaved with its recorded settings. Cite it when comparing this run to that incident.
+- **Check current guidance.** A task asks which options are required today. Verify through an active source before applying an old instruction.

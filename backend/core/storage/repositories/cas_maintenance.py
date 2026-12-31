@@ -78,6 +78,7 @@ def _cas_reference_inventory(self) -> CasReferenceInventory:
         ("process_dependencies", "artifact_ref"),
         ("history_events", "record_ref"),
         ("lessons", "record_ref"),
+        ("experience_cases", "manifest_ref"),
         ("tool_result_objects", "content_ref"),
         ("session_lineage", "snapshot_ref"),
         ("custom_tool_versions", "spec_ref"),
@@ -217,26 +218,28 @@ def maintain_cas(self: CasMaintenancePort, *, force: bool = False) -> dict:
     self._reserve_authoritative_write(max(4096, len(candidates) * 64))
     deleted: list[str] = []
     reclaimed = 0
-    for digest, path, size in candidates:
-        try:
-            path.unlink()
-            deleted.append(digest)
-            reclaimed += size
-        except FileNotFoundError:
-            deleted.append(digest)
-        except OSError:
-            continue
+    # A case can promote an old Trace object after the initial mark. Check
+    # explicit durable owners under the same write transaction as publication.
+    with self._state_lock, authoritative_transaction(self._state):
+        for digest, path, size in candidates:
+            if self._state.execute(
+                "SELECT 1 FROM object_refs WHERE digest=? LIMIT 1", (digest,),
+            ).fetchone():
+                continue
+            try:
+                path.unlink()
+                deleted.append(digest)
+                reclaimed += size
+            except FileNotFoundError:
+                deleted.append(digest)
+            except OSError:
+                continue
+        if deleted:
+            self._state.executemany(
+                "DELETE FROM objects WHERE digest=?",
+                [(digest,) for digest in deleted],
+            )
     if deleted:
-        with self._state_lock:
-            with authoritative_transaction(self._state):
-                self._state.executemany(
-                    "DELETE FROM object_refs WHERE digest=?",
-                    [(digest,) for digest in deleted],
-                )
-                self._state.executemany(
-                    "DELETE FROM objects WHERE digest=?",
-                    [(digest,) for digest in deleted],
-                )
         with self._health_lock:
             if self._cas_bytes_hint is not None:
                 self._cas_bytes_hint = max(0, self._cas_bytes_hint - reclaimed)

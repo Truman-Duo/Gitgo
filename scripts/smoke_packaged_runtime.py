@@ -117,7 +117,8 @@ def state_inventory(root: Path, workspace: Path, executable: Path) -> dict:
     """Read-only failure evidence; never open a writer to identify a store."""
     from backend.core.storage.paths import _existing_project_identity, _read_project_id
     identities = {}
-    for role, path in (("workspace", workspace), ("host_cwd", Path.cwd()),
+    for role, path in (("workspace", workspace), ("maintenance_catalog", root / "maintenance-catalog"),
+                       ("host_cwd", Path.cwd()),
                        ("daemon_cwd", executable.parent)):
         try:
             identity = _existing_project_identity(path)
@@ -129,6 +130,24 @@ def state_inventory(root: Path, workspace: Path, executable: Path) -> dict:
     return {"state_databases": sorted(str(path.relative_to(root)) for path in
             (root / "state" / "projects").glob("*/state.sqlite3")),
             "identity_candidates": identities}
+
+
+def continuity_stores(root: Path, workspace: Path) -> tuple[list[Path], list[Path]]:
+    """Accept the fixture's project and its optional ten-second maintenance catalog."""
+    def identity(path):
+        return str(uuid.UUID((path / ".gitgo" / "project-id").read_text(encoding="ascii").strip()))
+
+    projects = root / "state" / "projects"
+    conversation = projects / identity(workspace)
+    maintenance = root / "maintenance-catalog"
+    catalogs = [projects / identity(maintenance)] if (maintenance / ".gitgo" / "project-id").is_file() else []
+    if conversation in catalogs:
+        raise AssertionError("The workspace and maintenance catalog share a project identity")
+    expected = {conversation, *catalogs}
+    actual = set(projects.iterdir())
+    if actual != expected or not all(path.is_dir() for path in actual):
+        raise AssertionError(f"Unexpected project stores: {sorted(str(path) for path in actual)}")
+    return [conversation], catalogs
 
 
 def smoke(executable: Path) -> None:
@@ -145,6 +164,11 @@ def smoke(executable: Path) -> None:
         "from backend.core.loop.permission_broker import _runtime_implementation_digest;"
         "from backend.core.workbench.sheets import _validate;"
         "from backend.core.native_sandbox import get_native;"
+        "from backend.core.native_diff import DiffLibrary,installed_path;"
+        "from backend.core.text_diff import unified_diff;"
+        "assert DiffLibrary(installed_path()).matches(['a','b'],['x','a','b'])==[(0,1,2),(2,3,0)];"
+        "a=[str(i) for i in range(1200)];b=a.copy();b[123]='changed';"
+        "assert '+changed' in list(unified_diff(a,b,fromfile='a',tofile='b'));"
         "import sys;caps=get_native().call(op='capabilities');assert caps['abi']==1;"
         "assert sys.platform!='linux' or (caps.get('linux_cgroup_version')==3 and caps.get('linux_filter_version')==1 and caps.get('linux_directory_version')==1);"
         "_validate({'nbformat':4,'nbformat_minor':5,'metadata':{},'cells':[]});"
@@ -311,10 +335,13 @@ def smoke(executable: Path) -> None:
             client.close()
 
         observe("host_closed")
-        project_ids = list((root / "state" / "projects").glob("*/state.sqlite3"))
-        if len(project_ids) != 1:
-            raise RuntimeError(f"packaged Daemon did not create one state database: {project_ids}; "
-                f"stage evidence={json.dumps(observations, ensure_ascii=True)}")
+        try:
+            stores, _ = continuity_stores(root, workspace)
+            if not (stores[0] / "state.sqlite3").is_file():
+                raise FileNotFoundError("Missing packaged workspace state database")
+        except (AssertionError, OSError, ValueError) as exc:
+            raise RuntimeError(f"Unexpected packaged project storage: {exc}; "
+                f"stage evidence={json.dumps(observations, ensure_ascii=True)}") from exc
 
     print("Packaged Host/Daemon/tool-runner smoke passed")
 

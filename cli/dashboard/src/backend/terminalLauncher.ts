@@ -12,7 +12,9 @@ export type ExecutableIdentity = {verified: boolean; files: {path: string; sha25
   directories?: {path: string; files: string[]}[]};
 export type TerminalOption = {id: string; label: string; available: boolean; command: string; args: string[]; identity?: ExecutableIdentity};
 export type TerminalInventory = {
-  display_metrics?: {kind: string; font: string; codepoint_widths: Record<string, number>} | null;
+  display_metrics?: {
+    kind: string; font: string; codepoint_widths: Record<string, number>; missing_marker_glyphs?: string[];
+  } | null;
   platform: string; options: TerminalOption[]; selected: string; configured: boolean;
   effective: TerminalOption; warnings: string[];
 };
@@ -35,9 +37,23 @@ export function assertInteractiveTerminal(input: {isTTY?: boolean}, output: {isT
   }
 }
 
-/** Make Windows console input bytes deterministic before Bun/Ink reads stdin. */
-export function ensureWindowsUtf8Console(platform: NodeJS.Platform = process.platform): void {
-  if (platform !== "win32") return;
+async function windowsConsolePages(): Promise<[number, number] | undefined> {
+  if (!process.versions.bun) return undefined;
+  // Bun can already have switched both code pages on entry. Query this
+  // console directly; the parent's encoding and environment can differ.
+  const {dlopen} = await import("bun:ffi");
+  const kernel = dlopen("kernel32.dll", {
+    GetConsoleCP: {args: [], returns: "u32"},
+    GetConsoleOutputCP: {args: [], returns: "u32"},
+  });
+  try {
+    return [kernel.symbols.GetConsoleCP(), kernel.symbols.GetConsoleOutputCP()];
+  } finally {
+    kernel.close();
+  }
+}
+
+function setConsoleUtf8(): void {
   try {
     execFileSync("chcp.com", ["65001"], {
       encoding: "utf8", windowsHide: true, timeout: 2500,
@@ -47,6 +63,23 @@ export function ensureWindowsUtf8Console(platform: NodeJS.Platform = process.pla
     // The strict prompt digest/Host validation still fails closed if a custom
     // terminal does not expose chcp (for example an SSH pseudo-terminal).
   }
+}
+
+/** Make Windows console input bytes deterministic before Bun/Ink reads stdin. */
+export async function ensureWindowsUtf8Console(
+  platform: NodeJS.Platform = process.platform,
+  interactive = Boolean(process.stdout.isTTY || process.stdin.isTTY),
+  readPages = windowsConsolePages,
+  apply = setConsoleUtf8,
+): Promise<void> {
+  if (platform !== "win32" || !interactive) return;
+  try {
+    const pages = await readPages();
+    if (pages?.[0] === 65001 && pages[1] === 65001) return;
+  } catch {
+    // Some Bun builds or system policies do not permit native bindings.
+  }
+  apply();
 }
 
 const DEFAULT_CONFIG: TerminalLauncherConfig = {
@@ -194,7 +227,7 @@ const HANDOFF_ENV = ["GITGO_CONFIG_PATH", "GITGO_STATE_HOME", "GITGO_LLM_CONFIG_
   "GITGO_LAUNCH_SESSION", "GITGO_LAUNCH_SESSION_TOKEN",
   "GITGO_FRONTEND_ORIGIN",
   "GITGO_LLM_SECRET_PATH", "GITGO_PYTHON", "GITGO_BUN", "GITGO_HOST_EXECUTABLE",
-  "GITGO_INSTALL_ROOT", "GITGO_RIPGREP_PATH", "GITGO_NO_COLOR", "FORCE_COLOR", "NO_COLOR", "TERM"];
+  "GITGO_INSTALL_ROOT", "GITGO_RIPGREP_PATH", "GITGO_ALT_SCREEN", "GITGO_NO_COLOR", "FORCE_COLOR", "NO_COLOR", "TERM"];
 
 function terminalEnvironment(config: TerminalLauncherConfig): NodeJS.ProcessEnv {
   if (!["git_bash", "git_bash_console"].includes(config.terminal)) return process.env;
@@ -244,17 +277,17 @@ export async function relaunchInConfiguredTerminal(
   try {
     // The Host resolves candidates. Never search cwd/PATH again at launch.
     const command = isAbsolute(child.command) && existsSync(child.command) ? child.command : "";
-    if (!command) return {launched: false, message: "Selected terminal is unavailable; continuing here. Choose another in /config → General."};
+    if (!command) return {launched: false, message: "Selected terminal is unavailable; continuing here. Choose another in /prefs work."};
     if (config.identity) {
       if (!config.identity.verified || !config.identity.files.length ||
           !config.identity.files.some(file => resolve(file.path).toLowerCase() === resolve(command).toLowerCase()) ||
           config.identity.files.some(file => createHash("sha256").update(readFileSync(file.path)).digest("hex") !== file.sha256) ||
           config.identity.directories?.some(directory => JSON.stringify(readdirSync(directory.path)
             .filter(name => name.toLowerCase().endsWith(".dll")).sort()) !== JSON.stringify([...directory.files].sort()))) {
-        return {launched: false, message: "TERMINAL_IDENTITY_CHANGED: terminal files changed after verification; continuing here. Rescan in /config → General."};
+        return {launched: false, message: "TERMINAL_IDENTITY_CHANGED: terminal files changed after verification; continuing here. Rescan in /prefs work."};
       }
     } else if (["git_bash", "git_bash_console"].includes(config.terminal)) {
-      return {launched: false, message: "TERMINAL_IDENTITY_UNVERIFIED: Git Bash has no verified identity; continuing here. Rescan in /config → General."};
+      return {launched: false, message: "TERMINAL_IDENTITY_UNVERIFIED: Git Bash has no verified identity; continuing here. Rescan in /prefs work."};
     }
     if(process.platform==='win32'&&child.args.includes(DASHBOARD_TERMINAL_PROFILE))ensureDashboardTerminalProfile();
     const directory = mkdtempSync(join(tmpdir(), "gitgo-terminal-"));
@@ -282,7 +315,7 @@ export async function relaunchInConfiguredTerminal(
         cwd: ["git_bash", "git_bash_console"].includes(config.terminal) ? dirname(command) : process.cwd(),
         env: terminalEnvironment(config),
       });
-      proc.once("error", () => finish(false, "Terminal could not start; continuing here. Choose another in /config → General."));
+      proc.once("error", () => finish(false, "Terminal could not start; continuing here. Choose another in /prefs work."));
       proc.once("exit", code => {
         if (code !== 0) finish(false, `Terminal exited (${code}); continuing here.`);
       });
@@ -292,7 +325,7 @@ export async function relaunchInConfiguredTerminal(
         // existing server, so exit(0) alone is not readiness evidence.
         timer = setInterval(() => {
           if (Date.now() >= deadline) {
-            finish(false, "Terminal did not become ready; continuing here. Change it in /config → General.");
+            finish(false, "Terminal did not become ready; continuing here. Change it in /prefs work.");
             return;
           }
           try {
@@ -309,6 +342,6 @@ export async function relaunchInConfiguredTerminal(
       try { unlinkSync(path); rmdirSync(directory); } catch { /* Expired tickets confer no launch authority. */ }
     }
   } catch {
-    return {launched: false, message: "Terminal launch failed; continuing here. Choose another in /config → General."};
+    return {launched: false, message: "Terminal launch failed; continuing here. Choose another in /prefs work."};
   }
 }

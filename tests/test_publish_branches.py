@@ -158,6 +158,65 @@ def published(remote):
     return result["item"]
 
 
+@pytest.mark.parametrize("action", ["publish", "remote_delete", "archive", "delete"])
+def test_permission_identifies_the_saved_action_instead_of_trusting_model_text(remote, action, monkeypatch):
+    from backend.core.loop.permission_broker import create_permission_request
+    from backend.core.tools.publish_service import build_publish_tools
+    from tests.test_file_feedback_contract import context
+
+    setup, item, bare = remote
+    if action == "remote_delete":
+        item = published(remote)
+    args = {"remote": "review"} if action in ("publish", "remote_delete") else {}
+    if action == "publish":
+        args["remote_branch"] = "work/reviewed"
+    planned = plan(setup, item, "prepare_" + action, **args)["item"]
+    before = git(bare, "show-ref") if action == "remote_delete" else ""
+    tool = build_publish_tools(setup[1])["publish_branch_apply"]
+    process = context(setup[2], [tool.name]).process
+    invocation = {"item_id": item["id"], "request_id": "exact", "expected_revision": planned["revision"]}
+    monkeypatch.setattr(RemoteGit, "observe", lambda *a, **kw: pytest.fail("card contacted remote"))
+    create_permission_request(process, {"tool_name": tool.name, "arguments": invocation,
+        "resource": "publish://unrelated", "purpose": "only look"}, {tool.name: tool}, str(setup[2]))
+    card = process.pending_decision
+    ctx, req = card["display_context"], card["permission_request"]
+    assert ctx["branch_action"] == action and ctx["branch_oid"] == item["candidate_oid"]
+    assert req["approval_scope"] == "exact_invocation"
+    assert [opt["action"] for opt in card["options"]] == ["allow_once", "deny"]
+    assert "only look" not in req["purpose"] and "unrelated" not in req["resource"]
+    assert item["candidate_oid"] in req["purpose"]
+    if args:
+        assert ctx["branch_remote"] == "review"
+        assert ctx["branch_ref"] == "refs/heads/" + args.get("remote_branch", "work/owned")
+        assert ctx["branch_ref"] in req["purpose"] and "remote review" in req["purpose"]
+        assert ("delete" in req["purpose"]) == (action == "remote_delete")
+    else:
+        assert "local branch refs/heads/work/owned" in req["purpose"]
+        assert ("delete" in req["purpose"]) == (action == "delete")
+    assert git(bare, "for-each-ref", "--format=%(objectname) %(refname)") == before
+    assert not process.approval_grants
+
+
+def test_permission_cannot_offer_an_unknown_or_outdated_branch_target(remote):
+    from backend.core.loop.permission_broker import automatic_permission_request
+    from backend.core.tools.publish_service import build_publish_tools
+    from tests.test_file_feedback_contract import context
+
+    setup, item, bare = remote
+    tools = build_publish_tools(setup[1])
+    assert "protected Git" in tools["publish_diff"].description
+    assert "local work branch" in tools["publish_adopt"].description
+    tool = tools["publish_branch_apply"]
+    process = context(setup[2], [tool.name]).process
+    args = {"item_id": item["id"], "request_id": "exact", "expected_revision": item["revision"]}
+    plan(setup, item, "prepare_publish", remote="review")
+    for stale in (args, {**args, "expected_revision": None}, {**args, "item_id": "absent"}):
+        refused = automatic_permission_request(process, tool, stale, str(setup[2]))
+        assert refused["error"] == "TOOL_NOT_STARTED" and not refused["authority_granted"]
+    assert not process.pending_decision and not process.approval_grants
+    assert not git(bare, "for-each-ref")
+
+
 def test_remote_publication_and_delete_are_fixed_separate_explicit_actions(remote):
     setup, item, bare = remote
     item = published(remote)
@@ -221,10 +280,16 @@ def test_remote_delete_lease_refuses_tip_race_after_preflight(remote, monkeypatc
 
 
 def test_private_history_is_never_pushed_as_a_work_branch(setup, tmp_path_factory):
-    (setup[2] / "CLAUDE.md").write_text("private local instructions\n", encoding="utf8")
+    # Keep the fixture independent of core.autocrlf. CRLF in the blob can
+    # fail the earlier whitespace gate before history filtering is reached.
+    (setup[2] / "CLAUDE.md").write_bytes(b"private local instructions\n")
     git(setup[2], "add", "CLAUDE.md")
     git(setup[2], "commit", "-m", "local private instructions")
-    item = adopt(setup, prepare(setup, target_branch="work/owned")["item"])["item"]
+    prepared = prepare(setup, target_branch="work/owned")
+    assert "item" in prepared, prepared
+    adopted = adopt(setup, prepared["item"])
+    assert "item" in adopted, adopted
+    item = adopted["item"]
     bare = tmp_path_factory / "private-history.git"
     git(setup[2], "init", "--bare", str(bare))
     git(setup[2], "remote", "add", "review", str(bare))

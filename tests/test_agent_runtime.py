@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from backend.core.loop.execution_contract import NATIVE_PROCESS, data_broker
 
+import os
 import queue
 import json
 import tempfile
@@ -16,9 +17,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from backend.core.daemon.client import DaemonClient
-from backend.core.daemon import (
-    _background_llm_provider, _start_background_harvest,
-)
 from backend.core.daemon.dispatch import (
     _cmd_loop_status, _cmd_task, _resolve_capability_command,
 )
@@ -393,6 +391,13 @@ class CapabilityLeaseTests(unittest.TestCase):
         self.assertFalse(_apply_host_task_transitions(process, [public_read]))
         self.assertEqual(process.task_kind, "answer")
 
+        nomination = SimpleNamespace(
+            tool_name="experience_nominate", is_error=False,
+            receipt={"effect": "workspace_write", "committed": True},
+        )
+        self.assertFalse(_apply_host_task_transitions(process, [nomination]))
+        self.assertEqual(process.task_kind, "answer")
+
         write = SimpleNamespace(
             tool_name="edit_file", is_error=False,
             receipt={"effect": "workspace_write", "committed": True},
@@ -493,8 +498,10 @@ class PromptAndReasoningStateTests(unittest.TestCase):
         })
         self.assertEqual(unsupported["error"], "PROVIDER_CAPABILITY_UNAVAILABLE")
 
-        with tempfile.TemporaryDirectory() as td, patch.dict(
-            "os.environ", {"GITGO_CONFIG_PATH": str(Path(td) / "config.json")},
+        # Restoring the whole process environment loses inherited empty
+        # values on Windows. Only this in-process config lookup needs a copy.
+        with tempfile.TemporaryDirectory() as td, patch(
+            "os.environ", {**os.environ, "GITGO_CONFIG_PATH": str(Path(td) / "config.json")},
         ):
             configured = tools["configure_capability"].execute({
                 "capability": "web_search", "mode": "searxng",
@@ -567,6 +574,41 @@ class PromptAndReasoningStateTests(unittest.TestCase):
         self.assertEqual(wire[-1]["message_type"], "host_dynamic_envelope")
         self.assertTrue(any(m['role'] == 'assistant' and m['content'] ==
             'I cannot write files because no execution tools exist.' for m in wire))
+
+    def test_experience_capture_guidance_follows_the_current_tool_surface(self):
+        from backend.core.loop.provider_context import decode_records
+        from backend.core.loop.provider_route_runtime import ProviderRouteRuntime
+
+        process = AgentRuntimeFactory.create(RuntimeSpec(
+            role="supervisor", actor_kind="supervisor",
+            capability_profile_id="supervisor.control",
+            ring_level=RingLevel.RING_0,
+            tool_registry=ToolRegistry([]), max_steps=5,
+            task_kind="answer",
+        ))
+        key = 'runtime.experience_nomination'
+        tools = [{"type": "function", "function": {"name": "experience_nominate", "parameters": {}}}]
+        process.active_task_id = 'test-task'
+        process.runtime_preferences['experience_trace_id'] = 'test-run'
+        process.runtime_storage = SimpleNamespace(
+            list_state_refs=lambda *_args, **_kwargs: [],
+        )
+        process.session.append_assistant('', tool_calls=[{'id': 'read-5', 'type': 'function',
+            'function': {'name': 'read_file', 'arguments': '{"path":"reports/setup.md"}'}}])
+        process.session.append_tool_result('Matched setup.', tool_name='read_file', tool_call_id='read-5')
+        route = ProviderRouteRuntime(process, process.session, None, 'fixture', None, lambda: None)
+        route.prepare_envelope(tools)
+        wire = process.session.to_provider_messages(dynamic_envelope=route.request_envelope('fixture'))
+        current = decode_records(wire)
+        self.assertIn('Routine work can finish without a nomination', current[key])
+        self.assertNotIn('runtime.experience_evidence', current)
+        self.assertFalse(any(item.get('message_type') == 'host_experience_capture_review' for item in wire))
+        restricted = _build_current_turn_envelope(process, [])
+        self.assertNotIn(key, restricted.sections)
+        self.assertNotIn('runtime.experience_evidence', restricted.sections)
+        self.assertFalse(restricted.transient)
+        process.session.append_tool_result('Staged for review.', tool_name='experience_nominate', tool_call_id='nom-6')
+        self.assertFalse(_build_current_turn_envelope(process, tools).transient)
 
     def test_pre_contract_snapshot_explains_admission_is_not_final_capability(self):
         process = AgentRuntimeFactory.create(RuntimeSpec(
@@ -812,11 +854,19 @@ class HostCompletionTests(unittest.TestCase):
         ))
 
     def test_action_requires_claim_effect_receipt_and_evidence(self):
+        from backend.core.loop.completion_protocol import HostCompletionEvidence
+
         process = self._action_process()
         denied = HostCompletionEvaluator.evaluate(
             process, "TASK_COMPLETE", [],
         )
         self.assertFalse(denied.allowed)
+
+        process.tool_receipts.append({
+            "receipt_id": "nomination-receipt", "tool_name": "experience_nominate",
+            "succeeded": True, "committed": True, "effect": "workspace_write",
+        })
+        self.assertFalse(HostCompletionEvidence.collect(process).action_receipt_ids)
 
         process.successful_actions = 1
         process.tool_receipts.append({
@@ -1394,129 +1444,6 @@ class MailboxTests(unittest.TestCase):
 
 
 class AmbiguousReplayTests(unittest.TestCase):
-    def test_background_provider_reuses_foreground_runtime(self):
-        existing = object()
-        daemon_ctx = {"llm": existing}
-        self.assertIs(_background_llm_provider(daemon_ctx), existing)
-
-    def test_background_provider_lazily_resolves_active_config(self):
-        configured = SimpleNamespace(
-            base_url="https://example.invalid",
-            api_key="secret",
-            model_id="background-model",
-            protocol="openai_responses",
-            runtime_capabilities=lambda: {
-                "context_window": 128000,
-                "max_output_tokens": 4096,
-            },
-        )
-        daemon_ctx = {"llm": None}
-        with patch(
-            "backend.core.llm_config.LLMConfigManager.get_active",
-            return_value=configured,
-        ):
-            runtime = _background_llm_provider(daemon_ctx)
-        self.assertIs(daemon_ctx["llm"], runtime)
-        self.assertEqual(runtime._model, "background-model")
-        self.assertEqual(runtime.protocol.value, "openai_responses")
-
-    def test_background_harvest_returns_result_through_daemon_queue(self):
-        events = queue.Queue()
-        daemon_ctx = {}
-        lesson = SimpleNamespace(id="lesson-background")
-
-        class ImmediateThread:
-            def __init__(self, *, target, **_kwargs):
-                self.target = target
-
-            def start(self):
-                self.target()
-
-        batch = [{"signal_id": "signal-1"}]
-        with patch(
-            "backend.core.knowledge.harvest.lease_harvest_signals",
-            return_value=batch,
-        ), patch(
-            "backend.core.knowledge.harvest.mark_harvest_triggered",
-        ) as marked, patch(
-            "backend.core.knowledge.harvest.harvest_llm_summary",
-            return_value=[lesson],
-        ), patch(
-            "backend.core.knowledge.lesson.LessonManager.save_pending",
-        ) as saved, patch(
-            "backend.core.knowledge.harvest.complete_harvest",
-        ) as completed, patch(
-            "backend.core.knowledge.harvest.stage_harvest_proposal",
-            return_value={"proposal_id": "proposal-1", "proposal_version": "version-1"},
-        ) as staged:
-            started = _start_background_harvest(
-                daemon_ctx,
-                event_queue=events,
-                provider=object(),
-                workspace_path="C:/workspace",
-                project_name="project",
-                signal_type="lesson_trigger",
-                thread_factory=ImmediateThread,
-            )
-
-        self.assertTrue(started)
-        self.assertTrue(daemon_ctx["knowledge_harvest_inflight"].startswith("harvest_"))
-        marked.assert_called_once_with("project")
-        saved.assert_not_called()
-        completed.assert_not_called()
-        staged.assert_called_once_with("project", ["signal-1"], [lesson], summary_report={})
-        result = events.get_nowait()
-        self.assertEqual(result["event"], "knowledge_harvest_result")
-        self.assertEqual(result["status"], "awaiting_confirmation")
-        self.assertEqual(result["count"], 1)
-        self.assertEqual(result["proposal"]["proposal_version"], "version-1")
-
-    def test_background_harvest_does_not_start_a_second_worker(self):
-        daemon_ctx = {"knowledge_harvest_inflight": "harvest-existing"}
-        with patch(
-            "backend.core.knowledge.harvest.lease_harvest_signals",
-        ) as lease:
-            started = _start_background_harvest(
-                daemon_ctx,
-                event_queue=queue.Queue(),
-                provider=object(),
-                workspace_path="C:/workspace",
-                project_name="project",
-                signal_type="lesson_trigger",
-            )
-        self.assertFalse(started)
-        lease.assert_not_called()
-
-    def test_background_harvest_releases_lease_when_worker_cannot_start(self):
-        events = queue.Queue()
-        daemon_ctx = {}
-
-        def broken_thread(**_kwargs):
-            raise RuntimeError("thread unavailable")
-
-        with patch(
-            "backend.core.knowledge.harvest.lease_harvest_signals",
-            return_value=[{"signal_id": "signal-1"}],
-        ), patch(
-            "backend.core.knowledge.harvest.mark_harvest_triggered",
-        ), patch(
-            "backend.core.knowledge.harvest.fail_harvest",
-        ) as failed:
-            started = _start_background_harvest(
-                daemon_ctx,
-                event_queue=events,
-                provider=object(),
-                workspace_path="C:/workspace",
-                project_name="project",
-                signal_type="lesson_trigger",
-                thread_factory=broken_thread,
-            )
-
-        self.assertFalse(started)
-        self.assertNotIn("knowledge_harvest_inflight", daemon_ctx)
-        failed.assert_called_once_with("project", ["signal-1"], "thread unavailable")
-        self.assertEqual(events.get_nowait()["reason"], "worker_start_failed")
-
     def test_native_task_admission_publishes_resolved_llm_for_background_work(self):
         manager = AgentProcessManager()
         events = queue.Queue()
@@ -1645,3 +1572,110 @@ class AmbiguousReplayTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_configure_capability_receipt_separates_validation_from_an_uncertain_save(tmp_path_factory, monkeypatch):
+    from backend.core.config import ConfigManager
+    from backend.core.loop.execution_context import ExecutionContext
+    from backend.core.loop.event_bus import EventBus
+    from backend.core.loop.permission_broker import create_permission_request, grant_from_decision
+    from backend.core.loop.tool_pipeline import ToolPipeline
+
+    process = AgentRuntimeFactory.create(RuntimeSpec(
+        role="supervisor", actor_kind="supervisor", capability_profile_id="supervisor.control",
+        ring_level=RingLevel.RING_0, tool_registry=ToolRegistry(CapabilityProfiles.resolve_tools("supervisor.control")),
+        max_steps=5, task_id="check-configuration", task_kind="answer", model_id="local",
+        runtime_preferences={"provider_capabilities": {"hosted_web_search": False}},
+    ))
+    tool = _build_internal_tools(process)["configure_capability"]
+    ctx = ExecutionContext(process=process, session=process.session, workspace_path=str(tmp_path_factory),
+                           event_bus=EventBus(), artifacts={"tool_catalog": {tool.name: tool}})
+
+    def invoke(mode, execution):
+        args = {"capability": "web_search", "mode": mode}
+        create_permission_request(process, {"tool_name": tool.name, "arguments": args,
+            "purpose": "Check local settings"}, {tool.name: tool}, str(tmp_path_factory))
+        assert grant_from_decision(process, process.pending_decision, "allow_once")
+        process.pending_decision = None
+        return ToolPipeline().execute({"id": execution, "name": tool.name, "args": args},
+                                      tool, ctx, execution)
+
+    saved = []
+    def fail_save(cfg):
+        saved.append(cfg.web_search_mode)
+        raise OSError("save result unavailable")
+    monkeypatch.setattr(ConfigManager, "save", fail_save)
+    for i, args in enumerate(({"capability": "unsupported"}, {"mode": "other"}, {"mode": "auto"},
+                             {"mode": "provider"}, {"mode": "searxng"}, {"mode": "auto", "endpoint": "bad"},
+                             {"mode": "searxng", "endpoint": "https://["},
+                             {"mode": "auto", "engine": "unsupported"})):
+        error = tool.execute({"capability": "web_search", **args})
+        assert error["effect_state"] == "not_committed" and error["execution_state"] == "not_started", i
+    rejected = invoke("auto", "no-provider")
+    assert rejected.receipt["error_code"] == "WEB_SEARCH_PROVIDER_NOT_CONFIGURED"
+    assert rejected.receipt["business_state"] == "failed"
+    assert rejected.receipt["effect_state"] == rejected.diagnostics["effect_state"] == "not_committed"
+    assert rejected.receipt["execution_state"] == "not_started"
+    assert not saved
+    uncertain = invoke("disabled", "save-error")
+    assert saved == ["disabled"]
+    assert uncertain.receipt["effect_state"] == "ambiguous" and uncertain.receipt["execution_state"] == "unknown"
+
+    from backend.core.loop.tool_result_support import search_change_evidence
+    automatic = {"capability": "web_search", "mode": "auto"}
+    off = {"capability": "web_search", "mode": "disabled", "endpoint": "https://private.invalid"}
+    assert search_change_evidence(rejected, automatic) == {
+        "mode": "auto", "state": "not_saved", "reason": "search_source_required",
+    }
+    for mode, reason in (("searxng", "endpoint_required"), ("provider", "hosted_search_unavailable")):
+        result = invoke(mode, "check-" + mode)
+        assert search_change_evidence(result, {**automatic, "mode": mode}) == {
+            "mode": mode, "state": "not_saved", "reason": reason,
+        }
+    for details, reason in (({"field": "endpoint"}, "invalid_endpoint"),
+                            ({"engine": "private-engine-name"}, "unsupported_engine"), ({}, None)):
+        rejected.data["error_info"]["details"] = details
+        change = search_change_evidence(rejected, automatic)
+        assert change.get("reason") == reason and "private" not in str(change)
+    assert search_change_evidence(uncertain, off) == {"mode": "disabled", "state": "unconfirmed"}
+    monkeypatch.setattr(ConfigManager, "save", lambda cfg: saved.append(cfg.web_search_mode))
+    confirmed = invoke("disabled", "saved")
+    assert search_change_evidence(confirmed, off) == {"mode": "disabled", "state": "saved"}
+    assert search_change_evidence(confirmed, automatic)["state"] == "unconfirmed"
+    denied = SimpleNamespace(tool_name="configure_capability", receipt={
+        "error_code": "TOOL_PERMISSION_DENIED", "execution_state": "not_started",
+    })
+    assert search_change_evidence(denied, automatic) is None
+    denied.receipt["tool_approval"] = {"user_action": "deny"}
+    assert search_change_evidence(denied, automatic) == {"mode": "auto", "state": "declined"}
+    confirmed.receipt["evidence_state"] = "failed"
+    assert search_change_evidence(confirmed, off)["state"] == "unconfirmed"
+    confirmed.receipt.pop("execution_contract")
+    assert search_change_evidence(confirmed, off) is None
+
+
+def test_turn_action_receipt_follows_task_not_last_tool_or_process():
+    from backend.core.loop.runtime_outcomes import _make_result
+    from backend.core.loop.session import AgentSession
+    process = AgentRuntimeFactory.create(RuntimeSpec(
+        role="supervisor", actor_kind="supervisor", capability_profile_id="supervisor.control",
+        ring_level=RingLevel.RING_0, tool_registry=ToolRegistry(CapabilityProfiles.resolve_tools("supervisor.control")),
+        max_steps=5, task_id="task", task_kind="answer", model_id="local",
+    ))
+    session = AgentSession()
+    def outcome():
+        return _make_result(process, session, "answer", outcome_status=OutcomeStatus.COMPLETED)["metadata"]
+
+    change = {"mode": "disabled", "state": "saved"}
+    approved = {"tool_name": "configure_capability", "tool_approval": {"task_id": "task"},
+                "task_id": "task", "web_search_change": change}
+    process.tool_receipts.extend([{**approved, "tool_name": "read_file"},
+                                  {**approved, "task_id": "previous"},
+                                  {**approved, "tool_approval": {"task_id": "previous"}}])
+    assert "web_search_change" not in outcome()
+    process.tool_receipts.append({k:v for k,v in approved.items() if k != "tool_approval"})
+    process._turn_tool_receipts_start = len(process.tool_receipts)
+    process.tool_receipts.append({"tool_name": "read_file", "succeeded": False})
+    assert outcome()["web_search_change"] == change
+    process.tool_receipts.append({**approved, "web_search_change": {"mode": "auto", "state": "declined"}})
+    assert "web_search_change" not in outcome()

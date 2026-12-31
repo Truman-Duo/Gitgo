@@ -82,6 +82,21 @@ def request(fixture):
         'resource': 'capability://read_file', 'purpose': 'Read this note'}, {tool.name: tool}, str(root))
 
 
+@pytest.mark.parametrize('automatic', [True, False])
+def test_only_host_generated_permission_purpose_is_translatable(fixture, automatic):
+    from backend.core.loop.permission_broker import automatic_permission_request
+    process, tool, root, args, _ = fixture
+    purpose = 'use read_file to continue the current task'
+    if automatic:
+        automatic_permission_request(process, tool, args, str(root))
+    else:
+        create_permission_request(process, {'tool_name': tool.name, 'arguments': args, 'purpose': purpose,
+            'purpose_template': 'use_tool'}, {tool.name: tool}, str(root))
+    decision = process.pending_decision
+    assert decision['display_context'].get('purpose_template') == ('use_tool' if automatic else None)
+    assert decision['permission_request']['purpose'] == purpose
+
+
 def approve(fixture, scope='allow_once'):
     process, _, _, _, _ = fixture
     request(fixture)
@@ -110,6 +125,70 @@ def test_capture_is_metadata_only_and_serializable(fixture, monkeypatch):
     card = request(fixture)
     assert json.loads(json.dumps(card))['permission_request']['read_binding']['version'] == 1
     assert len(fixture[0]._read_approval_pins) == 1
+
+
+@pytest.fixture
+def lock_root(fixture, tmp_path_factory):
+    from types import SimpleNamespace
+
+    state = tmp_path_factory / 'state'
+    fixture[0]._manager = SimpleNamespace(
+        storage=SimpleNamespace(paths=SimpleNamespace(state_home=state)), session_store=None,
+    )
+    return state / 'mutation-locks'
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows metadata handle prevents replacement')
+@pytest.mark.parametrize('finish', ['revoke', 'expire', 'use'])
+def test_read_pin_shares_only_the_target_until_last_handle_closes(fixture, lock_root, finish):
+    from backend.core.storage.maintenance import StorageMaintenanceActive
+    from backend.core.tools.file_mutation import mutation_lease
+    from backend.core.tools.file_mutation_batch import file_writer_locks
+
+    process, _, root, args, _ = fixture
+    target = root / args['path']
+    other = root / 'other.txt'
+
+    def cannot_write():
+        with pytest.raises(StorageMaintenanceActive):
+            with file_writer_locks(root, [other, target], {'_mutation_lock_root': lock_root}):
+                pytest.fail('writer bypassed an active pin')
+        with mutation_lease(lock_root, other, exclusive=True):
+            pass
+
+    if finish == 'use':
+        approve(fixture)
+        with AdmissionResources() as admission:
+            assert admit(fixture, admission) == ([], None)
+            revoke_read_requests(process)
+            cannot_write()
+    else:
+        request(fixture)
+        with mutation_lease(lock_root, target, exclusive=False):
+            cannot_write()
+        cannot_write()
+        if finish == 'expire':
+            pin, = process._read_approval_pins.values()
+            pin.deadline = 0
+            assert not pin.live()
+        else:
+            revoke_read_requests(process)
+    with mutation_lease(lock_root, target, exclusive=True):
+        pass
+    assert not (root / '.gitgo').exists()
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows metadata handle prevents replacement')
+def test_writer_prevents_read_approval_without_publishing_a_decision(fixture, lock_root):
+    from backend.core.tools.file_mutation import mutation_lease
+
+    process, _, root, args, _ = fixture
+    with mutation_lease(lock_root, root / args['path'], exclusive=True):
+        out = request(fixture)
+        assert out['error'] == 'FILE_MUTATION_BUSY' and not out['authority_granted']
+        assert (out['execution_state'], out['effect_state']) == ('not_started', 'not_committed')
+        assert not process.pending_decision and not process._read_approval_pins
+    assert request(fixture)['permission_request']['read_binding']['version'] == 1
 
 
 @pytest.mark.parametrize('handler', [read_file, file_read])
@@ -337,6 +416,10 @@ def test_pending_read_card_names_actual_file_and_exact_task_scope(fixture):
     assert card['permission_request']['resource'] == resource
     assert resource in card['permission_request']['api_details']
     assert card['permission_request']['approval_scope'] == 'exact_read_object_and_arguments'
+    deadline = card['permission_request']['expires_at']
+    options = {v['action']: v for v in fixture[0].pending_decision['options']}
+    assert deadline in options['allow_task']['principle']
+    assert deadline in options['allow_once']['reversibility']
 
 
 def test_expiry_timer_releases_waiting_directory_without_another_call(fixture):
@@ -499,3 +582,170 @@ def test_launch_failure_keeps_approved_read_pins_until_cleanup_confirmed(fixture
         for owner in _RETAINED_ADMISSIONS.pop(key, []):
             owner.close()
     (root / args['path']).rename(root / 'released-after-confirmation.txt')
+
+
+def test_recovered_read_is_present_but_cannot_offer_a_lost_object(fixture):
+    from backend.core.loop.permission_broker import pending_for_display, project_stored_permissions
+    process = fixture[0]
+    request(fixture)
+    before = deepcopy(process.pending_decision)
+    stored = {process.process_id: {"pending_decision": process.pending_decision}}
+    assert pending_for_display(process.pending_decision, process) == before
+    projected = project_stored_permissions(stored)[process.process_id]["pending_decision"]
+    assert projected["display_context"]["approval_unavailable"] == "read_binding_lost"
+    assert projected["options"] == before["options"]
+    assert projected["decision_id"] == before["decision_id"]
+    assert stored[process.process_id]["pending_decision"] == before
+    revoke_read_requests(process)
+    assert pending_for_display(process.pending_decision, process) == projected
+    assert process.pending_decision == before
+
+
+def test_public_envelope_and_copied_card_cannot_replace_the_live_read_pin(fixture):
+    process = fixture[0]
+    public = request(fixture)
+    live = process.pending_decision
+    assert public['permission_request']['read_binding']
+    assert grant_from_decision(process, public, 'allow_once') is None
+    assert grant_from_decision(process, deepcopy(live), 'allow_once') is None
+    assert not process.approval_grants
+    assert grant_from_decision(process, live, 'allow_once')
+
+
+@pytest.mark.parametrize("outcome", ["retry_once", "retry_task", "expired", "deny", "unknown"])
+def test_read_decision_checkpoint_preserves_only_the_live_uncommitted_request(fixture, outcome):
+    from queue import Queue
+    from types import SimpleNamespace
+    from backend.core.daemon.dispatch import _cmd_task
+    from backend.core.loop.permission_broker import matching_grant, pending_for_display
+    from backend.core.storage import StorageCommitUnknown
+
+    process, tool, root, args, _ = fixture
+    process.parent_id = "coordinator"
+    request(fixture)
+    pending = process.pending_decision
+    record = pending["permission_request"]
+    pin = current_pin(process, record)
+    assert pin and pin.grant_id is None
+    deadline = pin.deadline
+    process.status = ProcessStatus.AWAITING_USER
+    action = {"retry_task": "allow_task", "deny": "deny"}.get(outcome, "allow_once")
+    chosen = next(i for i, opt in enumerate(pending["options"], 1) if opt["action"] == action)
+    attempted, visible, resumed = [], [], []
+
+    class Store:
+        def save_process_checkpoint(self, current):
+            attempted.extend(deepcopy(current.approval_grants))
+            visible.append(matching_grant(process, tool.name, args, per_invocation=True, tool=tool))
+            if len(visible) == 2:
+                return
+            if outcome == "unknown":
+                raise StorageCommitUnknown("decision")
+            if outcome == "expired":
+                pin.deadline = 0
+            raise OSError("storage full")
+
+    events = []
+    ledger = list(process.session.host_ledger)
+    manager = SimpleNamespace(get=lambda key: process, has_continuation=lambda key: True,
+                              resume_child=lambda key, text: resumed.append(key))
+
+    def decide():
+        _cmd_task({"action": "decision", "process_id": process.process_id,
+                   "decision_id": pending["decision_id"], "instruction": f"Choose option {chosen}"},
+                  SimpleNamespace(workspace_path=root), SimpleNamespace(name="test"),
+                  {"apm": manager, "evq": Queue(), "session_store": Store()}, events.append)
+
+    decide()
+    assert not resumed and visible == [None]
+    assert not process.approval_grants
+    if outcome == "unknown":
+        assert events[-1]["error"] == "DECISION_COMMIT_UNKNOWN"
+        assert process.status == ProcessStatus.RECOVERY_REVIEW_REQUIRED
+        assert process.pending_decision is None and not pin.live()
+        assert process.recovery["resume_forbidden"] and not grant_from_decision(process, pending, action)
+        return
+
+    assert events[-1]["error"] == "DECISION_CHECKPOINT_FAILED:storage full"
+    assert process.pending_decision is pending and process.status == ProcessStatus.AWAITING_USER
+    assert process.session.host_ledger == ledger
+    displayed = pending_for_display(pending, process)["display_context"]
+    if outcome in {"deny", "expired"}:
+        assert not pin.live() and displayed["approval_unavailable"] == "read_binding_lost"
+        assert not grant_from_decision(process, pending, "allow_once")
+        return
+
+    (aborted,) = attempted
+    assert not displayed.get("approval_unavailable")
+    assert pin.deadline == deadline and current_pin(process, record) is pin
+    assert pin.grant_id is None and pin.grant_scope is None
+    with AdmissionResources() as admission:
+        assert admit(fixture, admission)[1]["name"] == "APPROVAL_GRANT_INVALID"
+    # Only a new, explicit decision can bind the still-open object.
+    decide()
+    assert resumed == [process.process_id] and visible == [None, None]
+    (grant,) = process.approval_grants
+    assert grant == attempted[-1] and grant["grant_id"] != aborted["grant_id"]
+    assert not grant_from_decision(process, pending, action)
+    assert not grant_is_current(aborted, process, tool)
+    assert grant["expires_at"] == record["expires_at"] and pin.deadline == deadline
+    with AdmissionResources() as admission:
+        assert admit(fixture, admission, args) == ([], None)
+    assert grant["remaining_uses"] == (0 if action == "allow_once" else None)
+
+
+def _deny_card(process):
+    card = process.pending_decision
+    assert card and card["kind"] == "permission"
+    assert grant_from_decision(process, card, "deny") is None
+    process.session.host_ledger.append({"event": "user_decision_received", "kind": "permission",
+        "process_id": process.process_id, "task_id": process.active_task_id, "selected_action": "deny",
+        "decision_id": card["decision_id"], "approval_grant_id": ""})
+    process.pending_decision = None
+    return card["decision_id"]
+
+
+@pytest.mark.parametrize("reset", ["instruction", "task", "tool", "other_target", "narrower"])
+def test_prior_refusal_suppresses_only_unmodified_read_requests(fixture, reset):
+    from backend.core.loop.permission_broker import automatic_permission_request
+
+    process, tool, root, args, ctx = fixture
+    automatic_permission_request(process, tool, args, str(root))
+    original = _deny_card(process)
+    assert not process._read_approval_pins
+    # A tool response, business answer or an instruction for another actor
+    # must not reset the refusal. Changing the purpose is not a new read.
+    process.session.host_ledger.extend([
+        {"event": "user_decision_received", "kind": "clarification", "task_id": process.active_task_id,
+         "process_id": process.process_id, "decision_id": "clarify", "selected_action": "accept"},
+        {"event": "task_user_instruction_received", "process_id": "another", "task_id": process.active_task_id},
+        {"event": "task_user_instruction_received", "process_id": process.process_id, "task_id": "elsewhere"},
+    ])
+    mark = len(process.session.host_ledger)
+    for automatic in (False, True):
+        result = automatic_permission_request(process, tool, args, str(root)) if automatic else request(fixture)
+        assert result["error"] == "TOOL_PERMISSION_DENIED"
+        assert result["error_info"]["details"]["previous_decision_id"] == original
+        assert result["execution_state"] == "not_started" and result["authority_granted"] is False
+    refusal = ToolPipeline().execute({"name": tool.name, "args": args}, tool, ctx, "retry")
+    assert refusal.receipt["error_code"] == "TOOL_PERMISSION_DENIED"
+    assert refusal.receipt["previous_permission_denial_id"] == original
+    assert original in refusal.formatted and not refusal.receipt.get("native_invocations")
+    assert not process.pending_decision and not process._read_approval_pins and not process.approval_grants
+    assert len(process.session.host_ledger) == mark
+    if reset == "instruction":
+        process.session.host_ledger.append({"event": "task_user_instruction_received",
+            "process_id": process.process_id, "task_id": process.active_task_id, "content": "Please ask again."})
+    elif reset == "task":
+        process.active_task_id = "next"
+    elif reset == "tool":
+        tool = replace(tool, timeout=tool.timeout + 1)
+    elif reset == "other_target":
+        args = {"path": "other.txt"}
+    else:
+        args = {**args, "limit": 1}
+    new = automatic_permission_request(process, tool, args, str(root))
+    assert new["status"] == "awaiting_user" and new["decision_id"] != original
+    assert not process.approval_grants and len(process._read_approval_pins) == 1
+    assert _deny_card(process) != original
+    assert not process._read_approval_pins

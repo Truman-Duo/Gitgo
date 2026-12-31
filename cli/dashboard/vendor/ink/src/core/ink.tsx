@@ -17,7 +17,7 @@ import { KeyboardEvent } from './events/keyboard-event.js';
 import { FocusManager } from './focus.js';
 import { emptyFrame, type Frame, type FrameEvent } from './frame.js';
 import { type Rectangle, unionRect } from './layout/geometry.js';
-import { captureActionAt, dispatchClick, dispatchHover, dispatchMouseAction, hitTest, isActionAt } from './hit-test.js';
+import { actionOwner, captureActionAt, dispatchClick, dispatchHover, dispatchMouseAction, hitTest } from './hit-test.js';
 import instances from './instances.js';
 import { LogUpdate } from './log-update.js';
 import {sameRasters, clearRasters, encodeSixel} from './raster.js';
@@ -206,6 +206,8 @@ export default class Ink {
   // so App.tsx's handleMouseEvent is stateless — dispatchHover diffs
   // against this set and mutates it in place.
   private readonly hoveredNodes = new Set<dom.DOMElement>();
+  private hoverPosition: {col: number; row: number} | null = null;
+  private hoveredText: dom.DOMElement | null = null;
   // Set by <AlternateScreen> via setAltScreenActive(). Controls the
   // renderer's cursor.y clamping (keeps cursor in-viewport to avoid
   // LF-induced scroll when screen.height === terminalRows) and gates
@@ -881,6 +883,9 @@ export default class Ink {
     writeDiffToTerminal(this.terminal, optimized, this.altScreenActive && !SYNC_OUTPUT_SUPPORTED);
     const writeMs = performance.now() - tWrite;
 
+    // Scrolling or resizing can put a different control under a stationary pointer.
+    if (this.hoverPosition) this.refreshHover();
+
     // Update blit safety for the NEXT frame. The frame just rendered
     // becomes frontFrame (= next frame's prevScreen). If we applied the
     // selection overlay, that buffer has inverted cells. selActive/hlActive
@@ -1042,6 +1047,8 @@ export default class Ink {
     if (active) {
       this.resetFramesForAltScreen();
     } else {
+      this.hoverPosition = null;
+      this.refreshHover();
       this.repaint();
     }
   }
@@ -1467,11 +1474,12 @@ export default class Ink {
   }
 
   isActionAt(col: number, row: number): boolean {
-    return this.altScreenActive && isActionAt(this.rootNode, col, row);
+    return this.captureActionAt(col, row) !== undefined;
   }
 
   captureActionAt(col: number, row: number) {
-    return this.altScreenActive ? captureActionAt(this.rootNode, col, row) : undefined;
+    return this.altScreenActive ? captureActionAt(this.rootNode, col, row,
+      (x, y) => isEmptyCellAt(this.frontFrame.screen, x, y)) : undefined;
   }
 
   captureMouseAt(col: number, row: number, button: number) {
@@ -1497,7 +1505,21 @@ export default class Ink {
 
   dispatchHover(col: number, row: number): void {
     if (!this.altScreenActive) return;
-    dispatchHover(this.rootNode, col, row, this.hoveredNodes);
+    this.hoverPosition = col >= 0 && row >= 0 ? { col, row } : null;
+    this.refreshHover();
+  }
+
+  private refreshHover(): void {
+    const at = this.hoverPosition;
+    const target = at ? hitTest(this.rootNode, at.col, at.row) : null;
+    const text = target?.nodeName === 'ink-text' && actionOwner(target, true) ? target : null;
+    if (text !== this.hoveredText) {
+      const previous = this.hoveredText;
+      this.hoveredText = text;
+      if (previous?.parentNode) previous._eventHandlers?.onActionHover?.(false);
+      text?._eventHandlers?.onActionHover?.(true);
+    }
+    dispatchHover(target, this.hoveredNodes);
   }
 
   dispatchKeyboardEvent(parsedKey: ParsedKey): boolean {

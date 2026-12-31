@@ -7,12 +7,31 @@ operations, and lazily supervises one daemon runtime per project.
 
 from __future__ import annotations
 
-import json
-import hashlib
 import os
 import sys
-import threading
 import time
+
+# Measure imports as well as service construction. A stalled import cannot
+# report its duration later, so emit the entry point immediately on opt-in.
+_HOST_ENTRY = time.monotonic()
+
+
+def _startup_mark(phase: str) -> None:
+    if os.environ.get("GITGO_STARTUP_TIMING") != "1":
+        return
+    try:
+        print(f"[gitgo-startup] pid={os.getpid()} at_ms={time.time_ns() // 1_000_000} "
+              f"elapsed_ms={round((time.monotonic() - _HOST_ENTRY) * 1000)} phase=host.{phase}",
+              file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass  # A closed diagnostic pipe cannot own the protocol lifecycle.
+
+
+_startup_mark("entry")
+
+import hashlib
+import json
+import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
@@ -27,6 +46,8 @@ from backend.core.unicode_safety import normalize_unicode_text, unicode_integrit
 
 PROTOCOL_VERSION = 1
 from backend.version import __version__ as HOST_VERSION
+
+_startup_mark("imports.ready")
 
 
 @dataclass(frozen=True)
@@ -79,7 +100,7 @@ class NativeHost:
         self._update_requests: dict[str, str] = {}
         from backend.core.application.request_memo import RequestMemo
         self._request_memo = RequestMemo()
-        self._btw_requests: dict[str, tuple[str, str]] = {}
+        self._btw_requests: dict[str, tuple[str, str, bool]] = {}
         self._active_btw: dict[str, tuple[str, str]] = {}
         self._sessions: dict[str, str] = {}
         self._conversation_processes: dict[str, str] = {}
@@ -89,6 +110,11 @@ class NativeHost:
         self._summary_pool = ThreadPoolExecutor(
             max_workers=8, thread_name_prefix="project-summary",
         )
+        self._intake_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="project-documents")
+        self._intake_lock = threading.RLock()
+        self._intake_due: dict[str, tuple[str, float]] = {}
+        self._intake_active = False
+        self._intake_errors: dict[str, str] = {}
         self._summary_lock = threading.RLock()
         self._summary_refresh_lock = threading.Lock()
         self._summary_cache: dict[str, dict] = {}
@@ -100,13 +126,15 @@ class NativeHost:
         # saturated.
         self._summary_inflight: dict[str, Any] = {}
         self._projection_lock = threading.RLock()
-        self._storage_projections: dict[str, Any] = {}
         self._asset_projections: dict[str, tuple[str, list[dict]]] = {}
-        self._storage_projection_inflight: dict[str, Any] = {}
-        self._storage_projection_errors: dict[str, str] = {}
+        self._storage_projection_inflight: dict[tuple[str, str], Any] = {}
+        self._storage_projection_errors: dict[tuple[str, str], str] = {}
+        self._experience_pending_alarms: dict[tuple[str, str], str] = {}
         self.limits = RuntimeLimits.from_environment()
         self.services = ApplicationServices(daemon_online=self.daemon_online,
-                                            prepare_deletion=self._prepare_deletion)
+                                            prepare_deletion=self._prepare_deletion,
+                                            on_experience_pending=self._experience_pending_event,
+                                            stop_event=self._stopping)
         self._maintenance_thread = None
         self._config_fingerprint = self._read_config_fingerprint()
         self._observer = None
@@ -155,12 +183,30 @@ class NativeHost:
             self._conversation_processes.pop(project, None)
 
     def _maintenance_loop(self) -> None:
+        import errno
+        from backend.core.storage import is_storage_contention
+
+        def retryable(exc):
+            if is_storage_contention(exc):
+                return True
+            if isinstance(exc, OSError):
+                return (getattr(exc, "winerror", None) in (32, 33, 121)
+                        or exc.errno in (errno.EBUSY, errno.EAGAIN, errno.EINTR, errno.ETIMEDOUT)
+                        or (type(exc) is OSError and exc.errno is None))
+            # Integrity failures, policy blocks and uncertain commits need recovery.
+            return False
+
         # External editor saves have no process event. A metadata-only watch
         # publishes them through the same event bus as UI writes; deletion
         # maintenance keeps its original ten-second cadence.
         deletion_tick = 0
+        experience_maintenance_blocked = False
+        retry_delays = (1, 2, 4)  # ten-second maintenance periods
+        retries = cooldown = 0
         while not self._stopping.wait(1):
             try:
+                self._check_experience_pending_alarms()
+                self._poll_project_documents()
                 fingerprint = self._read_config_fingerprint()
                 if fingerprint != self._config_fingerprint:
                     self._config_fingerprint = fingerprint
@@ -181,6 +227,28 @@ class NativeHost:
                 if deletion_tick < 10:
                     continue
                 deletion_tick = 0
+                if cooldown:
+                    cooldown -= 1
+                elif not experience_maintenance_blocked:
+                    try:
+                        self.services.experience.maintain()
+                    except Exception as exc:
+                        code = getattr(exc, "code", type(exc).__name__)
+                        if retries < len(retry_delays) and retryable(exc):
+                            delay = retry_delays[retries]
+                            cooldown = delay - 1
+                            retries += 1
+                            self._emit({"type": "event", "payload": {"event": "experience_maintenance_retry",
+                                        "code": code, "retry": retries, "delay_seconds": delay * 10}})
+                        else:
+                            experience_maintenance_blocked = True
+                            self._emit({"type": "event", "payload": {"event": "experience_maintenance_blocked",
+                                        "code": code, "retries": retries}})
+                    else:
+                        if retries:
+                            self._emit({"type": "event", "payload": {"event": "experience_maintenance_recovered",
+                                        "retries": retries}})
+                            retries = 0
                 for change in self.services.maintain_project_lifecycle():
                     self._emit({"type": "event", "payload": {
                         "event": "project_lifecycle_changed", **change,
@@ -202,11 +270,73 @@ class NativeHost:
             client = self._daemons.get(project)
             return bool(client and client.is_running())
 
-    def _emit(self, payload: dict) -> None:
+    def _experience_pending_event(self, project: str, project_id: str) -> None:
+        self._emit({"type": "event", "project": project, "payload": {
+            "event": "experience_pending_changed", "project_id": project_id,
+        }})
+
+    def _track_project_documents(self, project: str, workspace: str, *, refresh=False) -> None:
+        with self._intake_lock:
+            prior = self._intake_due.get(project)
+            if refresh or prior is None or prior[0] != workspace:
+                self._intake_due[project] = (workspace, time.monotonic())
+        self._poll_project_documents()
+
+    def _poll_project_documents(self) -> None:
+        with self._intake_lock:
+            if self._intake_active or self._stopping.is_set() or not self._intake_due:
+                return
+            project, scheduled = min(self._intake_due.items(), key=lambda item: item[1][1])
+            workspace, due = scheduled
+            if due > time.monotonic():
+                return
+            self._intake_active = True
+            job = self._intake_pool.submit(self.services.experience.scan_project_documents, project, workspace)
+
+            def complete(future):
+                failure = ""
+                try:
+                    delay = future.result()
+                except Exception as exc:
+                    delay = 60
+                    failure = getattr(exc, "code", type(exc).__name__)
+                with self._intake_lock:
+                    self._intake_active = False
+                    previous = self._intake_errors.get(project)
+                    if failure:
+                        self._intake_errors[project] = failure
+                    else:
+                        self._intake_errors.pop(project, None)
+                    if self._intake_due.get(project) == scheduled:
+                        if delay is None:
+                            self._intake_due.pop(project, None)
+                        else:
+                            self._intake_due[project] = (workspace, time.monotonic() + delay)
+                if failure and failure != previous and not self._stopping.is_set():
+                    self._emit({"type": "event", "project": project, "payload": {
+                        "event": "experience_intake_blocked", "code": failure,
+                    }})
+
+            job.add_done_callback(complete)
+
+    def _check_experience_pending_alarms(self) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._projection_lock:
+            due = [key for key, deadline in self._experience_pending_alarms.items() if deadline <= now]
+            for key in due:
+                self._experience_pending_alarms.pop(key)
+        for project, project_id in due:
+            # The event invalidates the projection. The next read owns the expiration decision.
+            self._experience_pending_event(project, project_id)
+
+    def _emit(self, payload: dict, *, observe_body: bool = True) -> None:
         envelope = {"protocol_version": PROTOCOL_VERSION, **payload}
         line = dump_protocol_json(envelope, separators=(",", ":"))
         if self._observer is not None:
-            self._observer.recorder.submit("host_protocol", line, json_line=True)
+            observation = line if observe_body else dump_protocol_json({
+                key: envelope[key] for key in ("protocol_version", "type", "request_id", "ok") if key in envelope
+            } | {"body_omitted": True})
+            self._observer.recorder.submit("host_protocol", observation, json_line=True)
             event = payload.get("payload") or {}
             if (self._observer.trial is not None and event.get("event") == "runtime_ack"
                     and event.get("stage") == "admitted"):
@@ -215,14 +345,17 @@ class NativeHost:
             write_utf8_line(self.stdout, line)
 
     def _response(self, request_id: str, *, result: Any = None,
-                  error: dict | None = None) -> None:
+                  error: dict | None = None, observe_body: bool = True) -> None:
         payload = {"type": "response", "request_id": request_id,
                    "ok": error is None}
         if error is None:
             payload["result"] = result
         else:
             payload["error"] = error
-        self._emit(payload)
+        if observe_body:
+            self._emit(payload)
+        else:
+            self._emit(payload, observe_body=False)
 
     def _get_daemon(self, project: str, *, start: bool) -> DaemonClient | None:
         owns_start = False
@@ -270,12 +403,15 @@ class NativeHost:
             # A cold project performs its initial workspace scan before it is
             # ready to accept commands. Keep that timeout separate from the
             # task deadline; progress is forwarded through the listener.
+            _startup_mark("daemon.start")
             client.start(timeout=self.limits.max_daemon_start_seconds)
+            _startup_mark("daemon.ready")
             with self._daemon_lock:
                 self._daemons[project] = client
                 self._daemon_start_errors.pop(project, None)
             return client
         except Exception as exc:
+            _startup_mark("daemon.failed")
             diagnostic = client.diagnostic_tail() if hasattr(client, "diagnostic_tail") else ""
             message = f"Project '{project}' daemon failed to start: {exc}"
             with self._daemon_lock:
@@ -304,6 +440,17 @@ class NativeHost:
         changing a request route does not require a project-process restart.
         """
         with self._daemon_lock:
+            if operation == "provider.route.select":
+                idle = not (self._root_admissions or self._active_processes or self._active_btw)
+                result = self.services.provider_route_select(
+                    **{**arguments, "allow_route_change": idle},
+                )
+                event = ("provider_configuration_changed" if result["route_changed"]
+                         else "provider_request_preferences_changed")
+                self._emit({"type": "event", "project": "", "payload": {
+                    "event": event, **result, "runtime_reload": False,
+                }})
+                return {**result, "runtime_reload": False, "retired_projects": []}
             if operation == "provider.switch":
                 from backend.core.llm_config import LLMConfigManager
                 config = LLMConfigManager.load()
@@ -374,50 +521,56 @@ class NativeHost:
         receipt = event.get("result") or {}
         if event.get("event") == "command_result" and isinstance(receipt, dict) and receipt.get("accepted") is True:
             sidecar_id = sidecar_id or str(receipt.get("sidecar_id") or "")
-        if sidecar_id:
-            request_id = self._btw_requests.get(sidecar_id, ("", ""))[0]
+        private_review = False
+        btw_request = self._btw_requests.get(sidecar_id) if sidecar_id else None
+        if btw_request is not None and btw_request[1] == project:
+            request_id, _, private_review = btw_request
         if task_id:
             request_id = request_id or self._task_requests.get(task_id, ("", ""))[0]
-        if (sidecar_id and isinstance(receipt, dict) and receipt.get("accepted") is True
+        if (sidecar_id and not private_review and isinstance(receipt, dict) and receipt.get("accepted") is True
                 and self._observer is not None and self._observer.trial is not None):
             self._observer.trial.admitted(request_id, receipt)
-        self._emit({"type": "event", "project": project,
-                    "request_id": request_id, "payload": event})
+        message = {"type": "event", "project": project, "request_id": request_id, "payload": event}
+        if private_review:
+            self._emit(message, observe_body=False)
+        else:
+            self._emit(message)
 
     def _storage_projection(self, project: str, workspace: str):
-        """Return a ready full projection or start exactly one background open."""
+        """Only the binding pool owns ready facades. A status poll never waits for an open."""
+        from backend.core.storage import get_storage, peek_storage
+        key = project, workspace
+        try:
+            ready = peek_storage(workspace, wait=False, touch=True)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return None, str(exc), False
         with self._projection_lock:
-            ready = self._storage_projections.get(project)
+            # Surface an open error once. A future poll may attempt a fresh
+            # read, without caching a transient failure for the Host lifetime.
+            error = self._storage_projection_errors.pop(key, "")
             if ready is not None:
                 return ready, "", False
-            error = self._storage_projection_errors.get(project, "")
             if error:
                 return None, error, False
-            future = self._storage_projection_inflight.get(project)
-            if future is None:
-                from backend.core.storage import get_storage
+            if key not in self._storage_projection_inflight:
                 future = self._summary_pool.submit(get_storage, workspace)
-                self._storage_projection_inflight[project] = future
+                self._storage_projection_inflight[key] = future
 
                 def completed(done) -> None:
                     try:
-                        storage = done.result()
+                        done.result()
                         failure = ""
                     except Exception as exc:
-                        storage = None
-                        failure = str(exc)
+                        failure = str(exc) or type(exc).__name__
                     with self._projection_lock:
-                        if self._storage_projection_inflight.get(project) is done:
-                            self._storage_projection_inflight.pop(project, None)
-                        if storage is not None:
-                            self._storage_projections[project] = storage
-                            self._storage_projection_errors.pop(project, None)
-                        else:
-                            self._storage_projection_errors[project] = failure
+                        if self._storage_projection_inflight.get(key) is not done:
+                            return
+                        self._storage_projection_inflight.pop(key)
+                        if failure:
+                            self._storage_projection_errors[key] = failure
                     self._emit({"type": "event", "project": project, "payload": {
-                        "event": "runtime_projection_ready" if storage is not None
-                        else "storage_health",
-                        "state_available": storage is not None,
+                        "event": "storage_health" if failure else "runtime_projection_ready",
+                        "state_available": not failure,
                         "message": failure,
                     }})
 
@@ -483,6 +636,8 @@ class NativeHost:
             )
             if isinstance(durable_root, dict) and durable_root.get("process_id"):
                 durable_processes[str(durable_root["process_id"])] = durable_root
+            from backend.core.loop.permission_broker import project_stored_permissions
+            durable_processes = project_stored_permissions(durable_processes)
         if durable.get("session_id"):
             self._sessions[project] = str(durable["session_id"])
         if durable.get("conversation_process_id"):
@@ -704,7 +859,7 @@ class NativeHost:
                 item, observed_at, live_error=str(exc),
             )
 
-    def _runtime_summaries(self, projects: list[dict] | None = None) -> dict:
+    def _runtime_summaries(self, projects: list[dict] | None = None, *, defer_cold: bool = False) -> dict:
         """Return the project-list read model without putting warm data on RPC.
 
         A cached projection is returned immediately and refreshed in the
@@ -733,7 +888,7 @@ class NativeHost:
         # A little above one second covers first-open SQLite/schema setup on a
         # normal Windows disk while remaining one aggregate deadline. Twenty
         # slow daemons still cost 1.25s total, never 20 individual timeouts.
-        deadline_seconds = 1.25
+        deadline_seconds = 0 if defer_cold else 1.25
         if not self._summary_refresh_lock.acquire(blocking=False):
             summaries = {}
             for item in projects:
@@ -741,17 +896,20 @@ class NativeHost:
                 with self._summary_lock:
                     cached = (dict(self._summary_cache.get(name) or {})
                               if self._summary_identities.get(name) == identities[name] else {})
-                summaries[name] = cached or self._unavailable_summary(
+                summaries[name] = cached or ({"summary_pending": True} if defer_cold else self._unavailable_summary(
                     name, "project summary refresh is already running", identity=identities[name],
-                )
+                ))
             return {"projects": summaries, "refresh_coalesced": True,
                     "duration_ms": round((time.perf_counter() - started) * 1000, 2)}
         try:
-            def remember(future, identity) -> None:
+            def remember(future, name, identity) -> None:
+                if future.cancelled():
+                    return
                 try:
                     name, summary, cacheable = future.result()
-                except Exception:
-                    return
+                except Exception as exc:
+                    summary = self._unavailable_summary(name, str(exc), identity=identity)
+                    cacheable = False
                 semantic_keys = (
                     "daemon_online", "state_available", "summary_error",
                     "durable_status", "active_process_count",
@@ -809,7 +967,7 @@ class NativeHost:
                         )
                         self._summary_inflight[name] = future
                         future.add_done_callback(
-                            lambda done, identity=identities[name]: remember(done, identity),
+                            lambda done, project_name=name, identity=identities[name]: remember(done, project_name, identity),
                         )
                 futures[future] = name
                 if cached:
@@ -829,7 +987,7 @@ class NativeHost:
                     summaries[name] = self._unavailable_summary(name, str(exc), identity=identities[name])
             for future in pending:
                 name = cold_futures[future]
-                summaries[name] = self._unavailable_summary(
+                summaries[name] = {"summary_pending": True} if defer_cold else self._unavailable_summary(
                     name, f"project summary exceeded the aggregate {deadline_seconds:g}s deadline",
                     identity=identities[name],
                 )
@@ -851,10 +1009,10 @@ class NativeHost:
         finally:
             self._summary_refresh_lock.release()
 
-    def _project_overview(self) -> dict:
+    def _project_overview(self, *, defer_cold: bool = False) -> dict:
         """One native round trip for project metadata and status projection."""
         projects = self.services.project_list()
-        summary_result = self._runtime_summaries(projects)
+        summary_result = self._runtime_summaries(projects, defer_cold=True) if defer_cold else self._runtime_summaries(projects)
         summaries = dict(summary_result.get("projects") or {})
         return {
             **summary_result,
@@ -885,14 +1043,14 @@ class NativeHost:
         if action == "detail":
             ref = str(arguments.get("ref", ""))
             view = arguments.get("view")
-            if view in {"input_sources", "input_source"}:
+            if view in {"input_sources", "input_source", "input_tools"}:
                 if view == "input_source" and "source_index" not in arguments:
                     raise OperationError("INVALID_ARGUMENTS", "source_index is required")
                 from backend.core.loop.request_input import read_request_input_view
                 try:
                     detail = read_request_input_view(lambda reference: read_trace_detail(workspace, reference), ref,
-                        **({"source_index": arguments.get("source_index"), "offset": arguments.get("offset", 0)}
-                           if view == "input_source" else {}))
+                        source_index=arguments.get("source_index") if view == "input_source" else None,
+                        offset=arguments.get("offset", 0), tools=view == "input_tools")
                 except ValueError as exc:
                     raise OperationError(str(exc), str(exc)) from exc
             elif view in {"record_sources", "record_source"}:
@@ -901,6 +1059,7 @@ class NativeHost:
                 from backend.core.loop.trace_record import read_record_view
                 try:
                     detail = read_record_view(lambda reference: read_trace_detail(workspace, reference), ref,
+                        for_dashboard=arguments.get("presentation") == "tool",
                         **({"source_index": arguments.get("source_index"), "offset": arguments.get("offset", 0)}
                            if view == "record_source" else {}))
                 except ValueError as exc:
@@ -1171,8 +1330,21 @@ class NativeHost:
                 details={"project": project, "expected_workspace": expected_workspace,
                          "actual_workspace": workspace},
             )
+        if action == "chat" and project_info and project_info.get("workspace"):
+            self._track_project_documents(project, str(project_info["workspace"]))
 
         task_id = str(arguments.get("task_id", "")) or str(uuid.uuid4())
+        experience_binding = None
+        if "experience_binding" in arguments:
+            if action != "chat":
+                raise OperationError("INVALID_ARGUMENTS", "An experience binding selects materials for a new task.")
+            from backend.core.storage.models import ExperienceError
+            try:
+                experience_binding = self.services.experience.bind_task(
+                    project, project_id, arguments["experience_binding"], task_id,
+                )
+            except ExperienceError as exc:
+                raise OperationError(exc.code, str(exc), details=exc.details) from exc
         hard_seconds = max(self.limits.max_task_seconds, self.limits.max_task_hard_seconds)
         self._task_requests[task_id] = (request_id, project)
         with self._daemon_lock:
@@ -1256,6 +1428,8 @@ class NativeHost:
                 "initial_seconds": self.limits.max_task_seconds if hard_seconds > self.limits.max_task_seconds else 0,
             },
         }
+        if experience_binding:
+            command["runtime_preferences"]["experience_binding"] = experience_binding
         if "manual_delegation" in arguments:
             if not isinstance(arguments["manual_delegation"], bool) or action != "chat":
                 raise OperationError("INVALID_ARGUMENTS", "manual_delegation is a chat-only boolean")
@@ -1378,14 +1552,16 @@ class NativeHost:
                 # Windows monotonic clocks.
                 0.01, (time.monotonic() - request_started_monotonic) * 1000,
             )
-            agent_elapsed_ms = float(outcome.get("duration_ms", 0.0) or 0.0)
-            outcome["duration_ms"] = max(agent_elapsed_ms, host_elapsed_ms)
+            durable_ms = float(outcome.get("duration_ms", 0.0) or 0.0)
+            outcome["duration_ms"] = max(durable_ms, host_elapsed_ms)
             timing = dict(dict(outcome.get("metadata") or {}).get("timing") or {})
             timing.update({
-                "request_started_at": request_started_at,
+                "request_started_at": timing.get("request_started_at") or request_started_at,
+                "host_request_started_at": request_started_at,
                 "host_elapsed_ms": round(host_elapsed_ms, 3),
-                "agent_elapsed_ms": round(agent_elapsed_ms, 3),
+                "end_to_end_elapsed_ms": round(outcome["duration_ms"], 3),
             })
+            timing.setdefault("agent_elapsed_ms", round(durable_ms, 3))
             outcome.setdefault("metadata", {})["timing"] = timing
             if new_session and action == "chat":
                 self._sessions[project] = new_session
@@ -1515,11 +1691,46 @@ class NativeHost:
         }, timeout=135)
         return {"project": project, **result}
 
+    def _publish_review(self, project, arguments, request_id):
+        from backend.core.publish import watch_review
+        from backend.core.publish.state import PublishError
+        from backend.remote.publish_platform import PlatformError
+        current = ApplicationServices._publish_project(project)
+        try:
+            token, evidence = watch_review.start(current, arguments["publish_review"])
+            sidecar = token["id"]
+            result = None
+            self._btw_requests[sidecar] = (request_id, project)
+            self._active_btw[request_id] = (project, sidecar)
+            try:
+                client = self._get_daemon(project, start=True)
+                result = client.send_btw({"cmd": "task", "action": "btw", "sidecar_id": sidecar,
+                    "question": watch_review.QUESTION, "process_ids": [], "history": [],
+                    "publish_evidence": evidence}, timeout=135)
+            finally:
+                self._btw_requests.pop(sidecar, None)
+                self._active_btw.pop(request_id, None)
+                receipt = watch_review.finish(current, token, result)
+            # No client-supplied opinion, adoption token or task authority.
+            return {"project": project, **receipt}
+        except (PublishError, PlatformError) as exc:
+            raise OperationError(exc.code, "Read the saved follow-up before continuing") from exc
+
     def _runtime_btw(self, project: str, arguments: dict, request_id: str = "") -> dict:
+        if "publish_review" in arguments:
+            return self._publish_review(project, arguments, request_id)
         if not project or not str(arguments.get("question") or "").strip():
             raise OperationError(
                 "INVALID_ARGUMENTS", "runtime.btw requires project and question",
             )
+        review = arguments.get("experience_review")
+        review_fields = {"project_id", "pending_id", "version", "context_id", "approved"}
+        if review is not None and (not isinstance(review, dict)
+                or not review_fields <= review.keys() <= review_fields | {"working_draft"}
+                or review["approved"] is not True or arguments.get("lesson_proposal")
+                or not all(isinstance(review[key], str) and review[key] for key in (
+                    "project_id", "pending_id", "version", "context_id"))):
+            raise OperationError("EXPERIENCE_EGRESS_DENIED", "Confirm sending the displayed experience context to the selected model.")
         client = self._get_daemon(project, start=True)
         assert client is not None
         process_ids = list(dict.fromkeys(
@@ -1530,10 +1741,12 @@ class NativeHost:
             arguments.get("process_id")
             or ("" if arguments.get("lesson_proposal") else self._conversation_processes.get(project, ""))
         )
-        if not process_ids and process_id:
+        if review is not None:
+            process_id, process_ids = "", []
+        elif not process_ids and process_id:
             process_ids = [process_id]
         sidecar_id = str(arguments.get("sidecar_id") or uuid.uuid4())
-        self._btw_requests[sidecar_id] = (request_id, project)
+        self._btw_requests[sidecar_id] = (request_id, project, review is not None)
         self._active_btw[request_id] = (project, sidecar_id)
         try:
             result = client.send_btw({
@@ -1543,6 +1756,7 @@ class NativeHost:
                 "history": list(arguments.get("history") or []),
                 "process_id": process_id,
                 "process_ids": process_ids,
+                **({"experience_review": review} if review is not None else {}),
                 **({"lesson_proposal": {
                     "proposal_id": str(arguments["lesson_proposal"].get("proposal_id") or ""),
                     "proposal_version": str(arguments["lesson_proposal"].get("proposal_version") or ""),
@@ -1837,6 +2051,11 @@ class NativeHost:
             return self._observer.frontend(arguments)
         if operation == "host.cancel":
             return self._cancel(str(arguments.get("request_id", "")))
+        if operation in {"project.create", "project.enter"}:
+            result = self.services.invoke(operation, arguments)
+            if operation == "project.enter" or result.get("workspace_mode") == "attach_existing":
+                self._track_project_documents(result["name"], result["workspace"])
+            return result
         if operation == "runtime.status":
             return self._runtime_status(str(arguments.get("project", "")))
         if operation == "runtime.advancement":
@@ -1846,7 +2065,7 @@ class NativeHost:
         if operation == "runtime.summaries":
             return self._runtime_summaries()
         if operation == "project.overview":
-            return self._project_overview()
+            return self._project_overview(defer_cold=True) if arguments.get("defer_cold_summaries") is True else self._project_overview()
         if operation == "runtime.usage":
             return self._runtime_usage(
                 str(arguments.get("project", "")),
@@ -1913,8 +2132,25 @@ class NativeHost:
             )
         if operation == "provider.switch":
             return self._provider_switch(str(arguments.get("provider_id", "")))
-        if operation in {"provider.save", "provider.delete", "provider.failover.configure", "provider.model.select", "provider.effort.select"}:
+        if operation in {"provider.save", "provider.delete", "provider.failover.configure", "provider.model.select",
+                         "provider.effort.select", "provider.route.select"}:
             return self._provider_change(operation, arguments)
+        if operation.startswith("experience."):
+            result = self.services.invoke(operation, arguments)
+            if operation == "experience.pending.list":
+                key = arguments["project"], result["project_id"]
+                with self._projection_lock:
+                    if result["items"]:
+                        self._experience_pending_alarms[key] = min(item["expires_at"] for item in result["items"])
+                    else:
+                        self._experience_pending_alarms.pop(key, None)
+            elif operation in {"experience.capture", "experience.capture.prepare", "experience.share.prepare", "experience.share.suggest",
+                               "experience.pending.revise", "experience.pending.resolve", "experience.use.resolve",
+                               "experience.case.delete"}:
+                self._experience_pending_event(arguments["project"], result["project_id"])
+            elif operation == "experience.intake.configure":
+                self._track_project_documents(arguments["project"], result["workspace"], refresh=True)
+            return result
         if operation == "lesson.harvest.resolve":
             result = self.services.invoke(operation, arguments)
             self._emit({"type": "event", "project": str(arguments.get("project") or ""),
@@ -1946,17 +2182,28 @@ class NativeHost:
     def _handle_request(self, request: dict, *, response_callback=None, origin: str = "dashboard") -> None:
         request_id = str(request.get("request_id", ""))
         operation = str(request.get("operation") or "")
+        arguments = request.get("arguments")
+        experience_private = operation.startswith("experience.") or (
+            operation == "runtime.btw" and isinstance(arguments, dict) and "experience_review" in arguments
+        )
         def deliver(**reply):
             if response_callback is None:
-                self._response(request_id, **reply)
+                if experience_private:
+                    self._response(request_id, observe_body=False, **reply)
+                else:
+                    self._response(request_id, **reply)
             else:
                 response = {"protocol_version": PROTOCOL_VERSION, "type": "response", "request_id": request_id,
                             "ok": reply.get("error") is None, **reply}
                 if self._observer is not None:
-                    self._observer.recorder.submit("control_response", dump_protocol_json(response), json_line=True)
+                    observation = {key: value for key, value in response.items() if key not in {"result", "error"}}
+                    self._observer.recorder.submit("control_response",
+                        dump_protocol_json({**observation, "body_omitted": True} if experience_private else response), json_line=True)
                 response_callback(response)
         if self._observer is not None and operation != "observer.frontend":
-            self._observer.recorder.submit("host_request", dump_protocol_json({**request, "origin": origin}), json_line=True)
+            observation = {"protocol_version": PROTOCOL_VERSION, "type": "request", "request_id": request_id,
+                           "operation": operation, "body_omitted": True} if experience_private else request
+            self._observer.recorder.submit("host_request", dump_protocol_json({**observation, "origin": origin}), json_line=True)
         user_input = operation in {"runtime.chat", "runtime.decision", "runtime.feedback", "runtime.btw"}
         protected = user_input or operation in {"runtime.recovery.resume", "runtime.recovery.discard"}
         if protected:
@@ -1974,11 +2221,11 @@ class NativeHost:
             reply = {"error": error} if error is not None else {"result": result}
             if protected:
                 self._request_memo.complete(request_id, reply)
-            if self._observer is not None and self._observer.trial is not None and user_input:
+            if self._observer is not None and self._observer.trial is not None and user_input and not experience_private:
                 self._observer.trial.finished(request_id, reply)
             deliver(**reply)
         try:
-            if self._observer is not None and self._observer.trial is not None and user_input:
+            if self._observer is not None and self._observer.trial is not None and user_input and not experience_private:
                 self._observer.trial.before(request_id, request.get("arguments") or {}, origin, operation)
             result = self._dispatch(request)
             respond(result=result)
@@ -2011,6 +2258,7 @@ class NativeHost:
                                                    "message": str(exc), "details": {}})
 
     def serve_forever(self) -> int:
+        _startup_mark("services.ready")
         self._emit({"type": "host_started", "host_version": HOST_VERSION,
                     "capabilities": ["application-services", "multi-project-runtime",
                                      "stream-events", "request-cancellation"]})
@@ -2090,6 +2338,7 @@ class NativeHost:
                 pass
         self._pool.shutdown(wait=True, cancel_futures=True)
         self._summary_pool.shutdown(wait=True, cancel_futures=True)
+        self._intake_pool.shutdown(wait=True, cancel_futures=True)
         if self._observer is not None:
             try:
                 from backend.core.observer.recording import close_process_recorder
@@ -2104,6 +2353,7 @@ def main() -> int:
     from backend.core.storage.paths import _default_state_home
     try:
         with HostProfileLease(_default_state_home()):
+            _startup_mark("lease.acquired")
             return NativeHost().serve_forever()
     except (RuntimeError, ValueError, OSError) as error:
         write_utf8_line(sys.stdout, dump_protocol_json({"protocol_version": PROTOCOL_VERSION,

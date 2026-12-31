@@ -102,7 +102,7 @@ test("complete config emits correct weights on every frame through load, selecti
   function Fixture() {
     const input = useTextInput();
     return <InputProvider><LanguageContext.Provider value="zh"><Box width="100%" height={stdout.rows} flexDirection="column">
-      <ConfigPanel client={client} project="test" cmdInput={input} onFooter={() => {}} onBack={() => {}}/>
+      <ConfigPanel initialTab="display" client={client} project="test" cmdInput={input} onFooter={() => {}} onBack={() => {}}/>
     </Box></LanguageContext.Provider></InputProvider>;
   }
   const root = renderSync(<Fixture/>, {stdin, stdout, stderr, patchConsole: false, exitOnCtrlC: false});
@@ -121,18 +121,18 @@ test("complete config emits correct weights on every frame through load, selecti
   try {
     stdout.write("\x1b[2J\x1b[H");
     checkFrames = true; ink.setAltScreenActive(true); ink.onRender();
-    await wait(); assert.deepEqual(boldWords(), ["通用设置"]);
-    releaseConfig!(); await wait(); assert.deepEqual(boldWords(), ["通用设置"]);
-    await send("\r"); assert.deepEqual(boldWords(), ["通用设置", "详细显示OFF"]);
-    for (let i = 0; i < 6; i++) await send("\x1b[B");
-    assert.deepEqual(boldWords(), ["通用设置", "备用搜索引擎● Duckduckgo"]);
-    await send("\x1b[A"); assert.deepEqual(boldWords(), ["通用设置", "网页搜索服务商 → SearXNG"]);
+    await wait(); assert.deepEqual(boldWords(), ["界面显示"]);
+    releaseConfig!(); await wait(); assert.deepEqual(boldWords(), ["界面显示"]);
+    await send("\r"); assert.deepEqual(boldWords(), ["界面显示", "详细显示关闭"]);
+    await send("\x1b[B");await send("\x1b[B");
+    assert.deepEqual(boldWords(), ["界面显示","差异布局并排"]);
+    await send("\x1b[A"); assert.deepEqual(boldWords(), ["界面显示", "语言中文"]);
     await send("\r"); await wait(500); // Label-only edit blink also changes dirty cells.
-    await send("\x1b"); await send("\x1b"); assert.deepEqual(boldWords(), ["通用设置"]);
-    await send("\x1b[C"); assert.ok(boldWords().includes("模型服务商"));
-    await send("\x1b[D"); assert.deepEqual(boldWords(), ["通用设置"]);
+    await send("\x1b"); await send("\x1b"); assert.deepEqual(boldWords(), ["界面显示"]);
+    await send("\x1b[C"); assert.ok(boldWords().includes("工作偏好"));
+    await send("\x1b[D"); assert.deepEqual(boldWords(), ["界面显示"]);
     stdout.columns = 55; output.width = 55; stdout.emit("resize"); await wait();
-    assert.deepEqual(boldWords(), ["通用设置"]);
+    assert.deepEqual(boldWords(), ["界面显示"]);
     assert.ok(frameCount > 12);
     assert.deepEqual(mismatches.slice(0, 8), []);
   } finally {
@@ -209,9 +209,11 @@ test("complete App retains project headings and selected tab weight while unrela
       await wait();
     }
     await send("/"); await send("config"); await send("\r");
-    assert.deepEqual(textWeight("通用设置"), {logical: true, physical: true});
-    await send("\x1b[C"); assert.deepEqual(textWeight("模型服务商"), {logical: true, physical: true});
-    await send("\r"); await wait(650);
     assert.deepEqual(textWeight("模型服务商"), {logical: true, physical: true});
+    await send("\x1b"); await send("/"); await send("prefs"); await send("\r");
+    assert.deepEqual(textWeight("界面显示"), {logical: true, physical: true});
+    await send("\x1b[C"); assert.deepEqual(textWeight("工作偏好"), {logical: true, physical: true});
+    await send("\r"); await wait(650);
+    assert.deepEqual(textWeight("工作偏好"), {logical: true, physical: true});
   } finally {root.unmount(); root.cleanup(); stdin.destroy(); stdout.destroy(); stderr.destroy(); chalk.level = previous;}
 });

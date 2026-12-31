@@ -15,11 +15,11 @@ INITIAL_CATALOG_CHARS = 10240
 # Keep the compact interaction boundary available before large file contracts
 # exhaust the existing catalog budget. This is interface priority, not a
 # classifier deciding whether a user's request needs a question.
-ESSENTIAL = ('capability_status', 'request_user_decision', 'complete_task', 'read_file', 'list_files', 'search_text',
-             'run_test', 'declare_task_contract', 'report_progress')
+ESSENTIAL = ('capability_status', 'request_user_decision', 'complete_task', 'read_file', 'experience_nominate',
+             'experience_recall', 'list_files', 'search_text', 'run_test', 'declare_task_contract', 'report_progress', 'task_mechanism')
 GROUPS = {
     'files': ('Inspect and change workspace files and documents.',
-              'read_file list_files search_text document_open document_create edit_file write_file delete_file apply_patch'),
+              'read_file list_files search_text document_open inspect_native document_create edit_file write_file delete_file apply_patch'),
     'web': ('Search and read external web evidence.', 'web_search web_fetch'),
     'context': ('Retrieve project context, artifacts, dependency and lesson evidence.',
                 'scan status recall_grep recall_semantic recall_rag assemble_context return_context context_open context_search dependency_query artifact_read tool_result_open decompose_task contract_detect_drift contract_get_impact contract_get_changed_symbols lesson_search lesson_list lesson_checker privacy_scan code_dossier decision_evidence'),
@@ -30,10 +30,10 @@ GROUPS = {
     'agents': ('Delegate, communicate, review and complete coordinated work.',
               'delegate_task delegate_task_dag delegate_task_bundle prepare_task_bundle list_agents wait_agents send_feedback cancel_agent request_review review_child_outcome read_child_artifact list_coordination_events resolve_coordination_event promote_agent_changes complete_supervision publish_interface_update escalate_to_supervisor complete_task complete_review'),
     'execution': ('Run processes, tests or workbench operations through existing admission.',
-                  'exec_command shell_script run_test workbench dependency_feedback rebuild_dependency_graph'),
+                  'exec_command shell_script run_test workbench workbench_compute dependency_feedback rebuild_dependency_graph'),
     'authoring': ('Define or author callable tools.', 'define_tool author_tool'),
-    'memory': ('Maintain recorded lessons and memory snapshots.',
-               'formalize lesson_discard lesson_verify lesson_harvest lesson_promote memory_snapshot memory_restore'),
+    'memory': ('Nominate experiences and maintain lessons and memory snapshots.',
+               'experience_recall experience_nominate formalize lesson_discard lesson_verify lesson_promote memory_snapshot memory_restore'),
     'publishing': ('Inspect and operate existing publication and collaboration workflows.', ''),
     'other': ('Other registered tools, including dynamically installed tools.', ''),
 }

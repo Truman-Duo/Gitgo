@@ -1,12 +1,13 @@
 // src/daemon/streamReducer.ts — pure reducer for the native daemon token stream.
 // Extracted from useChat's inline onChunk so the event→(text + tool cards)
-// translation is testable and free of React/transport concerns. `toolIndex`
-// maps tool_call_id and tool_name to an index in `tools` (two keys, one entry).
+// translation is testable and free of React/transport concerns.
+import {toolCallKey} from "../chat/toolResult.js";
 import type { LiveStageDetail, ProviderUsageSummary, RuntimeNotice, StreamActivity, ToolCallCard } from "../types.js";
 import type { StreamEvent } from "./streamEvents.js";
 import { runtimeNoticeFromEvent } from "./runtimeNotices.js";
 import {updatePublicProgress, progressIdentity, isRuntimePreparation} from "../chat/publicProgress.js";
 import {withRequestContext} from "../chat/requestInputs.js";
+import {displaySections, toolResultFacts} from "../chat/toolResult.js";
 
 export type StreamState = {
   stage?:LiveStageDetail;
@@ -51,15 +52,10 @@ function eventActor(ev: StreamEvent): string | undefined {
   return typeof actor === "string" && actor ? actor : undefined;
 }
 
-function toolKey(ev: StreamEvent, value: string): string {
-  return `${String(ev.process_id || "host")}:${value}`;
-}
-
 function findToolIndex(state: StreamState, ev: StreamEvent): number | undefined {
-  const id = "tool_call_id" in ev ? String(ev.tool_call_id || "") : "";
-  const name = "tool_name" in ev ? String(ev.tool_name || "") : "";
-  return (id ? state.toolIndex.get(toolKey(ev, id)) : undefined)
-    ?? (name ? state.toolIndex.get(toolKey(ev, name)) : undefined);
+  const id = "tool_call_id" in ev ? ev.tool_call_id : undefined;
+  const name = "tool_name" in ev ? ev.tool_name : undefined;
+  return id || name ? state.toolIndex.get(toolCallKey(ev.process_id, id, name)) : undefined;
 }
 
 /** Preserve the producer's visibility when a draft becomes a completed step. */
@@ -205,11 +201,11 @@ export function reduceStreamEvent(
 
     case "toolcall_start": {
       const committed = options.preservePendingText ? state : commitProgress(state);
+      if (ev.tool_call_id && findToolIndex(committed, ev) !== undefined) return committed;
       const idx = committed.tools.length;
-      const callId = ev.tool_call_id || ev.tool_name || "";
+      const callId = ev.tool_call_id;
       const toolIndex = new Map(committed.toolIndex);
-      if (callId) toolIndex.set(toolKey(ev, callId), idx);
-      if (ev.tool_name) toolIndex.set(toolKey(ev, ev.tool_name), idx);
+      toolIndex.set(toolCallKey(ev.process_id, callId, ev.tool_name), idx);
       const card: ToolCallCard = {
         tool_name: ev.tool_name || "",
         tool_call_id: callId,
@@ -218,8 +214,8 @@ export function reduceStreamEvent(
         status_label: "OK",
         duration_ms: 0,
         timestamp: ev.time || "",
-        is_running: true,
-        state: "running",
+        is_running: false,
+        state: "pending",
         actor_label: eventActor(ev),
         process_id: ev.process_id,
         detail_ref: ev.detail_ref,
@@ -234,7 +230,7 @@ export function reduceStreamEvent(
       const idx=findToolIndex(state,ev);
       if(idx===undefined)return state;
       const tools=state.tools.slice();
-      tools[idx]={...tools[idx],argument_preview:ev.argument_preview as Record<string,unknown>|undefined,
+      tools[idx]={...tools[idx],argument_preview:ev.argument_preview as Record<string,unknown>|undefined ?? tools[idx].argument_preview,
         detail_ref:typeof ev.detail_ref==="string"?ev.detail_ref:tools[idx].detail_ref};
       return {...state,tools};
     }
@@ -260,24 +256,24 @@ export function reduceStreamEvent(
       const existing = findToolIndex(state, ev);
       if (existing === undefined) {
         const idx = state.tools.length;
-        const callId = ev.tool_call_id || ev.tool_name || "";
+        const callId = ev.tool_call_id;
         const toolIndex = new Map(state.toolIndex);
-        if (callId) toolIndex.set(toolKey(ev, callId), idx);
-        if (ev.tool_name) toolIndex.set(toolKey(ev, ev.tool_name), idx);
+        toolIndex.set(toolCallKey(ev.process_id, callId, ev.tool_name), idx);
         const card: ToolCallCard = {
           tool_name: ev.tool_name,
           tool_call_id: callId,
           target: "",
           result_text: ev.result_preview || ev.error || "",
+          display_preview: displaySections(ev.display_preview),
           compact_summary: ev.compact_summary,
           diff: ev.diff,
-          blocked_reason: ev.is_error ? (ev.error || "tool failed") : undefined,
+          argument_preview: ev.argument_preview,
           duration_ms: ev.duration_ms || 0,
           allowed: !ev.is_error,
           status_label: ev.is_error ? "ERROR" : "OK",
           timestamp: ev.time || "",
           is_running: false,
-          state: ev.is_error ? "error" : "completed",
+          ...toolResultFacts(ev),
           actor_label: eventActor(ev),
           process_id: ev.process_id,
           detail_ref: ev.detail_ref,
@@ -291,14 +287,16 @@ export function reduceStreamEvent(
       const tools = state.tools.slice();
       tools[idx] = {
         ...tools[idx],
+        status_label: ev.is_error ? "ERROR" : "OK",
         result_text: ev.result_preview || ev.error || "",
+        display_preview: displaySections(ev.display_preview),
         compact_summary: ev.compact_summary || tools[idx].compact_summary,
         diff: ev.diff || tools[idx].diff,
-        blocked_reason: ev.is_error ? (ev.error || "tool failed") : undefined,
+        argument_preview: ev.argument_preview || tools[idx].argument_preview,
         duration_ms: ev.duration_ms || 0,
         allowed: !ev.is_error,
         is_running: false,
-        state: ev.is_error ? "error" : "completed",
+        ...toolResultFacts(ev),
         detail_ref: ev.detail_ref || tools[idx].detail_ref,
       };
       return { ...state, tools };
@@ -306,7 +304,7 @@ export function reduceStreamEvent(
 
     case "composite_step_result": {
       const rawKey = `${ev.execution_id}:${ev.step_id}`;
-      const key = toolKey(ev, rawKey);
+      const key = toolCallKey(ev.process_id, rawKey, ev.tool_name);
       if (state.toolIndex.has(key)) return state;
       const idx = state.tools.length;
       const toolIndex = new Map(state.toolIndex);
@@ -337,18 +335,15 @@ export function reduceStreamEvent(
       const idx = findToolIndex(state, ev);
       if (idx === undefined) return state;
       const tools = state.tools.slice();
+      if (tools[idx].state !== "pending" && tools[idx].state !== "running") return state;
       tools[idx] = {
         ...tools[idx],
         status_label: ev.status || tools[idx].status_label,
         allowed: ev.status !== "blocked",
         blocked_reason: ev.status === "blocked" ? ev.reason : undefined,
         is_running: ev.status === "running",
-        state:
-          ev.status === "blocked"
-            ? "error"
-            : ev.status === "running"
-              ? "running"
-              : "completed",
+        state: ev.status === "blocked" ? "blocked" : ev.status === "running" ? "running" : "pending",
+        timestamp: ev.time || tools[idx].timestamp,
       };
       return { ...state, tools };
     }

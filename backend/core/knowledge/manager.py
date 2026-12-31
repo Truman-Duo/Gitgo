@@ -173,7 +173,7 @@ class LessonManager:
 
     @classmethod
     def share_abstract(cls, workspace_path: Path, lesson_id: str, *,
-                       trigger: str, rule: str, tech_stack: str) -> Lesson:
+                       trigger: str, rule: str, tech_stack: str, expected_version: str = "") -> Lesson:
         """Explicitly publish reviewed text, not an automatic copy of private history.
 
         Sharing never exports evidence file paths, executable checkers or tool
@@ -183,6 +183,10 @@ class LessonManager:
         found = runtime.get_lesson_record(lesson_id)
         if found is None or found[0] != "abstract":
             raise ValueError("only a locally abstracted lesson can be shared")
+        if expected_version:
+            from .review import content_version
+            if expected_version != content_version(Lesson.from_dict(found[1])):
+                raise ValueError("LESSON_CHANGED")
         if not trigger.strip() or not rule.strip() or not tech_stack.strip():
             raise ValueError("reviewed trigger, rule and applicability tech_stack are required")
         from backend.core.storage.bindings import get_shared_knowledge_storage

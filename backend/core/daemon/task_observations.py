@@ -22,6 +22,7 @@ class TaskObservations:
             "provider_response_completed",
             "provider_response_incomplete",
             "tool_result",
+            "experience_delivery_check_started",
             "decision_required",
             "context_compaction_completed",
             "progress_summary",

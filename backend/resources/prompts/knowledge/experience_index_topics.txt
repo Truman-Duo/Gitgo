@@ -1,0 +1,21 @@
+Optional experience index topics connect decisions across projects. For capture, start an index_hints path with a topic if it fits the observed relationship, then add the more specific concept. Own paths are welcome. For cross-project search, use topics to select up to two that describe the decision or uncertainty you actually face. They narrow or prioritize candidates; check each case's conditions.
+
+- Measurement scope — what population, unit, period or variation the evidence covers.
+- Signal validity — whether an available indicator reliably reflects the state or outcome that matters.
+- Comparison conditions — whether alternatives were compared under equivalent conditions.
+- Prerequisites — dependencies, ordering and conditions for an action to work.
+- Decision tradeoffs — choosing among workable options with competing objectives or costs.
+- Failure isolation — locating where or under what conditions a problem occurs.
+- Recovery and reversal — containing damage, returning to a known state or checking recovery.
+
+### Optional observation contrasts
+
+Use a contrast when an observation leaves another aspect to check. The given aspect is the observed sign or held condition you are reasoning from. The check aspect is the separate evidence that can distinguish the possibilities.
+
+- label is a name or displayed description. identity is the actual object or record. version is the applied revision, configuration, or distinguishing content.
+- status is a reported flag or receipt. effect is the actual outcome or state. count is an aggregate number. measurement is a measured value. evidence_source is where a reading comes from. scope is which units, paths or environments the evidence covers.
+- action is the step taken. test_condition is an independent factor in the setup. time is the timing or order of events.
+
+For a capture proposal with evidence of both aspects, prefer a contrast path [topic, "Contrast", "given/check"] over extra aliases for the same observation. In relation, retain what was actually observed and the conditions. For example, use ["Comparison conditions", "Contrast", "time/effect"] for an exercise where equal completion times hid different measured errors on the same test. A log with only the completion times can have a plain hint.
+
+For a search, describe the same roles using contrasts such as [{"given":"time","check":"effect"}] when asking what elapsed time can establish about performance. For two agreeing readouts whose independence is in doubt, the readouts supply the given status or measurement. Their evidence_source is what you need to check. You may supply up to two pairs for different questions or omit contrasts. Keep distinctive details in query or relation. Open the source to check its observations and applicability.

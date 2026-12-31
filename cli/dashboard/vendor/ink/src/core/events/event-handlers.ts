@@ -35,6 +35,9 @@ export type EventHandlerProps = {
   onResize?: ResizeEventHandler
 
   onClick?: ClickEventHandler
+  /** Return a local action index only for the interactive cells in a text surface. */
+  onActionAt?: (col: number, row: number) => number | undefined
+  onActionHover?: (hovered: boolean) => void
   onMouseDown?: MouseActionEventHandler
   onMouseUp?: MouseActionEventHandler
   onMouseDrag?: MouseActionEventHandler
@@ -76,6 +79,8 @@ export const EVENT_HANDLER_PROPS = new Set<string>([
   'onPasteCapture',
   'onResize',
   'onClick',
+  'onActionAt',
+  'onActionHover',
   'onMouseDown',
   'onMouseUp',
   'onMouseDrag',

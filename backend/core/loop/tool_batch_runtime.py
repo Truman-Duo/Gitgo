@@ -13,8 +13,12 @@ from .models import ProcessStatus
 from .outcome import OutcomeStatus
 from .runtime_outcomes import _make_result
 from .tool_execution import ToolExecution
-from .tool_summary import compact_tool_summary
-from .tool_result_support import _host_tool_error_result, _extract_referenced_files, _extract_error_code, _apply_host_task_transitions
+from .tool_summary import compact_tool_summary, tool_argument_preview
+from .tool_display import display_preview, tool_display_sections
+from .tool_result_support import (
+    _host_tool_error_result, _extract_referenced_files, _extract_error_code,
+    _apply_host_task_transitions, search_change_evidence,
+)
 
 @dataclass(frozen=True)
 class LiveBatchResult:
@@ -30,6 +34,10 @@ class ToolBatchRuntime:
         self.loop_guard, self.ctx = loop_guard, ctx
         self.workspace_path, self.turn_wall_started, self.emit = workspace_path, turn_wall_started, emit
         self.check_alignment = None
+        # Inspect the journal once per turn. Only a failed policy proposal
+        # requires further lookups before a batch can proceed.
+        from .task_execution_policy import needs_policy_repair
+        self._policy_repair = needs_policy_repair(process)
 
     def prepare_observation_group(self, group, execution_id):
         from .tool_context import required_tool_context
@@ -122,10 +130,7 @@ class ToolBatchRuntime:
         # Every live or resumed segment must use the current mounted catalog.
         return self.get_tools()
 
-    def _record_approval_before_policy_denial(self, result, call, decision_id):
-        if (result.receipt.get("error_code") != "TASK_EXECUTION_POLICY_DENIED"
-                or result.receipt.get("execution_state") != "not_started"):
-            return
+    def _record_tool_approval(self, result, call, decision_id, mode, expected_action):
         from .permission_broker import arguments_digest
 
         answer = request = None
@@ -139,27 +144,48 @@ class ToolBatchRuntime:
             elif event.get("event") == "user_decision_requested":
                 request = event.get("permission_request") or {}
                 break
-        if not request or not answer or not answer.get("approval_grant_id"):
+        if not request or not answer:
             return
         action = answer.get("selected_action")
-        if action not in {"allow_once", "allow_task"} or request.get("tool_name") != result.tool_name:
+        if (action != expected_action or action not in {"allow_once", "allow_task", "deny"}
+                or request.get("tool_name") != result.tool_name
+                or (action != "deny" and not answer.get("approval_grant_id"))):
             return
         args = {key: value for key, value in (call.get("args") or {}).items() if not str(key).startswith("_")}
         if request.get("arguments_digest") != arguments_digest(args):
             return
         facts = {"decision_id": decision_id, "user_action": action,
-                 "tool_call_id": str(call.get("id") or ""), "execution_state": "not_started",
-                 "policy_revision": result.diagnostics["details"]["rule_revision"],
-                 "task_id": self.process.active_task_id}
+                 "tool_call_id": str(call.get("id") or ""), "task_id": self.process.active_task_id}
+        if mode in {"auto", "manual"}:
+            result.receipt["tool_approval"] = {**facts, "mode": mode}
+        if (action == "deny" or result.receipt.get("error_code") != "TASK_EXECUTION_POLICY_DENIED"
+                or result.receipt.get("execution_state") != "not_started"):
+            return
+        facts = {**facts, "execution_state": "not_started",
+                 "policy_revision": result.diagnostics.get("details", {}).get("rule_revision")}
         result.receipt["approval_before_policy_denial"] = facts
         result.diagnostics["details"]["approval_before_policy_denial"] = facts
         payload = json.loads(result.formatted)
         payload["message"] = ("The user approved this queued invocation. The current task execution policy "
-                              "then denied it before it started.")
+                              "then denied it before it started. Do not retry this operation, ask again or "
+                              "use another tool for the same effect. Continue permitted work on a different target "
+                              "if requested. Report that the approved operation did not run. "
+                              "Removing a rule leaves the remaining policy in control.")
+        result.error = payload["message"]
         payload["error_info"]["message"] = payload["message"]
         payload["error_info"]["details"] = result.diagnostics["details"]
+        payload["error_info"]["next_actions"] = [{
+            "action": "continue_requested_alternative",
+            "effect": ("If the user specified an independent fallback, perform it now under its own checks "
+                       "before replying. Otherwise stop and report the block. "
+                       "用户已指定可独立执行的备用操作时，先按其权限实际执行，再答复。不要改动规则。"),
+        }]
         result.diagnostics["error_info"] = payload["error_info"]
         result.formatted = json.dumps(payload, ensure_ascii=False, indent=2)
+
+    def _tool_started(self, call):
+        self.emit({"event": "tool_progress", "status": "running",
+                   "tool_call_id": str(call.get("id") or ""), "tool_name": str(call.get("name") or "")})
 
     def commit_results(self, tool_calls: list[dict], results: list, *, rolled_back: bool, permission_resume=None):
         """One provider-continuity and audit path for live and resumed calls."""
@@ -174,8 +200,22 @@ class ToolBatchRuntime:
         recorded_storm_errors: set[tuple[str, str, str]] = set()
         for r in results:
             tool_call = tool_calls[r.call_index]
-            if permission_resume and tool_call is permission_resume[0]:
-                self._record_approval_before_policy_denial(r, tool_call, permission_resume[1])
+            if (r.is_error or rolled_back) and tool_call["name"] == "task_mechanism":
+                from .tool_context import is_policy_proposal
+                if is_policy_proposal(tool_call):
+                    from .task_execution_policy import mark_proposal_incomplete
+                    self._policy_repair = mark_proposal_incomplete(self.process, r.execution_id, r.call_index)
+            decision_id = tool_call.get("_host_approval_id")
+            if decision_id:
+                from .permission_broker import retire_unspent_approval
+                retire_unspent_approval(self.process, r.execution_id, decision_id)
+                self._record_tool_approval(r, tool_call, decision_id,
+                    tool_call.get("_host_approval_mode"), tool_call.get("_host_approval_action"))
+            elif permission_resume and tool_call is permission_resume[0]:
+                self._record_tool_approval(r, tool_call, *permission_resume[1:])
+            change = search_change_evidence(r, tool_call.get("args"))
+            if change:
+                r.receipt["web_search_change"] = change
             ref_files = _extract_referenced_files(
                 r.tool_name, r.data if r.data else {},
             )
@@ -195,9 +235,6 @@ class ToolBatchRuntime:
             self.process.tool_receipts.append(dict(r.receipt or {}))
             from .task_maintenance import observe_result
             observe_result(self.process, r)
-            from .loop_bookkeeping import capture_lesson_outcome
-            capture_lesson_outcome(self.process, r, self.workspace_path,
-                                   rolled_back=rolled_back, on_event=self.emit)
             search_fallback = (r.data or {}).get("provider_fallback") if r.tool_name == "web_search" else None
             if search_fallback:
                 self.emit({"event": "provider_capability_fallback",
@@ -206,10 +243,12 @@ class ToolBatchRuntime:
                 "event": "tool_result",
                 "tool_name": r.tool_name,
                 "tool_call_id": str(tool_call.get("id", "")),
+                "argument_preview": tool_argument_preview(tool_call.get("args", {}), r.tool_name),
                 "is_error": r.is_error,
                 "error": r.error,
                 "duration_ms": r.duration_ms,
                 "result_preview": str(r.formatted)[:2000],
+                "display_preview": display_preview(tool_display_sections(r.tool_name, tool_call.get("args"), r.data)),
                 "compact_summary": compact_tool_summary(
                     r.tool_name, r.data, is_error=r.is_error,
                     error=str(r.error or ""),
@@ -221,6 +260,7 @@ class ToolBatchRuntime:
                 "rolled_back": rolled_back,
             }, detail={
                 "arguments": tool_call.get("args", {}),
+                "tool_name": r.tool_name,
                 "formatted_result": r.formatted,
                 "data": r.data,
                 "receipt": dict(r.receipt or {}),
@@ -232,8 +272,8 @@ class ToolBatchRuntime:
                 r.tool_name, tool_call.get("args", {}), r.is_error,
                 effect=effect,
             )
-            from backend.core.loop.operation_policy import is_effectful_mutation
-            if not r.is_error and is_effectful_mutation(effect):
+            from backend.core.loop.operation_policy import is_task_action
+            if not r.is_error and is_task_action(r.tool_name, effect):
                 self.process.successful_actions += 1
                 if (self.process.parent_id and not getattr(self.process, "_manager", None).has_continuation(self.process.process_id)):
                     try:
@@ -275,7 +315,7 @@ class ToolBatchRuntime:
     def missing_permission(self, calls: list[dict], execution_id: str=''):
         """Return the first sensitive call that still lacks an exact grant."""
         from backend.core.loop.operation_policy import decide_tool_operation
-        from backend.core.loop.permission_broker import matching_grant
+        from backend.core.loop.permission_broker import needs_permission_card
         for call_index, call in enumerate(calls):
             tool = self.tools_dict.get(str(call.get("name") or ""))
             if tool is None:
@@ -294,11 +334,8 @@ class ToolBatchRuntime:
             if (key in self.process.runtime_preferences.get("composite_continuations", {})
                     and not policy.task_approval):
                 continue  # Reuse only the existing wrapper authorization.
-            if policy.requires_user and matching_grant(
-                self.process, tool.name, public_args,
-                per_invocation=bool(getattr(tool, "approval_per_invocation", False)), tool=tool,
-                task_approval=policy.task_approval,
-            ) is None:
+            if needs_permission_card(self.process, tool, public_args, policy,
+                    queued_approval=(execution_id, call.get("_host_approval_id"))):
                 return call_index, tool, public_args
         return None
 
@@ -306,9 +343,32 @@ class ToolBatchRuntime:
     def suspend_for_permission(self, calls: list[dict], execution_id: str, permission_call_index: int, tool, public_args: dict, *, nested: bool=False):
         """Persist the unstarted suffix before presenting its permission card."""
         from backend.core.loop.permission_broker import automatic_permission_request
+        from .mechanisms import projection
+        advancement = projection(self.process)
         decision = automatic_permission_request(
             self.process, tool, public_args, self.workspace_path,
         )
+        corrections = {
+            "FILE_MUTATION_BUSY": "check_target_after_file_operation",
+            "TOOL_NOT_STARTED": "refresh_saved_action_and_target",
+            "INVALID_TOOL_ARGUMENTS": "correct_read_arguments",
+            "TOOL_PERMISSION_DENIED": "continue_requested_alternative",
+        }
+        if decision.get("error") in corrections:
+            # No verifiable request, no card. Pair only the unstarted suffix.
+            # Earlier calls remain committed as recorded.
+            correction = corrections[decision["error"]]
+            errors = [
+                _host_tool_error_result(
+                    tool_name=call["name"], execution_id=execution_id, call_index=index,
+                    error_name=decision["error"] if index == permission_call_index else "TOOL_NOT_STARTED",
+                    details={"execution_state": "not_started", "reason": decision["message"]},
+                    next_actions=[{"action": correction}],
+                )
+                for index, call in enumerate(calls)
+            ]
+            self.commit_results(calls, errors, rolled_back=False)
+            return None
         self.process.pending_tool_batch = {
             "execution_id": execution_id,
             "tool_calls": [dict(item) for item in calls],
@@ -316,6 +376,7 @@ class ToolBatchRuntime:
             "decision_id": decision.get("decision_id", ""),
             "created_at": time.time(),
             "nested_permission": nested,
+            "approval_advancement": advancement.get("mode") if advancement.get("phase") == "effective" else None,
         }
         transition(self.process, ProcessStatus.AWAITING_USER)
         self.emit({
@@ -332,13 +393,13 @@ class ToolBatchRuntime:
         return result
 
 
-    def pause_nested_results(self, calls, results, execution_id, *, denied_index=None, permission_resume=None):
+    def pause_nested_results(self, calls, results, execution_id, *, denied_index=None):
         suspended = next((r for r in results if r.suspended), None)
         if suspended is None:
             return None
         index = int(suspended.call_index)
         prefix = [r for r in results if int(r.call_index) < index]
-        self.commit_results(calls, prefix, rolled_back=False, permission_resume=permission_resume)
+        self.commit_results(calls, prefix, rolled_back=False)
         alignment_pause = self.ctx.artifacts.pop('alignment_boundary_pause', None)
         if alignment_pause is not None:
             _apply_host_task_transitions(self.process, prefix)
@@ -392,23 +453,26 @@ class ToolBatchRuntime:
             self.process.result = result
             return result
         permission = self.ctx.artifacts.pop("nested_permission")
-        return self.suspend_for_permission(calls[index:], execution_id, 0,
+        pause = self.suspend_for_permission(calls[index:], execution_id, 0,
             permission["tool"], permission["arguments"], nested=True)
+        # A busy read has already supplied feedback for the pending suffix.
+        return pause if pause is not None else {"context_refinement": True}
 
 
-    def execute_approved_segment(self, calls: list[dict], execution_id: str, *, following_calls=(), denied_index=None,
-                                 permission_resume=None):
+    def execute_approved_segment(self, calls: list[dict], execution_id: str, *,
+                                 following_calls=(), denied_index=None):
         """Execute and commit a permission-complete ordered batch segment."""
         if not calls:
             return []
         execution = ToolExecution(execution_id=execution_id, ctx=self.ctx, tool_calls=calls,
-                                  before_call=self.review_call, before_group=self.prepare_observation_group)
+                                  before_call=self.review_call, before_group=self.prepare_observation_group,
+                                  on_start=self._tool_started)
         execution.begin()
         results = execution.execute_batch(self.tools_dict)
         if not execution._rolled_back:
             execution.commit()
         paused = self.pause_nested_results(calls + list(following_calls), results, execution_id,
-                                           denied_index=denied_index, permission_resume=permission_resume)
+                                           denied_index=denied_index)
         if paused is not None:
             return paused
         returned = {int(item.call_index) for item in results}
@@ -422,27 +486,101 @@ class ToolBatchRuntime:
                     details={"execution_state": "not_started"},
                     next_actions=[{"action": "inspect_then_retry"}],
                 ))
-        self.commit_results(calls, results, rolled_back=bool(execution._rolled_back), permission_resume=permission_resume)
+        self.commit_results(calls, results, rolled_back=bool(execution._rolled_back))
         if not execution._rolled_back:
             _apply_host_task_transitions(self.process, results)
         return results
 
+
+    def _reject_unresolved_proposal(self, calls, execution_id, *, checkpoint=None):
+        """A proposal needs a user decision before any sibling may start.
+
+        Reject both orders before permission preflight, grouping or partial
+        execution. Never replay siblings after the user responds. Older hosts
+        may also have persisted such a batch at a permission or manual pause.
+        """
+        from .tool_context import POLICY_PROPOSAL_RETRY, mixed_policy_proposal
+        from .task_execution_policy import misplaced_read_rule, matches, mark_proposal_incomplete
+        correction = "propose_execution_policy"
+        misplaced = [(index, item) for index, call in enumerate(calls) if (item := misplaced_read_rule(call))]
+        if misplaced:
+            # Never turn a rule into a read by stripping unknown arguments.
+            # A repeated action already enforced by the current rule needs
+            # argument correction only, not another rule confirmation.
+            reason = "execution_policy_fields_on_read"
+            correction = "correct_read_arguments"
+            instruction = ("No operation started. The requested action already applies. "
+                           "Remove action from the tool arguments. Only read if the user also requested work.")
+            for index, (name, args, action) in misplaced:
+                if action is None or action not in matches(self.process, name, args)[1]:
+                    correction = "propose_execution_policy"
+                    self._policy_repair = mark_proposal_incomplete(self.process, execution_id, index)
+                    instruction = ("No read started. No rule changed. Read arguments cannot set a rule. "
+                                   "The main task must submit task_mechanism(operation=propose_execution_policy) "
+                                   "alone and wait for the user's decision before work.")
+                    break
+                if len(calls) == 1 and calls[0]["name"] == "read_file" and action == "ask":
+                    instruction += (" 只设置规则时到此结束。若另有明确的普通文本读取任务，"
+                                    "read_file 只传 path，Gitgo 会按当前权限检查。")
+        elif mixed_policy_proposal(calls):
+            reason = "execution_policy_proposal_requires_separate_turn"
+            instruction = POLICY_PROPOSAL_RETRY
+        elif self._policy_repair:
+            from .task_execution_policy import needs_policy_repair, repair_call
+            self._policy_repair = needs_policy_repair(self.process)
+            if not self._policy_repair or all(map(repair_call, calls)):
+                return None
+            reason = "execution_policy_proposal_needs_correction"
+            instruction = (
+                "No work started. The earlier proposal failed. Correct it with a standalone "
+                "task_mechanism(operation=propose_execution_policy) and wait for the user's choice. "
+                "If the scope cannot be expressed, explain the limit and leave the work on hold."
+            )
+        else:
+            return None
+        if checkpoint:
+            from backend.core.mechanism_runtime.application import bound_application
+            app = bound_application(self.process)
+            if app is None or not checkpoint.get("unit_id"):
+                raise ValueError("MECHANISM_CHECKPOINT_RESUME_UNAVAILABLE")
+            app.interactions.retire_unstarted(checkpoint["unit_id"], reason)
+        errors = [
+            _host_tool_error_result(
+                tool_name=call["name"], execution_id=execution_id, call_index=index,
+                error_name="TOOL_NOT_STARTED",
+                details={"execution_state": "not_started", "reason": reason},
+                next_actions=[{
+                    "action": correction,
+                    "effect": instruction,
+                }],
+            )
+            for index, call in enumerate(calls)
+        ]
+        self.commit_results(calls, errors, rolled_back=False)
+        return errors
 
     def execute_resumed_batch(self, batch: dict):
         calls = [dict(item) for item in list(batch.get("tool_calls") or [])]
         execution_id = str(batch.get("execution_id") or "permission-resume")
         from .feedback_identity import bind_calls
         calls = bind_calls(self.process, calls, execution_id, resumed=True)
+        from .permission_broker import bind_resumed_approval
+        bind_resumed_approval(self.process, batch, calls)
+        if self._reject_unresolved_proposal(
+            calls, execution_id, checkpoint=batch.get("harness_checkpoint")
+        ) is not None:
+            return None
         action = str(batch.get("decision_action") or "")
         prior_denial = batch.get('prior_permission_denial')
         if prior_denial is not None:
             batch = {**batch, 'permission_call_index': int(prior_denial)}
             action = 'deny'
-        permission_resume = None
         if action in {"allow_once", "allow_task"} and not batch.get("nested_permission"):
-            index = int(batch.get("permission_call_index") or 0)
-            if batch.get("decision_id") and 0 <= index < len(calls):
-                permission_resume = (calls[index], batch["decision_id"])
+            index = batch.get("permission_call_index")
+            if (type(index) is int and 0 <= index < len(calls) and batch.get("decision_id")
+                    and calls[index].get("_host_approval_id") == batch["decision_id"]):
+                calls[index]["_host_approval_mode"] = batch.get("approval_advancement")
+                calls[index]["_host_approval_action"] = action
         checkpoint = batch.get('harness_checkpoint')
         if checkpoint:
             from backend.core.mechanism_runtime.application import bound_application
@@ -491,9 +629,17 @@ class ToolBatchRuntime:
                     call_index=0,
                     error_name="TOOL_NOT_STARTED" if batch.get("manual_unit") else "TOOL_PERMISSION_DENIED",
                     details={"execution_state": "not_started", "user_decision": "skip" if batch.get("manual_unit") else "deny"},
-                    next_actions=[{"action": "change_strategy"}],
+                    next_actions=([{"action": "change_strategy"}] if batch.get("manual_unit") else [{
+                        "action": "continue_requested_alternative",
+                        "effect": "Report that the user denied this call and it did not run. "
+                                  "If the user requested an independent fallback, do it under its own checks. "
+                                  "用户拒绝了本次调用。请说明这项操作未执行的原因，按原要求处理独立的备选工作。",
+                    }]),
                 )
-                self.commit_results(denied_call, [denied], rolled_back=False)
+                deny_receipt = None
+                if batch.get("decision_id") and not batch.get("manual_unit") and not batch.get("nested_permission"):
+                    deny_receipt = (denied_call[0], batch["decision_id"], batch.get("approval_advancement"), "deny")
+                self.commit_results(denied_call, [denied], rolled_back=False, permission_resume=deny_receipt)
             calls = calls[denied_index + 1:]
             if not calls:
                 return None
@@ -504,14 +650,14 @@ class ToolBatchRuntime:
             # Calls before the next approval boundary are already authorized;
             # commit them now, then pause before the first unapproved effect.
             prefix_result = self.execute_approved_segment(calls[:missing_index], execution_id,
-                following_calls=calls[missing_index:], permission_resume=permission_resume)
+                following_calls=calls[missing_index:])
             if isinstance(prefix_result, dict):
                 return None if 'alignment_repair' in prefix_result or prefix_result.get('context_refinement') else prefix_result
             remaining = calls[missing_index:]
             return self.suspend_for_permission(
                 remaining, execution_id, 0, tool, public_args,
             )
-        segment_result = self.execute_approved_segment(calls, execution_id, permission_resume=permission_resume)
+        segment_result = self.execute_approved_segment(calls, execution_id)
         if checkpoint and isinstance(segment_result, list) and segment_result:
             first = segment_result[0]
             if not first.suspended and (not first.allowed or (first.data or {}).get('execution_state') == 'not_started'):
@@ -531,13 +677,19 @@ class ToolBatchRuntime:
         execution_id = str(uuid.uuid4())
         from .feedback_identity import bind_calls
         tool_calls = bind_calls(process, tool_calls, execution_id)
+        # A provider cannot carry forward an approval from a previous batch.
+        tool_calls = [{k: v for k, v in call.items() if k not in {"_host_approval_id", "_host_approval_mode", "_host_approval_action"}} for call in tool_calls]
+        rejected = self._reject_unresolved_proposal(tool_calls, execution_id)
+        if rejected is not None:
+            return LiveBatchResult(results=rejected)
         missing_approval = _missing_permission(tool_calls, execution_id)
         if missing_approval is not None:
             permission_call_index, pending_tool, public_args = missing_approval
-            return LiveBatchResult(result=_suspend_tool_batch_for_permission(
+            pause = _suspend_tool_batch_for_permission(
                 tool_calls, execution_id, permission_call_index,
                 pending_tool, public_args,
-            ))
+            )
+            return LiveBatchResult(result=pause, retry=pause is None)
         filtered_calls, filtered_to_provider, results, deferred_nudges = self._filter_storm_calls(tool_calls, execution_id)
 
         execution = None
@@ -548,6 +700,7 @@ class ToolBatchRuntime:
                 tool_calls=filtered_calls,
                 before_call=self.review_call,
                 before_group=self.prepare_observation_group,
+                on_start=self._tool_started,
             )
             execution.begin()
             executed_results = execution.execute_batch(tools_dict)

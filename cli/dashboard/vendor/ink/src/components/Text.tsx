@@ -40,6 +40,8 @@ type BaseProps = {
    */
   readonly wrap?: Styles['textWrap'];
 
+  /** Internal pointer feedback for the rendered text of an action. */
+  readonly onActionHover?: (hovered: boolean) => void;
   readonly children?: ReactNode;
 };
 
@@ -115,6 +117,7 @@ export default function Text({
   strikethrough = false,
   inverse = false,
   wrap = 'wrap',
+  onActionHover,
   children,
 }: Props): React.ReactNode {
   if (children === undefined || children === null) {
@@ -134,7 +137,7 @@ export default function Text({
   };
 
   return (
-    <ink-text style={memoizedStylesForWrap[wrap]} textStyles={textStyles}>
+    <ink-text style={memoizedStylesForWrap[wrap]} textStyles={textStyles} onActionHover={onActionHover}>
       {children}
     </ink-text>
   );

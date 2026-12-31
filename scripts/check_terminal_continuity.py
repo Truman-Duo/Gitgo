@@ -15,35 +15,12 @@ import sys
 import tempfile
 import threading
 import time
-import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from backend.core.config import Config, ConfigManager, ProjectConfig
-from scripts.smoke_packaged_runtime import ProtocolClient
-
-
-def continuity_stores(root: Path, workspace: Path) -> tuple[list[Path], list[Path]]:
-    """Separate the one conversation store from the optional maintenance store.
-
-    NativeHost creates its lifecycle catalog on a ten-second timer. Counting
-    every directory as a conversation store makes this gate depend on speed.
-    Accept only identities pinned in these two explicit fixture workspaces;
-    a second conversation identity or any unrelated store still fails closed.
-    """
-    def identity(path):
-        return str(uuid.UUID((path / ".gitgo" / "project-id").read_text(encoding="ascii").strip()))
-
-    projects = root / "state" / "projects"
-    conversation = projects / identity(workspace)
-    maintenance = root / "maintenance-catalog"
-    catalogs = [projects / identity(maintenance)] if (maintenance / ".gitgo" / "project-id").is_file() else []
-    assert conversation not in catalogs
-    expected = {conversation, *catalogs}
-    actual = set(projects.iterdir())
-    assert actual == expected and all(path.is_dir() for path in actual), sorted(str(path) for path in actual)
-    return [conversation], catalogs
+from scripts.smoke_packaged_runtime import ProtocolClient, continuity_stores
 
 
 def check(host: Path, dashboard: Path | None = None, *, source=False) -> dict:

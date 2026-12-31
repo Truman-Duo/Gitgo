@@ -3,8 +3,9 @@ import React, { memo, useEffect } from "react";
 import { Box, Text } from "@anthropic/ink";
 import type { BackendClient } from "../backend/client.js";
 import type { ChatScrollHandle, PendingDecision } from "../types.js";
-import type { LoopData } from "../hooks/useLoopData.js";
+import { conversationReadFailed, type LoopData } from "../hooks/useLoopData.js";
 import { useChat } from "../hooks/useChat.js";
+import type { ChatExecution, SubmitDelegation } from "../chat/sendChat.js";
 import { ChatPanel } from "./ChatPanel.js";
 import {useCopy} from "../ui/PageFrame.js";
 
@@ -21,17 +22,17 @@ type Props = {
   refreshKey: number;
   sendChatRef?: React.MutableRefObject<(text: string) => void>;
   sendChatReadyRef?: React.MutableRefObject<boolean>;
-  manualCreateRef?: React.MutableRefObject<(text: string) => boolean>;
+  manualCreateRef?: React.MutableRefObject<SubmitDelegation>;
   scrollChatRef: React.MutableRefObject<ChatScrollHandle | null>;
   decisionSelection: number;
   decisionComposing: boolean;
   decisionSubmitting: boolean;
   decisionView?: PendingDecision | null;
+  decisionLead?: React.ReactNode;
   onDecisionChange: (decision: PendingDecision | null) => void;
   onSendSettled: () => void;
   onBusyChange: (busy: boolean) => void;
-  onActiveProcessChange: (processId: string) => void;
-  onActiveRequestChange: (requestId: string) => void;
+  onExecutionChange: (execution: ChatExecution | null) => void;
   verbose?: boolean;
   visible?: boolean;
 };
@@ -39,8 +40,8 @@ type Props = {
 export const ProjectWorkspace = memo(function ProjectWorkspace({
   project, projectId, workspace, client, loopData, cols, sendChatRef, sendChatReadyRef, manualCreateRef, scrollChatRef,
   decisionSelection, decisionComposing, decisionSubmitting,
-  decisionView,
-  onDecisionChange, onSendSettled, onBusyChange, onActiveProcessChange, onActiveRequestChange,
+  decisionView, decisionLead,
+  onDecisionChange, onSendSettled, onBusyChange, onExecutionChange,
   verbose = false,
   visible = true,
 }: Props) {
@@ -56,7 +57,7 @@ export const ProjectWorkspace = memo(function ProjectWorkspace({
   const routedDecision = rootProcess?.pending_decision || loopData.pendingQuestions.find(question =>
     !rootProcess?.process_id || question.owner_process_id === rootProcess.process_id
   ) || null;
-  const { messages, streaming, pendingDecision, activeProcessId, activeRequestId, send, submitManual } = useChat(
+  const { messages, streaming, pendingDecision, activeExecution, send, submitManual } = useChat(
     client,
     project,
     {projectId, workspace},
@@ -64,10 +65,16 @@ export const ProjectWorkspace = memo(function ProjectWorkspace({
     routedDecision,
   );
 
+  const supervisorStatus = rootProcess?.status;
   useEffect(() => {
-    if (manualCreateRef) manualCreateRef.current = submitManual;
-    return () => { if (manualCreateRef) manualCreateRef.current = () => false; };
-  }, [manualCreateRef, submitManual]);
+    if (!manualCreateRef) return;
+    manualCreateRef.current = text => {
+      if (pendingDecision || routedDecision || supervisorStatus === "awaiting_user") return "waiting";
+      if (supervisorStatus === "running" || supervisorStatus === "waiting") return "busy";
+      return submitManual(text);
+    };
+    return () => { manualCreateRef.current = () => "rejected"; };
+  }, [manualCreateRef, submitManual, supervisorStatus, pendingDecision, routedDecision]);
 
   useEffect(() => {
     if (sendChatRef && visible) {
@@ -95,19 +102,15 @@ export const ProjectWorkspace = memo(function ProjectWorkspace({
   }, [streaming, onBusyChange]);
 
   useEffect(() => {
-    onActiveProcessChange(activeProcessId);
-    return () => onActiveProcessChange("");
-  }, [activeProcessId, onActiveProcessChange]);
-
-  useEffect(() => {
-    onActiveRequestChange(activeRequestId);
-    return () => onActiveRequestChange("");
-  }, [activeRequestId, onActiveRequestChange]);
+    onExecutionChange(activeExecution);
+    return () => onExecutionChange(null);
+  }, [activeExecution, onExecutionChange]);
 
   return (
     <Box flexDirection="column" width={cols} paddingTop={1} flexGrow={1}>
       <ChatPanel
         loading={loading}
+        historyUnavailable={conversationReadFailed(loopData.storage,"main")}
         client={client}
         messages={messages}
         streaming={streaming}
@@ -115,6 +118,7 @@ export const ProjectWorkspace = memo(function ProjectWorkspace({
         decisionSelection={decisionSelection}
         decisionComposing={decisionComposing}
         decisionSubmitting={decisionSubmitting}
+        decisionLead={decisionLead}
         cols={cols}
         project={project}
         scrollChatRef={scrollChatRef}

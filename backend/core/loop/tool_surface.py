@@ -93,6 +93,8 @@ def _select_authorized_tools(
         return {}, ["<missing ToolRegistry>"]
 
     declared = process.tool_registry.list_all()
+    declared = [name for name in declared
+                if name not in {"experience_recall", "experience_nominate"} or name in dispatcher_tools]
     from .coordination import coordination_owner
     if coordination_owner(getattr(process, "_manager", None), process) is None:
         # Profile membership describes possible capabilities, not an ownership
@@ -112,6 +114,8 @@ def _select_authorized_tools(
         # Explicit self-execution remains available via a scoped lease.
         delegated_mode = {
             "context_open", "context_search", "artifact_read", "read_child_artifact", "workbench",
+            # wait_agents can return a paged receipt owned by the supervisor.
+            "tool_result_open",
             "capability_status",
             "decision_evidence", "task_mechanism", "harness_mechanism", "declare_task_contract", "prepare_task_bundle", "delegate_task",
             "run_subagent", "delegate_task_dag", "delegate_task_bundle", "list_agents", "wait_agents",
@@ -119,7 +123,7 @@ def _select_authorized_tools(
             "send_feedback", "cancel_agent", "request_review",
             "list_coordination_events", "resolve_coordination_event",
             "review_child_outcome", "request_user_decision", "request_permission",
-            "acknowledge_governance_signal",
+            "acknowledge_governance_signal", "experience_recall", "experience_nominate",
             "define_tool", "author_tool", "engineering_workflow",
             "promote_agent_changes", "complete_supervision",
         }

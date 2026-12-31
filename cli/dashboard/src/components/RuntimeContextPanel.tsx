@@ -16,6 +16,7 @@ type Props = {
   interactive?: boolean;
 };
 
+import {useRuntimePointer} from "./runtimePointer.js";
 import {InlineChoiceStrip} from "./InlineChoiceStrip.js";
 
 export const RuntimeContextPanel = memo(function RuntimeContextPanel({
@@ -32,6 +33,7 @@ export const RuntimeContextPanel = memo(function RuntimeContextPanel({
   useEffect(() => { scrollRef.current?.scrollTo(0); }, [selected?.session_id,selected?.process_id]);
 
   const menuHelp=useLocalHelpCommand("context",undefined,interactive);
+  const pointer=useRuntimePointer(interactive,menuHelp.active);
   useInput((input, key) => {
     if(menuHelp.handle(input,key))return;
     if (matchChord("escape", input, key)) {
@@ -96,7 +98,8 @@ export const RuntimeContextPanel = memo(function RuntimeContextPanel({
     {selected?<Box marginTop={1} height={1} minHeight={1} flexShrink={0} flexDirection="row" gap={1}>
       <InlineChoiceStrip items={rows.map(process=>({id:process.process_id,
         label:process.actor_kind==="supervisor"?t({en:"Main process",zh:"主进程"}):process.display_name||t({en:"Subprocess",zh:"子进程"})}))}
-        selected={index} width={w} interactive={interactive}/>
+        selected={index} width={w} interactive={!!pointer} focused={interactive}
+        onSelect={pointer?.((index:number) => {const row=rows[index]!;setSelectedId(row.session_id||row.process_id);})}/>
     </Box>:null}
     <ScrollBox ref={scrollRef} flexDirection="column" flexGrow={1} minHeight={0}>
     {!selected ? <Text dimColor>{t({en:"No durable process context yet.",zh:"尚无持久化的进程上下文。"})}</Text> :

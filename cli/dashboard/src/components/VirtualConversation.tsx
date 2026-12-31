@@ -1,16 +1,18 @@
 import React, {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
-import { Box, ScrollBox, useVirtualScroll } from "@anthropic/ink";
+import { Box, ScrollBox, Text, useVirtualScroll } from "@anthropic/ink";
 import type { ScrollBoxHandle } from "@anthropic/ink";
 import type { BackendClient } from "../backend/client.js";
-import type { ChatMessage, PendingDecision, StreamingRow } from "../types.js";
+import type { DecisionFocus, ChatMessage, PendingDecision, StreamingRow } from "../types.js";
 import { TurnGuide } from "./TurnGuide.js";
 import { DecisionPanel } from "./DecisionPanel.js";
+import {decisionKey} from "../ui/decisionCopy.js";
 import {DecisionSummary} from "./DecisionSummary.js";
 import { MessageRow } from "./MessageRow.js";
 import { StreamingMessage } from "./StreamingMessage.js";
@@ -19,6 +21,28 @@ import {ContentViewport} from "../ui/ContentViewport.js";
 import {expandedValue, type ExpandedChange} from "../hooks/useDisclosureState.js";
 import {createDisclosureStore,DisclosureScope} from '../hooks/disclosureScope.js';
 import {ViewportScrollbar} from './ViewportScrollbar.js';
+import {useCopy} from "../ui/PageFrame.js";
+
+/** Keep the paging keys visible while the pending decision's conversation overflows. */
+export function DecisionScrollHint({scrollRef}: {scrollRef: React.RefObject<ScrollBoxHandle | null>}) {
+  const t = useCopy();
+  const [overflow, setOverflow] = useState(false);
+  useEffect(() => {
+    const handle = scrollRef.current;
+    if (!handle) return;
+    const update = () => {
+      const rows = handle.getViewportHeight();
+      setOverflow(rows > 0 && handle.getScrollHeight() > rows);
+    };
+    const unsubscribe = handle.subscribeMetrics(update);
+    update();
+    return unsubscribe;
+  }, [scrollRef]);
+  if (!overflow) return null;
+  return <Box flexShrink={0} paddingX={1}><Text dimColor>{t({
+    en:"PgUp/PgDn scroll · End option", zh:"PgUp/PgDn 翻页 · End 当前选项",
+  })}</Text></Box>;
+}
 
 type ConversationEntry =
   | { kind: "message"; key: string; message: ChatMessage; messageIndex: number }
@@ -33,15 +57,16 @@ type Props = {
   client?: BackendClient;
   project?: string;
   pendingDecision?: PendingDecision | null;
+  decisionRef?: React.RefObject<DecisionFocus | null>;
   decisionSelection?: number;
   decisionComposing?: boolean;
   decisionSubmitting?: boolean;
+  decisionLead?: React.ReactNode;
   verbose?: boolean;
   includeDescendants?: boolean;
   empty?: React.ReactNode;
 };
 
-const decisionKey=(decision:PendingDecision)=>"decision:"+JSON.stringify([decision.task_id,decision.process_id,decision.decision_id]);
 const sameDecision=(left:PendingDecision,right:PendingDecision|null|undefined):right is PendingDecision=>Boolean(right && decisionKey(left)===decisionKey(right));
 
 function messageKey(message: ChatMessage, index: number): string {
@@ -83,9 +108,11 @@ export function VirtualConversation({
   client,
   project,
   pendingDecision,
+  decisionRef,
   decisionSelection = 0,
   decisionComposing = false,
   decisionSubmitting = false,
+  decisionLead,
   verbose = false,
   includeDescendants = false,
   empty = null,
@@ -184,6 +211,16 @@ export function VirtualConversation({
     }
     return result;
   }, [messages, streaming, pendingDecision]);
+  // Revealing an old tool anchors its heading, which temporarily disables
+  // tail following even in a conversation that still fits on screen. At a
+  // new prompt only, resume if there is no older reading position to keep.
+  const latestPrompt=entries.findLast(entry=>entry.kind==="message" && entry.message.role==="user")?.key;
+  useLayoutEffect(()=>{
+    const view=scrollRef.current;
+    if(latestPrompt && view && !view.isSticky() && !view.getPendingDelta() && view.getViewportHeight()>0 &&
+       view.getScrollHeight()<=view.getViewportHeight())view.scrollToBottom();
+  },[latestPrompt,scrollRef]);
+
   const itemKeys = useMemo(() => entries.map((entry) => entry.key), [entries]);
   const estimateSize = useCallback(
     (_key: string, index: number) =>
@@ -205,13 +242,13 @@ export function VirtualConversation({
     disclosures.prune(itemKeys.map(key=>encodeURIComponent(key)));
     setExpandedKeys((previous) => {
       const next = new Map([...previous].filter(([key]) => live.has(key)));
-      if (pendingDecision) next.set(decisionKey(pendingDecision),true);
+      if (pendingDecision && pendingDecision.kind!=="permission" && pendingDecision.kind!=="manual_execution") next.set(decisionKey(pendingDecision),true);
       return next.size === previous.size &&
         [...next].every(([key,value]) => previous.get(key)===value)
         ? previous
         : next;
     });
-  }, [itemKeys, pendingDecision?.decision_id]);
+  }, [itemKeys, decisionKey(pendingDecision)]);
   const setExpanded = (key: string, value: ExpandedChange, defaultValue=false) =>
     setExpandedKeys((previous) => {
       const next = new Map(previous);
@@ -272,14 +309,16 @@ export function VirtualConversation({
               {entry.kind === "message" ? (
                 entry.message.decision ? (
                   entry.message.kind==="decision_summary" && entry.message.decision_answer
-                  ? <DecisionSummary decision={entry.message.decision} answer={entry.message.decision_answer}/>
+                  ? <DecisionSummary decision={entry.message.decision} answer={entry.message.decision_answer}
+                      stop={entry.message.decision_stop}/>
                   :
-                  <DecisionPanel
+                  <>{sameDecision(entry.message.decision,pendingDecision) ? decisionLead : null}<DecisionPanel
                     decision={
                       sameDecision(entry.message.decision,pendingDecision)
                         ? pendingDecision
                         : entry.message.decision
                     }
+                    focusRef={sameDecision(entry.message.decision, pendingDecision) ? decisionRef : undefined}
                     selectedIndex={decisionSelection}
                     composing={decisionComposing}
                     submitting={decisionSubmitting}
@@ -289,7 +328,7 @@ export function VirtualConversation({
                     }
                     expanded={expanded}
                     onExpandedChange={(value) => setExpanded(entry.key, value)}
-                  />
+                  /></>
                 ) : (
                   <ReplyMessage
                     msg={entry.message}
@@ -314,17 +353,18 @@ export function VirtualConversation({
                   waiting={Boolean(pendingDecision)}
                 />
               ) : (
-                <DecisionPanel
+                <>{decisionLead}<DecisionPanel
                   decision={entry.decision}
+                  focusRef={decisionRef}
                   selectedIndex={Math.min(
                     decisionSelection,
-                    Math.max(0, entry.decision.options.length - 1),
+                    Math.max(0, entry.decision.options.length - 1 + Number(Boolean(entry.decision.allow_free_form))),
                   )}
                   composing={decisionComposing}
                   submitting={decisionSubmitting}
                   expanded={expanded}
                   onExpandedChange={(value) => setExpanded(entry.key, value)}
-                />
+                /></>
               )}
             </TurnGuide></DisclosureScope>
           </Box>

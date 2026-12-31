@@ -10,7 +10,7 @@ from typing import Any
 import hashlib
 import re
 
-from backend.core.loop.operation_policy import is_effectful_mutation
+from backend.core.loop.operation_policy import is_task_action
 from backend.core.prompt_templates import load_prompt
 
 
@@ -147,7 +147,7 @@ class HostCompletionEvidence:
             if item.get("receipt_id")
             and item.get("succeeded") is True
             and item.get("committed") is True
-            and is_effectful_mutation(str(item.get("effect", "read")))
+            and is_task_action(item.get("tool_name", ""), str(item.get("effect", "read")))
         )
         if required_test_ids is None:
             required_test_ids = getattr(process, "required_test_ids", [])
@@ -393,6 +393,10 @@ class HostCompletionEvaluator:
                     reasons.append("required tests are not all passing")
                 reasons.extend(f"required test failed: {failure}" for failure in evidence.test_failures)
 
+        # Explicit call limits survive reclassification. A textual answer or
+        # a supervisor claim cannot stand in for current Host receipts.
+        cls._verify_required_tool_calls(process, reasons)
+
         if task_kind == TaskKind.SUPERVISOR:
             cls._evaluate_supervisor(process, response, reasons)
         elif task_kind == TaskKind.ACTION:
@@ -408,7 +412,6 @@ class HostCompletionEvaluator:
                 if evidence.test_failures:
                     reasons.append("required tests are not all passing")
                 reasons.extend(f"required test failed: {failure}" for failure in evidence.test_failures)
-            cls._verify_required_tool_calls(process, reasons)
             from backend.core.loop.verification_policy import verification_plan
             plan = verification_plan(process)
             from .validation_evidence import has_current_review
@@ -550,7 +553,7 @@ class HostCompletionEvaluator:
                     if item.get("receipt_id")
                     and item.get("succeeded") is True
                     and item.get("committed") is True
-                    and is_effectful_mutation(str(item.get("effect", "read")))
+                    and is_task_action(item.get("tool_name", ""), str(item.get("effect", "read")))
                 }
                 reviewed_receipts = {
                     str(item) for item in review.get("receipt_ids", []) if str(item)

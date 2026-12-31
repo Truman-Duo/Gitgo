@@ -5,9 +5,10 @@ import {Box,renderSync,type ScrollBoxHandle} from "@anthropic/ink";
 import instances from "../../vendor/ink/src/core/instances.js";
 import {cellAt} from "../../vendor/ink/src/core/screen.js";
 import {VirtualConversation} from "./VirtualConversation.js";
+import {decisionKey} from "../ui/decisionCopy.js";
 import {InputProvider} from "../input/runtime.js";
 import {LanguageContext} from "../ui/PageFrame.js";
-import type {ChatMessage,PendingDecision} from "../types.js";
+import type {ChatMessage,DecisionFocus,PendingDecision} from "../types.js";
 
 const pause=(ms=70)=>new Promise(resolve=>setTimeout(resolve,ms));
 const text=(node:any):string=>node.nodeValue ?? (node.childNodes ?? []).map(text).join("");
@@ -23,20 +24,24 @@ const decision:PendingDecision={task_id:"turn",process_id:"A",decision_id:"quest
     immediate_effect:"EFFECT",downstream_effect:"DOWNSTREAM",risks:"RISK",reversibility:"REVERSIBILITY",recommended:false},
     {label:"gitgo_test 文件夹",description:"文件夹内容",principle:"PRINCIPLE",immediate_effect:"EFFECT",downstream_effect:"DOWNSTREAM",risks:"RISK",reversibility:"REVERSIBILITY",recommended:false}],allow_free_form:true};
 
-function mount(messages:ChatMessage[],language:"en"|"zh",initialWidth=144){
-  let columns=initialWidth;
+function mount(messages:ChatMessage[],language:"en"|"zh",initialWidth=144, pending?:PendingDecision) {
+  let columns=initialWidth, selection=0;
+  const focus=createRef<DecisionFocus>();
   const stdin:any=new PassThrough();Object.assign(stdin,{isTTY:true,setRawMode(){},ref(){},unref(){}});
   const stdout:any=new PassThrough();Object.assign(stdout,{isTTY:false,columns,rows:64});stdout.on("data",()=>{});
   const stderr:any=new PassThrough();stderr.on("data",()=>{});
   const scroll=createRef<ScrollBoxHandle>();
   const draw=()=><InputProvider><LanguageContext.Provider value={language}><Box width={columns} height={64} paddingX={1}>
-    <VirtualConversation messages={messages} streaming={null} contentWidth={columns-2} scrollRef={scroll}/>
+    <VirtualConversation messages={messages} streaming={null} contentWidth={columns-2} scrollRef={scroll}
+      pendingDecision={pending} decisionRef={focus} decisionSelection={selection}/>
   </Box></LanguageContext.Provider></InputProvider>;
   const root=renderSync(draw(),{stdin,stdout,stderr,patchConsole:false,exitOnCtrlC:false});
   const tree=()=>(instances.get(stdout) as any).rootNode;
   const frame=()=>{const screen=(instances.get(stdout) as any).frontFrame.screen;return Array.from({length:screen.height},(_,y)=>
     Array.from({length:screen.width},(_,x)=>cellAt(screen,x,y)?.char ?? " ").join(""));};
-  return {tree,frame,scroll,input:(value:string)=>stdin.write(value),
+  return {tree,frame,scroll,focus,input:(value:string)=>stdin.write(value),
+    select(index:number){selection=index;root.rerender(draw());},
+    update(card:PendingDecision){pending=card;root.rerender(draw());},
     focusDetail:(node:any)=>{const viewport=nodes(node).find(item=>item.style?.overflowY==='scroll');expect(viewport).toBeDefined();
       viewport.parentNode._eventHandlers.onMouseEnter({});return viewport;},
     width:()=>(instances.get(stdout) as any).frontFrame.screen.width,
@@ -137,3 +142,38 @@ test("long free replies and option details stay fully readable while parent upda
       full_reply_and_option_detail_readable:true,model_requests:0},null,2));
   }finally{if(pulse)clearInterval(pulse);io.close();}
 },10000);
+
+test("only the visible current permission choice has focus across paging and owner changes",async()=>{
+  const card:PendingDecision={...decision,kind:"permission",display_template:"permission",
+    options:decision.options.map((item,i)=>({...item,action:i ? "deny" : "allow_once"})),
+    permission_request:{purpose:"read notes",tool_name:"read_file",resource:"C:/夹具/"+"中文目标/".repeat(480)+"最后一项.txt",
+      effect:"read",approval_scope:"exact_invocation",arguments_preview:'{"path":"最后一项.txt"}'}};
+  const io=mount([],"zh",60,card);
+  try {
+    await pause(130);
+    expect(io.focus.current?.key).toBe(decisionKey(card));
+    io.focus.current!.reveal();
+    await pause();
+    expect(io.focus.current?.visible()).toBe(true);
+    io.scroll.current!.scrollTo(0);
+    await pause(100);
+    expect(io.focus.current?.visible()).toBe(false);
+    io.focus.current!.showDetails(true);
+    await pause(150);
+    expect(io.focus.current?.detailsOpen).toBe(true);
+    io.focus.current!.showDetails(false);
+    await pause(150);
+    expect(io.focus.current?.detailsOpen).toBe(false);
+    expect(io.focus.current?.visible()).toBe(true);
+    io.resize(120);
+    io.select(1);
+    await pause(130);
+    expect(io.focus.current?.index).toBe(1);
+    const other={...card,process_id:"child"};
+    io.update(other);
+    await pause(130);
+    expect(io.focus.current?.key).toBe(decisionKey(other));
+    expect(io.focus.current?.key).not.toBe(decisionKey(card));
+    expect(io.focus.current?.key).not.toBe(decisionKey({...other,task_id:"new"}));
+  } finally {io.close();}
+});

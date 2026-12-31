@@ -14,7 +14,7 @@ For PATCH_CHECK_FAILED, inspect preserved validation diagnostics and repair path
 
 ## Cooperating writer lock
 
-For FILE_MUTATION_BUSY, respect the existing writer lock. Inspect the active writer or wait through normal scheduling, then refresh the target version before a justified resubmission. Do not remove the lock or spin on identical writes.
+For FILE_MUTATION_BUSY, no commit started on this target. Another file operation or a Windows read approval can hold the path. Continue unrelated work or report the conflict. Let the owner finish or cancel their own operation. Never cancel a peer or clear a lock to force a write. After release, reread the target and verify the current version before a justified new submission. Do not spin on identical writes.
 
 ## Batch commits and recovery references
 

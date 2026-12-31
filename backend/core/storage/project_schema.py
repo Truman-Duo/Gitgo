@@ -8,14 +8,14 @@ import hashlib
 import sqlite3
 
 from .host_records import require
-from .migrations import STATE_MIGRATIONS, OBSERVABILITY_MIGRATIONS
+from .migrations import STATE_CATALOGUE, OBSERVABILITY_MIGRATIONS
 from .native_windows_sqlite import WindowsSqliteLibrary, WindowsSqliteVfs
 from .project_namespace import ProjectNamespace, ROLES
 from .runtime import StorageRuntime
 from .runtime_manifest import canonical,digest
 from .transactions import authoritative_transaction
 
-MIGRATIONS={"state":STATE_MIGRATIONS,"observability":OBSERVABILITY_MIGRATIONS}
+MIGRATIONS={"state":STATE_CATALOGUE,"observability":OBSERVABILITY_MIGRATIONS}
 # New code reads the retained append-only history directly. The old public
 # name cannot be evaluated by a legacy runtime, even one predating the format
 # admission check. No compatible/no-op UDF is registered by this implementation.

@@ -123,10 +123,19 @@ class LLMProvider:
         protocol = self.protocol.value
         effort = (body.get("reasoning") or {}).get("effort") if protocol == "openai_responses" else (
             (body.get("output_config") or {}).get("effort") if protocol == "anthropic_messages" else body.get("reasoning_effort"))
-        return {"model": body.get("model", self._model), "protocol": protocol,
+        return {"model": body.get("model", self._model), "protocol": protocol, "stream": bool(body.get("stream")),
             "effort": effort, "context_window": settings["capabilities"].context_window,
             "max_output_tokens": body.get("max_output_tokens", body.get("max_tokens")),
             "configuration": settings["configuration"], "state": "dispatching", "server_confirmed": False}
+
+    def _response_failure(self, error, *, stream: bool) -> dict:
+        """A wire attempt failed. Do not copy provider bodies, headers or URLs here."""
+        from .provider_failure import classify_provider_failure
+        failure = classify_provider_failure(error)
+        return {"event": "provider_request_failed", "stream": stream,
+                "model": self._model, "protocol": self.protocol.value, "route_key": self.route_key,
+                "provider_id": getattr(self, "provider_id", ""),
+                **{k: failure[k] for k in ("reason", "http_status", "retryable") if k in failure}}
 
     def _preferences_snapshot(self):
         import copy
@@ -341,6 +350,7 @@ class LLMProvider:
                 yield ProviderEvent(ProviderEventType.ROUTING_NOTICE, artifact={
                     "event": "provider_request_started", "protocol": self.protocol.value,
                     "model": self._model, "route_key": self.route_key,
+                    "provider_id": getattr(self, "provider_id", ""),
                     "idle_timeout_seconds": request_timeout,
                     "request_parameters": self.request_observation(body, settings),
                     "_trace_detail": input_detail,
@@ -365,6 +375,8 @@ class LLMProvider:
             except ProviderTransportCancelled as exc:
                 raise StreamCancelledError() from exc
             except ProviderHttpError as exc:
+                if before_request:
+                    yield ProviderEvent(ProviderEventType.ROUTING_NOTICE, artifact=self._response_failure(exc, stream=True))
                 if (
                     not emitted
                     and not hosted_fallback_used
@@ -408,6 +420,8 @@ class LLMProvider:
             except StreamCancelledError:
                 raise
             except Exception as exc:
+                if before_request:
+                    yield ProviderEvent(ProviderEventType.ROUTING_NOTICE, artifact=self._response_failure(exc, stream=True))
                 if not emitted and attempt + 1 < attempt_limit:
                     attempt += 1
                     continue
@@ -438,12 +452,12 @@ class LLMProvider:
         )
         body = self._request_body(request, preferences)
         for preference_attempt in range(2):
+            if on_notice:
+                from .request_input import request_input_detail
+                on_notice({"event": "provider_request_parameters", "purpose": purpose,
+                    "route_key": self.route_key, "request_parameters": self.request_observation(body, settings),
+                    "_trace_detail": request_input_detail(request, body)})
             try:
-                if on_notice:
-                    from .request_input import request_input_detail
-                    on_notice({"event": "provider_request_parameters", "purpose": purpose,
-                        "route_key": self.route_key, "request_parameters": self.request_observation(body, settings),
-                        "_trace_detail": request_input_detail(request, body)})
                 data = self.transport.post_json(
                     self.adapter.endpoint(self._base), body,
                     self.adapter.headers(self._key), timeout=timeout,
@@ -453,6 +467,8 @@ class LLMProvider:
             except ProviderTransportCancelled as exc:
                 raise StreamCancelledError() from exc
             except ProviderHttpError as exc:
+                if on_notice:
+                    on_notice({**self._response_failure(exc, stream=False), "purpose": purpose})
                 if preference_attempt == 0 and effort and rejects_reasoning_preference(exc):
                     self._alignment_effort_unsupported = True
                     if on_notice:
@@ -469,11 +485,21 @@ class LLMProvider:
                 wrapped = RuntimeError(str(exc))
                 wrapped.__cause__ = exc
                 raise wrapped
+            except Exception as exc:
+                if on_notice:
+                    on_notice({**self._response_failure(exc, stream=False), "purpose": purpose})
+                raise
 
         try:
             response = self._accumulate_events(self.adapter.parse_response(data))
         except ProviderResponseIncomplete as exc:
             exc.cache_intent = request.cache_intent.to_dict()
+            raise
+        except Exception as exc:
+            # A transport success can still be an unusable provider reply.
+            # Incomplete responses have their own terminal event above.
+            if on_notice:
+                on_notice({**self._response_failure(exc, stream=False), "purpose": purpose})
             raise
         response['cache_intent'] = request.cache_intent.to_dict()
         if tools or preserve_provider_state:

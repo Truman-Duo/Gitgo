@@ -21,13 +21,13 @@ class DeliveryBoundary:
 
 class DeliveryRuntime:
     def __init__(self, process, session, guard, signal_bus, *, emit,
-                 apply_mailbox, pause_blocked, capture_recovery, increment_nudge,
-                 nudge_count, final_review=None):
+                 apply_mailbox, pause_blocked, increment_nudge,
+                 nudge_count, final_review=None, delivery_check=None):
         self.process, self.session, self.guard, self.signal_bus = process, session, guard, signal_bus
         self.emit, self.apply_mailbox, self.pause_blocked = emit, apply_mailbox, pause_blocked
-        self.capture_recovery = capture_recovery
         self.increment_nudge, self.nudge_count = increment_nudge, nudge_count
         self.final_review = final_review
+        self.delivery_check = delivery_check
 
     def has_registered_stages(self):
         from backend.core.mechanism_runtime.application import bound_application
@@ -87,6 +87,17 @@ class DeliveryRuntime:
                 self.session.append_host_steering("[HOST REQUIREMENT CHECK]\n" + outcome["alignment_repair"],
                     steering_type="alignment_after_completion_stages", version=event_id)
                 return DeliveryBoundary(retry=True)
+        if self.delivery_check is not None:
+            from backend.core.storage.models import ExperienceError
+            try:
+                self.delivery_check()
+            except ExperienceError as exc:
+                self.emit({"event": "experience_delivery_check_blocked", "code": exc.code, **exc.details})
+                transition(self.process, ProcessStatus.FAILED)
+                return DeliveryBoundary(result=_make_result(
+                    self.process, self.session, "", error_code=exc.code, error_message=str(exc),
+                    outcome_status=OutcomeStatus.FAILED,
+                ))
         with fence(self.process), self.session._mechanism_lock:
             return self._finish_current(content, duration_ms, window_check, source=source,
                 degraded=degraded, clear_racing_claim=clear_racing_claim, composition=composition, generations=generations)
@@ -140,7 +151,6 @@ class DeliveryRuntime:
                 process.completion_claim = None
             self.apply_mailbox()
             return DeliveryBoundary(retry=True)
-        self.capture_recovery(process)
         transition(process, ProcessStatus.COMPLETED)
         self.emit({'event': 'completion_gate', 'accepted': True, 'source': source, 'harness_generations': list(generations),
                    **({'workbench_checks': list(evaluation.workbench_checks)} if evaluation.workbench_checks else {})})

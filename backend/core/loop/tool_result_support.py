@@ -34,6 +34,67 @@ def _host_tool_error_result(
     )
 
 
+def _search_rejection_reason(mode: str, code: str | None, data: dict) -> str | None:
+    # Several distinct adapter checks share an error code. Pass only a
+    # validated category, never the endpoint, model id or free-form error.
+    info = data.get("error_info")
+    if not isinstance(info, dict) or info.get("name") != code:
+        return None
+    details = info.get("details")
+    if not isinstance(details, dict):
+        return None
+    if code == "WEB_SEARCH_PROVIDER_NOT_CONFIGURED":
+        if mode == "auto" and details.get("missing") == ["fallback_endpoint"]:
+            return "search_source_required"
+        if mode == "searxng" and details.get("missing") == ["endpoint"]:
+            return "endpoint_required"
+        if details.get("field") == "endpoint":
+            return "invalid_endpoint"
+        if "engine" in details:
+            return "unsupported_engine"
+    if (code == "PROVIDER_CAPABILITY_UNAVAILABLE" and mode == "provider"
+            and details.get("capability") == "hosted_web_search"):
+        return "hosted_search_unavailable"
+    return None
+
+
+def search_change_evidence(result, args: dict | None) -> dict | None:
+    """Describe this invocation, never the current preference or the task goal."""
+    if (result.tool_name != "configure_capability" or not isinstance(args, dict)
+            or args.get("capability") != "web_search"
+            or args.get("mode") not in ("auto", "provider", "searxng", "disabled")):
+        return None
+    receipt = result.receipt
+    action = (receipt.get("tool_approval") or {}).get("user_action")
+    mode = args["mode"]
+    if action == "deny":
+        if receipt.get("error_code") == "TOOL_PERMISSION_DENIED" and receipt.get("execution_state") == "not_started":
+            return {"mode": mode, "state": "declined"}
+        return None
+    contract = receipt.get("execution_contract") or {}
+    # A manual execution checkpoint may follow the grant. Its receipt
+    # proves the operation without replaying or inferring that grant.
+    if (contract.get("broker") != "host.runtime.configure_capability"
+            or receipt.get("effect_state") not in ("committed", "not_committed", "ambiguous", "partial")):
+        return None
+    # Require both the matching adapter result and a durable effect.
+    data = result.data if isinstance(result.data, dict) else {}
+    state = "unconfirmed"
+    if (receipt.get("effect_state") == "committed" and receipt.get("committed") is True
+            and receipt.get("succeeded") is True and receipt.get("business_state") == "succeeded"
+            and receipt.get("evidence_state") == "committed"
+            and data.get("configured") is True and data.get("capability") == "web_search"
+            and data.get("mode") == mode):
+        state = "saved"
+    elif (receipt.get("effect_state") == "not_committed" and receipt.get("execution_state") == "not_started"
+          and receipt.get("succeeded") is False and not receipt.get("committed")):
+        state = "not_saved"
+        reason = _search_rejection_reason(mode, receipt.get("error_code"), data)
+        if reason:
+            return {"mode": mode, "state": state, "reason": reason}
+    return {"mode": mode, "state": state}
+
+
 def _extract_referenced_files(tool_name: str, args: dict) -> list[str]:
     """从工具参数中提取涉及的 files。"""
     files = []
@@ -90,7 +151,7 @@ def _apply_host_task_transitions(process: AgentProcess, results: list) -> bool:
     obtaining permission is control-plane bookkeeping, not evidence that the
     user's task became a delegated workflow.  A failed delegation still
     promotes so it cannot vanish into a plain-text answer.  A capability lease
-    alone does not change task semantics; committed mutating receipts do.
+    alone does not change task semantics; committed task actions do.
     """
     adaptive_worker = (
         process.actor_kind == "worker"
@@ -98,13 +159,12 @@ def _apply_host_task_transitions(process: AgentProcess, results: list) -> bool:
     )
     if (process.actor_kind != "supervisor" and not adaptive_worker) or process.task_kind != "answer":
         return False
-    from backend.core.loop.operation_policy import is_effectful_mutation
+    from backend.core.loop.operation_policy import is_task_action
     if any(
         result.tool_name not in _NON_DELIVERY_CONTROL_TOOLS
-        and
-        not result.is_error
-        and is_effectful_mutation(
-            str((getattr(result, "receipt", None) or {}).get("effect", "read"))
+        and not result.is_error
+        and is_task_action(
+            result.tool_name, str((getattr(result, "receipt", None) or {}).get("effect", "read"))
         )
         for result in results
     ):

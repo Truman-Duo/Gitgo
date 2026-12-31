@@ -18,7 +18,7 @@ from .validation import reject
 
 CONFIG_MODULES = (
     "backend.core.config", "backend.core.migrate", "backend.core.storage.paths",
-    "backend.core.storage.runtime",
+    "backend.core.storage.runtime", "backend.core.storage.protocol",
     "backend.core.config_extensions",
     "backend.core.storage.repositories.objects", "backend.core.sync_session.state",
 )
@@ -95,10 +95,10 @@ def runtime_evidence() -> tuple[dict, dict[str, bytes]]:
     Importing code may read Python modules. No ConfigManager/LLM manager load,
     native keyring, application database, migration runner or user path lookup.
     """
-    from backend.core.storage.migrations import STATE_MIGRATIONS, OBSERVABILITY_MIGRATIONS
+    from backend.core.storage.migrations import STATE_CATALOGUE, OBSERVABILITY_MIGRATIONS
     evidence = {}
     histories = {}
-    for name, migrations in (("state", STATE_MIGRATIONS), ("observability", OBSERVABILITY_MIGRATIONS)):
+    for name, migrations in (("state", STATE_CATALOGUE), ("observability", OBSERVABILITY_MIGRATIONS)):
         histories[name + "_migrations"] = []
         for item in migrations:
             data = item.sql.encode("utf-8")

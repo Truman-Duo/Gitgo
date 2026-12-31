@@ -69,6 +69,8 @@ class TurnPreparation:
             session.model_context_limit = limit
             session.context_flags.clear()
             window.set_limit(limit)
+        from .experience_context import pending_material_characters
+        session.transient_context_characters = pending_material_characters(process)
         check = window.check(session)
         auto = bool(process.runtime_preferences.get('auto_compact', True))
         if check['action'] != 'none':
@@ -89,4 +91,7 @@ class TurnPreparation:
                     retention_suggestions=self.governance.retention_suggestions())
                 if terminal is not None:
                     return PreparedTurn(result=terminal)
+                # The new epoch dropped transient counts. The same pending
+                # materials still matter to the router's capacity check.
+                session.transient_context_characters = pending_material_characters(process)
         return PreparedTurn(window=check)

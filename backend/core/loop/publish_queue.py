@@ -8,8 +8,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import threading
 
-from backend.core.publish.state import Repository, PublishError, find_item, projection, digest
-from backend.core.publish.service import now
+from backend.core.publish.state import Repository, PublishError, find_item, projection, digest, now
 from backend.core.storage import get_storage
 from .publish_recovery import item_lease
 

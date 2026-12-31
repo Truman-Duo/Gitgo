@@ -1,13 +1,14 @@
-import {SelectionText} from "./Selection.js";
+import {SelectionRow, SelectionText} from "./Selection.js";
+import {usePublishTabLock} from "../hooks/usePublishForm.js";
 import React, {useCallback, useEffect, useLayoutEffect, useRef, useState} from "react";
 import {randomUUID} from "node:crypto";
 import {Box, ScrollBox, Text} from "@anthropic/ink";
 import type {DOMElement, ScrollBoxHandle} from "@anthropic/ink";
 import {publishCommand, publishItems, type PublishItem, type PublishSnapshot, type PublishSharedPage} from "../backend/publish.js";
 import {matchChord} from "../input/bindings.js";
-import {useManagedInput as useInput} from "../input/runtime.js";
-import {applyTextOp, useTextInput} from "../hooks/useTextInput.js";
-import {colors, separator, truncate, usePanelSize} from "../theme/index.js";
+import {useManagedInput as useInput,useScrollInput} from "../input/runtime.js";
+import {useTextInput} from "../hooks/useTextInput.js";
+import {colors, separator, usePanelSize} from "../theme/index.js";
 import {useCopy} from "../ui/PageFrame.js";
 import type {Copy} from "../ui/pageContract.js";
 import {HorizontalHeaderStrip} from "./HorizontalHeaderStrip.js";
@@ -16,76 +17,27 @@ import {PublishDraft} from "./PublishDraft.js";
 import {PublishOperationDraft, type PublishOperationMode} from "./PublishOperationDraft.js";
 import {PublishHistoryPanel} from "./PublishHistoryPanel.js";
 import {PublishTaskPanel, type PublishTaskReference} from "./PublishTaskPanel.js";
-import {createPublishStateStore, type PublishLocalState} from "../state/publishLocalState.js";
+import {createPublishStateStore, publishFormKey, type PublishLocalState} from "../state/publishLocalState.js";
 import {publishCommands, publishSuggestions} from "./publishCommands.js";
-import {isCommandMode,resolveCommandKeys, applyCommandAction} from "../input/commandInput.js";
+import {isCommandMode} from "../input/commandInput.js";
+import {useCommandChoices} from "../hooks/useCommandChoices.js";
 import {PublishFlowPanel} from "./PublishFlowPanel.js";
 import {PublishPreviewPanel} from "./PublishPreviewPanel.js";
 import {useFeedback} from "../hooks/useFeedback.js";
 import {useModuleHelp,ModuleHelpBoundary} from "./ModuleHelpBoundary.js";
 
 type Props = React.ComponentProps<typeof PublishPanel> & {localState?: PublishLocalState;
-  initial?: {itemId?: string; command?: string; values?: Record<string, string>}; onResult?: (item?: PublishItem, effectState?: string) => void};
+  initial?: {itemId?: string; revision?: number; command?: string; values?: Record<string, string>}; onResult?: (item?: PublishItem, effectState?: string) => void};
 type View = {tab?: number; focus?: "header" | "items" | "node" | "settings"; selectedId?: string; nodeId?: string;
   cursor?: string; pageStart?: number; top?: number; form?: {family: "draft" | "operation"; mode: string; itemId?: string} | null;
   history?: {itemId: string; head: string} | null; task?: PublishTaskReference | null; flow?: boolean};
-const NODE_NAMES: Record<string, Copy> = {
-  record: {en: "Record", zh: "记录"}, verify: {en: "Verify", zh: "核对"},
-  integrate: {en: "Integrate", zh: "合入"}, push: {en: "Push", zh: "推送"},
-  collaborate: {en: "Discussion", zh: "协作"}, distribute: {en: "Version delivery", zh: "版本交付"}, branches: {en: "Branches", zh: "分支"},
-};
+import {NODE_NAMES,REASONS,operationSummary,publishMethod,publishRole,publishState,publishStep,sourceLabel} from "./publishPresentation.js";
 const ACTION_COMMANDS: Record<string, string> = {share: "/share remote", share_publish: "/share-send", share_reconcile: "/share-reconcile",
   collaborate: "/remote · /comment · /review", collaborate_send: "/send draft-id", collaborate_reconcile: "/platform-reconcile draft-id",
   link_task: "/link", import_package: "/import", distribution_reconcile: "/distribution-reconcile", branch_apply: "/branch-apply", branch_reconcile: "/branch-reconcile"};
-const REASONS: Record<string, Copy> = {
-  PUBLISH_DISTRIBUTION_PENDING: {en: "Build or delivery has an unconfirmed result. /distribution-reconcile checks the saved operation.", zh: "构建或交付结果待确认，/distribution-reconcile 核对已保存操作。"},
-  PUBLISH_BRANCH_RESULT_UNVERIFIED: {en: "Branch change is awaiting observation. /branch-reconcile does not repeat the write.", zh: "分支变更待核对；/branch-reconcile 不会重复写入。"},
-  PUBLISH_DISTRIBUTION_RECORDED: {en: "The item records each version, delivery target and verification result separately.", zh: "事项分别保存版本、交付目标与核验结果。"},
-  PUBLISH_COLLABORATION_RECORDED: {en: "Saved platform observations and drafts are available. Sending requires an explicit action.", zh: "可查看已保存的平台观察与草稿；发送需明确操作。"},
-  PUBLISH_BRANCH_RECORDED: {en: "Retention and lifecycle results are recorded separately from integration.", zh: "分支保留与生命周期结果单独记录。"},
-  PUBLISH_LEGACY_HISTORY_OBSERVED: {en: "The historical record is backed up. Its candidate matches the target content; prior checks and remote publication remain unverified.", zh: "历史记录已备份。候选与目标内容相同；旧检查及远端发布结果仍未核实。"},
-  PUBLISH_SHARED_RESULT_UNVERIFIED: {en: "Shared metadata result is uncertain. Use /share-reconcile.", zh: "共享元数据结果尚未确认，请 /share-reconcile 核对。"},
-  PUBLISH_COLLABORATION_RESULT_UNVERIFIED: {en: "Platform result is uncertain. Use /platform-reconcile followed by the draft ID.", zh: "平台结果尚未确认，请 /platform-reconcile 草稿ID 核对。"},
-  PUBLISH_MERGE_CONFLICT: {en: "The combined result has conflicts. /revise after resolving them, or /work to assign repair work.", zh: "组合结果存在冲突。解决后 /revise，或 /work 指定负责人接手修复。"},
-  FORMAL_TEST_REQUIRED: {en: "Final tree prepared. /verify runs the selected tests in isolation.", zh: "已准备最终内容树。/verify 在隔离环境运行指定测试。"},
-  FORMAL_CHECKS_FAILED: {en: "Formal checks failed. Fix and /revise, then verify again.", zh: "正式检查失败。修复后 /revise 重新准备，再运行检查。"},
-  FORMAL_READY: {en: "Selected checks passed. Review the plan; /execute conditionally updates Formal.", zh: "指定检查通过。核对计划后，/execute 条件更新 Formal。"},
-  FORMAL_INTEGRATED: {en: "Local Formal result observed. Remote publication is still pending.", zh: "已核对本地 Formal 结果。远端发布仍待完成。"},
-  CHECK_OPERATION_INCOMPLETE: {en: "Use /pause to stop this check, or /reconcile to recover an interrupted check.", zh: "可用 /pause 停止检查；检查中断后用 /reconcile 核对并恢复。"},
-  PUBLISH_RUN_QUEUED: {en: "Queued. /pause stops the remaining steps.", zh: "已排队。/pause 停止后续步骤。"},
-  PUBLISH_RUN_RUNNING: {en: "Running the authorized steps. /pause stops further work.", zh: "正在推进已授权步骤。/pause 停止后续操作。"},
-  PUBLISH_RUN_STOPPING: {en: "Stopping after the active operation is retired.", zh: "正在停止，等待当前操作结束和资源清理。"},
-  PUBLISH_RUN_RECONCILIATION_REQUIRED: {en: "Interrupted run. /reconcile observes saved effects without replay.", zh: "连续任务中断。/reconcile 核对已记录效果，不重复执行。"},
-  LEGACY_IMPORTED: {en: "Handed off to a stable item; retained here as a historical observation.", zh: "已交接到稳定事项，此处保留历史观察。"},
-  PUBLISH_REVIEW_REWORK: {en: "Rework requested. Read the review before integration.", zh: "审阅要求返工，请先查看审阅说明。"},
-  PUBLISH_REVIEW_DEFER: {en: "Review deferred this candidate. Integration awaits a new decision.", zh: "审阅已暂缓此候选，合入前需要新的决定。"},
-  PAUSE_PENDING: {en: "Pause requested. Waiting for the check and sandbox cleanup to finish.", zh: "已请求暂停，正在等待检查退出与沙箱清理。"},
-  PUBLISH_PAUSED: {en: "Paused. /resume enables the next explicit action; it does not start tests or integrate.", zh: "已暂停。/resume 恢复操作入口，之后可明确执行检查或合入。"},
-  FIXED_CANDIDATE: {en: "Source commit, base and tree are pinned.", zh: "已固定源提交、基点和内容树。"},
-  BOUNDED_CHECKS_ONLY: {en: "Git whitespace check only. Full project verification is still required.", zh: "目前仅执行 Git 空白检查，项目完整验证仍待完成。"},
-  CANDIDATE_PREPARED: {en: "Review the candidate, target and owner; /adopt creates the new work branch.", zh: "核对候选、目标与负责人后，可用 /adopt 创建新工作分支。"},
-  CHECKS_STALE_PREPARE_REQUIRED: {en: "The target changed. Use /revise to prepare fresh evidence before adopting.", zh: "目标已变化，请用 /revise 重新准备证据后再接手。"},
-  CHECKS_FAILED_ADOPTION_AVAILABLE: {en: "Checks failed. Record an owner and remaining work before adopting.", zh: "检查失败。记录接手负责人和剩余工作后仍可接手。"},
-  ADOPTED_REWORK_REQUIRED: {en: "Work branch observed. Continue the remaining work; Formal has not been accepted.", zh: "已核对工作分支。继续处理剩余工作；尚未正式接纳。"},
-  OPERATION_RECONCILIATION_REQUIRED: {en: "The operation needs reconciliation. /reconcile observes the branch without repeating the write.", zh: "操作结果待核对。/reconcile 只观察分支，不重复写入。"},
-  FORMAL_NOT_ACCEPTED: {en: "Adoption does not accept Formal, resolve issues or publish externally.", zh: "接手不会标记正式通过、关闭问题或对外发布。"},
-  LEGACY_RECORD_ONLY: {en: "Saved metadata; inspect the recorded flags below.", zh: "这是保存的历史记录，可查看下方原有标志。"},
-  LEGACY_CANDIDATE_UNBOUND: {en: "Source commit and target ref must be verified before continuing.", zh: "继续前需要核对固定源提交与目标引用。"},
-  RESULT_OID_UNRECORDED: {en: "The resulting Git commit was not recorded; integration is unverified.", zh: "未记录实际结果提交，合入结果尚待核对。"},
-  REMOTE_RESULT_UNVERIFIED: {en: "The remote result has not been verified.", zh: "远端结果尚待核对。"},
-};
-const STATES: Record<string, Copy> = {
-  recorded: {en: "Recorded", zh: "已记录"}, needs_reconciliation: {en: "Needs verification", zh: "待核对"},
-  unverified: {en: "Unverified", zh: "未验证"},
-  prepared: {en: "Prepared", zh: "已准备"}, failed: {en: "Failed", zh: "失败"},
-  conflicted: {en: "Conflicts", zh: "存在冲突"},
-  passed: {en: "Passed", zh: "通过"}, executing: {en: "Awaiting reconciliation", zh: "等待核对"},
-  adopted: {en: "Adopted", zh: "已接手"},
-  integrated: {en: "Integrated locally", zh: "已本地合入"}, checking: {en: "Checking", zh: "检查中"},
-  stale: {en: "Stale", zh: "已失效"},
-  pausing: {en: "Pausing", zh: "暂停中"}, paused: {en: "Paused", zh: "已暂停"},
-};
 const ERRORS: Record<string, Copy> = {
+  PUBLISH_ENVIRONMENT_RECORDED:{en:"Runtime and dependencies recorded.",zh:"已记录运行环境与依赖。"},
+  "No blocking privacy finding":{en:"No blocking privacy finding",zh:"未发现需要阻止外发的隐私问题。"},
   PUBLISH_SHARED_CONFLICT: {en: "Shared metadata changed. Prepare a fresh /share with the named remote.", zh: "共享元数据已变化，请 /share 远端名 重新准备。"},
   PUBLISH_ACCOUNT_UNCONFIGURED: {en: "Configure this repository account with /account first.", zh: "请先用 /account 配置此仓库对应的账户。"},
   PUBLISH_PLATFORM_REFRESH_REQUIRED: {en: "Refresh the platform object with /remote first.", zh: "请先用 /remote 刷新平台对象。"},
@@ -137,6 +89,7 @@ const ERRORS: Record<string, Copy> = {
   PUBLISH_HISTORY_PRIVACY_BLOCKED: {en: "New history contains blocked private content. Inspect it before preparing another method.", zh: "新增历史包含被阻止的私有内容，请检查后再准备集成。"},
   PUBLISH_FF_REQUIRES_FILTERING: {en: "Fast-forward would retain excluded content. Prepare squash instead.", zh: "fast-forward 会保留被排除的内容，请准备 squash。"},
   PUBLISH_COMMIT_FORMAT_INVALID: {en: "The commit message does not satisfy the configured format.", zh: "提交消息不符合已配置的格式。"},
+  PUBLISH_ITEM_REVISION_CHANGED: {en:"The selected item changed. Return to the workspace and check its new revision.", zh:"所选事项已变化，请返回工作台核对新修订。"},
   PUBLISH_SNAPSHOT_CHANGED: {en: "The list changed. Use /refresh before opening the next page.", zh: "列表已有变化，请先 /refresh 刷新再翻页。"},
   PUBLISH_NO_NEXT_PAGE: {en: "This is the last page.", zh: "已到最后一页。"},
   PUBLISH_UNKNOWN_COMMAND: {en: "Use /prepare, /formal, /combine, /work, /run, /verify, /execute, /decide, /pause, /resume, /plan, /revise, /adopt, /reconcile, /retry, /refresh, /more or /settings.", zh: "可用：/prepare、/formal、/combine、/work、/run、/verify、/execute、/decide、/pause、/resume、/plan、/revise、/adopt、/reconcile、/retry、/refresh、/more、/settings。"},
@@ -164,7 +117,7 @@ function PublishWorkspace(props: Props) {
   const help=useModuleHelp();
   const {client, project, onFooter, onDismiss} = props;
   const t = useCopy();
-  const {w, h} = usePanelSize({minWidth: 20, widthOffset: 4});
+  const {w} = usePanelSize({minWidth: 20, widthOffset: 4});
   const [localState] = useState(() => props.localState ?? createPublishStateStore().scope(project));
   const [savedView] = useState(() => props.initial ? {selectedId: props.initial.itemId, focus: "items" as const} : localState.get<View>("view") ?? {});
   const input = useTextInput();
@@ -207,6 +160,7 @@ function PublishWorkspace(props: Props) {
   const pageStart = useRef(0);
   const items = snapshot?.items ?? [];
   const item = items[selected];
+  const listSelection = useRef<DOMElement>(null);
   const commandContext = {item, busy, more: Boolean(snapshot?.next_cursor), retry: Boolean(pending.current)};
   const suggestions = publishSuggestions(commandContext, input.value, t);
   const activeSuggestion = Math.min(suggestionIdx, Math.max(0, suggestions.length - 1));
@@ -229,6 +183,11 @@ function PublishWorkspace(props: Props) {
       }
       if (generation !== request.current) return;
       const previous = currentSnapshot.current;
+      const target=props.initial;
+      if (!previous && target?.itemId && target.revision!==undefined &&
+          next.items.find(row=>row.id===target.itemId)?.revision!==target.revision) {
+        throw new Error("PUBLISH_ITEM_REVISION_CHANGED");
+      }
       if (pageCursor && previous && previous.snapshot_id !== next.snapshot_id) throw new Error("PUBLISH_SNAPSHOT_CHANGED");
       const keepSelection = !pageCursor && pageStart.current === 0 && previous?.snapshot_id === next.snapshot_id;
       currentSnapshot.current = next;
@@ -268,7 +227,9 @@ function PublishWorkspace(props: Props) {
       else if (form.family === "operation" && ["remote", "search", "edit", "state", "comment_edit", "reply", "followup", "comment", "review", "issue", "pull", "account", "package", "export", "release", "tag", "import", "download", "link", "branch"].includes(form.mode)) setOperationDraft(form.mode as PublishOperationMode);
     }
   }, [snapshot]);
-  const formKey = draft || operationDraft ? `form/${draft ? "draft" : "operation"}/${draft ?? operationDraft}/${draftItem.current?.id ?? "new"}` : "";
+  const baseKey = draft || operationDraft ? `form/${draft ? "draft" : "operation"}/${draft ?? operationDraft}/${draftItem.current?.id ?? "new"}` : "";
+  const formKey = React.useMemo(() => publishFormKey(localState, baseKey, props.initial?.values),
+    [localState, baseKey, props.initial?.values]);
   activeFormKey.current = formKey;
   useLayoutEffect(() => {
     if (!snapshot) return;
@@ -356,6 +317,7 @@ function PublishWorkspace(props: Props) {
     // Resolve the anchor in the same layout pass as the expanded evidence.
     // Numeric scrollTo(0) can be overtaken by ScrollBox's content-growth follow.
     else if (focus === "node" && detailTop.current) scroll.current?.scrollToElement(detailTop.current);
+    else if (focus === "items" && listSelection.current) scroll.current?.scrollIntoView(listSelection.current);
     else scroll.current?.scrollTo(0);
     bodyPosition.current = position;
   }, [focus, selected, nodeIndex, Boolean(snapshot), settings, draft, operationDraft, history, task]);
@@ -440,6 +402,7 @@ function PublishWorkspace(props: Props) {
         else if (command === "/settings") { setTab(1); setFocus("settings"); }
         else setError(command === "/more" ? "PUBLISH_NO_NEXT_PAGE" : "PUBLISH_UNKNOWN_COMMAND");
   };
+  usePublishTabLock(props.onLock, Boolean(busy || draft || operationDraft || preview));
   const launched = useRef(false);
   useEffect(() => {
     if (launched.current || !snapshot || props.initial?.itemId && item?.id !== props.initial.itemId) return;
@@ -448,15 +411,18 @@ function PublishWorkspace(props: Props) {
     else if (props.initial?.command) runCommand(props.initial.command);
     else if (props.initial?.itemId && item) setFlow(true);
   }, [snapshot, item?.id]);
+  const choices=useCommandChoices(input,suggestions,suggestionIdx,setSuggestionIdx,runCommand,
+    focus !== "header" && !settings && !draft && !operationDraft && !history && !task && !flow && !preview);
   useEffect(() => {
     if (settings || draft || operationDraft || history || task || flow || preview) return;
     if (focus === "header" || !input.value.startsWith("/")) {onFooter({hidden: true}); return () => onFooter(null);}
     onFooter({kind: "command", cmdInput: input,
       statusText: "",
-      suggestions, suggestionIdx: activeSuggestion, cmdResult: ""});
+      suggestions, suggestionIdx: activeSuggestion, onSuggestionSelect: setSuggestionIdx, onSuggestionActivate: choices.activate, cmdResult: ""});
     return () => onFooter(null);
   }, [settings, draft, operationDraft, history, task, flow, preview, focus, input, input.value, input.cursor, onFooter, t, suggestionIdx, item, busy, snapshot]);
 
+  useScrollInput(scroll,!settings && !draft && !operationDraft && !history && !task && !flow && !preview && !input.value);
   useInput((text, key) => {
     if (focus === "header") {
       if (matchChord("escape", text, key)) onDismiss();
@@ -466,25 +432,8 @@ function PublishWorkspace(props: Props) {
       return;
     }
     if (input.value.startsWith("/")) {
-      if (!matchChord("escape", text, key)) {
-        const actions = resolveCommandKeys(input.value, suggestions.length, text, key, suggestions[activeSuggestion]?.label ?? "");
-        if (!actions.some(action => action.type === "run")) {
-          for (const action of actions) applyCommandAction(action, {cmdInput: input,
-            suggestionLabels: suggestions.map(row => row.label), suggestionIdx: activeSuggestion,
-            setSuggestionIdx, runCommand: () => {}});
-          return;
-        }
-      }
       if (matchChord("escape", text, key)) input.setValue("");
-      else if (matchChord("enter", text, key)) {
-        runCommand(input.value.trim());
-      } else if (matchChord("backspace", text, key)) applyTextOp({op: "delete_back"}, input);
-      else if (matchChord("delete", text, key)) applyTextOp({op: "delete_forward"}, input);
-      else if (matchChord("left", text, key)) applyTextOp({op: "move_cursor", delta: -1}, input);
-      else if (matchChord("right", text, key)) applyTextOp({op: "move_cursor", delta: 1}, input);
-      else if (matchChord("home", text, key)) applyTextOp({op: "move_to_start"}, input);
-      else if (matchChord("end", text, key)) applyTextOp({op: "move_to_end"}, input);
-      else if (text && !key.ctrl && !key.meta) applyTextOp({op: "insert", text}, input);
+      else choices.handle(text, key);
       return;
     }
     if (!key.paste&&isCommandMode("",text)) { input.setValue(text); return; }
@@ -523,21 +472,54 @@ function PublishWorkspace(props: Props) {
   if (draft) return <PublishDraft mode={draft} item={draftItem.current}
     initialValues={props.initial?.values}
     localState={localState} formKey={formKey}
-    busy={busy} status={error ? t(ERRORS[error] ?? {en: "Could not save. Check these values.", zh: "保存未完成，请检查这些字段。"}) : ""}
+    busy={busy} needsChecks={error==="PUBLISH_CHECKS_REQUIRED"}
+    status={error==="PUBLISH_CHECKS_REQUIRED"
+      ? t({en:"No checks selected. Add a test here or set project checks under Configuration → Verification, then save again.",
+        zh:"尚未指定检查。请填写追加测试，或在「配置 → 验证检查」设置项目检查后重新保存。"})
+      : error ? t(ERRORS[error] ?? {en: "Could not save. Check these values.", zh: "保存未完成，请检查这些字段。"}) : ""}
     onFooter={onFooter} onDismiss={() => props.initial ? onDismiss() : setDraft(null)} onSubmit={args => {
       void execute(draft === "plan" ? "plan.update" : draft === "migrate" ? "migrate" : draft === "decide" ? "decide" : "prepare", {...args,
         ...(draft === "migrate" ? {legacy_id: draftItem.current?.id}
           : draft !== "prepare" && draftItem.current ? {item_id: draftItem.current.id, expected_revision: draftItem.current.revision} : {})});
     }}/>;
-  const visibleCount = Math.max(1, Math.floor((h - 12) / 2));
-  const start = Math.max(0, Math.min(selected - Math.floor(visibleCount / 2), items.length - visibleCount));
-  const stateName = (value: string) => t(STATES[value] ?? {en: "Unknown", zh: "未知"});
+  // A snapshot page is already bounded. ScrollBox must see every row on that page.
+  const itemTitle = (row: PublishItem) => {
+    const title = plain(row.title);
+    if (row.identity_kind !== "stable_item") return `${plain(row.label)} ${title}`;
+    // Stable labels are internal item prefixes, easily mistaken for Git SHAs.
+    const same = items.filter(other => other.identity_kind === "stable_item" && plain(other.title) === title);
+    if (same.length === 1) return title;
+    const ref = row.candidate_oid?.slice(0, 12);
+    if (ref && same.every(other => other === row || other.candidate_oid?.slice(0, 12) !== ref)) return `${ref} · ${title}`;
+    if (row.target && same.every(other => other === row || other.target !== row.target)) return `${plain(row.target)} · ${title}`;
+    return `${t({en: "Item", zh: "事项"})} ${plain(row.label)} · ${title}`;
+  };
+  const stateName = (value: string) => publishState(t,value);
   const nodeName = (value: string) => t(NODE_NAMES[value] ?? {en: "Step", zh: "步骤"});
+  const clickable = !busy && !input.value;
+  const selectItem = (at: number, index: number) => {
+    setSelected(at);
+    setNodeIndex(Math.max(0, index));
+    setFocus("items");
+  };
+  // Inline expansion would move the next rows between the two clicks. Keep the
+  // current actions beside the list's viewport, bound to the selected item.
+  const multiList = !sharedPage && tab === 0 && focus !== "node" && items.length > 1;
+  const itemSteps = item && <Box flexDirection="column" flexShrink={0}>
+    <Text>{stateName(item.status)} · {t(REASONS[item.reason] ?? {en: "Verify source and target", zh: "下一步：核对来源与目标"})}</Text>
+    <Box flexDirection="row" flexWrap="wrap">{item.nodes.map((step, index) =>
+      <SelectionRow selected={index === nodeIndex} key={step.id}
+        onSelect={clickable ? () => selectItem(selected, index) : undefined} onActivate={() => setFocus("node")}>
+        <SelectionText>{index ? " → " : ""}{index === nodeIndex ? "[" : ""}{nodeName(step.id)}{index === nodeIndex ? "]" : ""}</SelectionText>
+      </SelectionRow>)}</Box>
+  </Box>;
   const flag = (value: boolean) => value ? t({en: "yes", zh: "是"}) : t({en: "no", zh: "否"});
   return <Box flexDirection="column" paddingX={1} flexGrow={1} flexBasis={0} minHeight={0}>
     <Box flexDirection="column" flexShrink={0}>
     <HorizontalHeaderStrip items={[{id: "items", label: t({en: "Items", zh: "事项"})},
-      {id: "settings", label: t({en: "Settings", zh: "设置"})}]} selected={tab} width={w} contentFocused={focus !== "header"}/>
+      {id: "settings", label: t({en: "Settings", zh: "设置"})}]} selected={tab} width={w} contentFocused={focus !== "header"}
+      onSelect={!busy && !input.value ? index => {setTab(index); setFocus("header");} : undefined}
+      onActivate={index => setFocus(index === 1 ? "settings" : "items")}/>
     <Text color={colors.divider.color}>{separator(w)}</Text>
     <Text dimColor wrap="truncate-end">{plain(project)} · {t({en: "Saved local records", zh: "本地已保存记录"})}</Text>
     {loading ? <Text dimColor>{t({en: "Reading records…", zh: "正在读取记录…"})}</Text> : null}
@@ -547,15 +529,16 @@ function PublishWorkspace(props: Props) {
     {error ? <Text>{t(ERRORS[error] ?? {en: "Operation unavailable; records may be stale. /refresh reads state; /retry reuses the request ID.", zh: "操作未完成，已有记录可能过期。/refresh 读取状态；/retry 复用原请求。"})}</Text> : null}
     </Box>
     {localState.error ? <Text>{t({en: "Local page/draft state could not be saved.", zh: "本地页面或草稿状态未能保存。"})}</Text> : null}
-    <ScrollBox ref={bindScroll} flexDirection="column" flexGrow={1} flexBasis={0} minHeight={0}>
+    <ScrollBox ref={bindScroll} flexDirection="column" flexGrow={1} flexBasis={0} minHeight={0}
+      maxHeight={multiList ? items.length + 1 + Number(Boolean(snapshot?.next_cursor)) : "100%"}>
       {sharedPage ? <Box flexDirection="column">
         <Text bold>{t({en: "Saved shared facts", zh: "已保存的共享事实"})} · {plain(sharedPage.remote)} · {sharedPage.total}</Text>
         <Text>{sharedPage.observed_oid}</Text>
 
         {sharedPage.items.map(row => <Box key={row.id} flexDirection="column" marginTop={1}>
-          <Text bold>{plain(row.title)} · {row.id}</Text>
+          <Text bold>{plain(row.title)}</Text>
           <Text>{t({en: "Owner / remaining work", zh: "负责人 / 剩余工作"})}: {plain(row.owner)} · {plain(row.rework)}</Text>
-          {row.reviews.map(review => <Text key={review.id}>{review.decision} · {plain(review.owner)} · {plain(review.note)}</Text>)}
+          {row.reviews.map(review => <Text key={review.id}>{stateName(review.decision)} · {plain(review.owner)} · {plain(review.note)}</Text>)}
           {row.result_oids.map(oid => <Text key={oid}>{t({en: "Observed Formal result", zh: "已观察的正式结果"})}: {oid}</Text>)}
           {row.branch_retention?.map(retained => <Text key={retained.id}>{plain(retained.ref)} · {plain(retained.owner)} · {plain(retained.reason)}</Text>)}
           {row.task_links?.map(link => <Text key={link.id}>{t({en: "Task reference", zh: "任务引用"})}: {plain(link.linked_task_id ?? "")} · {plain(link.note ?? "")}</Text>)}
@@ -570,15 +553,17 @@ function PublishWorkspace(props: Props) {
             <Text>{t({en: "Source commit", zh: "源提交"})}: {item.candidate_oid}</Text>
             <Text>{t({en: "Target branch", zh: "目标分支"})}: {plain(item.target ?? "")}</Text>
             {item.run ? <Box flexDirection="column">
-              <Text>{t({en: "Authorized steps", zh: "已指定步骤"})}: {item.run.steps.join(" → ")} · {item.run.state} · {item.run.next}/{item.run.steps.length}</Text>
-              <Text>{t({en: "Run owner", zh: "执行身份"})}: {plain(item.run.actor)} {plain(item.run.task_id)}</Text>
+              <Text>{t({en: "Authorized steps", zh: "已指定步骤"})}: {item.run.steps.map(step=>publishStep(t,step)).join(" → ")} · {stateName(item.run.state)} · {item.run.next}/{item.run.steps.length}</Text>
+              <Text>{t({en: "Run owner", zh: "执行身份"})}: {plain(item.run.actor)}</Text>
               {item.run.reason ? <Text>{t(ERRORS[item.run.reason] ?? REASONS[item.run.reason] ?? {en: item.run.reason, zh: item.run.reason})}</Text> : null}
-              {item.run.observations.map((step, index) => <Text key={index}>{step.operation}: {step.effect_state} {plain(step.error ?? "")}</Text>)}
+              {item.run.observations.map((step, index) => <Text key={index}>{publishStep(t,step.operation)}: {stateName(step.effect_state)} {plain(step.error ?? "")}</Text>)}
             </Box> : null}
             {item.plan?.destination === "formal" ? <Box flexDirection="column">
-              <Text>{t({en: "Method", zh: "方式"})}: {item.plan.method} · {t({en: "Expected target", zh: "预期目标"})}: {item.plan.expected_target_oid}</Text>
+              <Text>{t({en: "Method", zh: "方式"})}: {publishMethod(t,item.plan.method)} · {t({en: "Expected target", zh: "预期目标"})}: {item.plan.expected_target_oid || t({en:"Not recorded",zh:"未记录"})}</Text>
               <Text>{t({en: "Final tree", zh: "最终内容树"})}: {item.plan.tree_oid}</Text>
-              {item.plan.contributions?.map((source, index) => <Text key={index}>{t({en: "Contribution", zh: "候选来源"})}: {source.role} · {plain(source.source_ref)} · {source.oid}</Text>)}
+              {item.plan.contributions?.map((source, index) => <Text key={index}>{t({en: "Contribution", zh: "候选来源"})}: {publishRole(t,source.role)}{source.oid===item.candidate_oid
+                ? (source.source_ref===source.oid ? "" : " · "+plain(source.source_ref))
+                : " · "+sourceLabel(source.source_ref,source.oid)}</Text>)}
               {item.plan.conflict_paths?.map(path => <Text key={path}>{t({en: "Conflict", zh: "冲突"})}: {plain(path)}</Text>)}
               {item.plan.paths?.map(path => <Text key={path}>{t({en: "Selected file", zh: "选中文件"})}: {plain(path)}</Text>)}
               {item.plan.commit_series?.map((step, index) => <Text key={index}>{t({en: "Replay", zh: "重放"})}: {step.source_oid.slice(0, 12)} → {plain(step.message)}</Text>)}
@@ -589,7 +574,7 @@ function PublishWorkspace(props: Props) {
                 {t({en: "Authorship filter", zh: "署名过滤"})}: {plain(file.path)} · {file.before.slice(0, 12)} → {file.after.slice(0, 12)}
               </Text>)}
               {item.plan.checks ? item.plan.checks.map(check => <Text key={check.id}>
-                {t({en: "Required test", zh: "必需测试"})}: {plain(check.target)} · {check.seeds.join(",")} · {check.timeout}s
+                {t({en: "Required test", zh: "必需测试"})}: {plain(check.target)} · {t({en:"Seed",zh:"种子"})} {check.seeds.join(",")} · {t({en:"Timeout",zh:"超时"})} {check.timeout}s
               </Text>) : <Text>{t({en: "Selected test", zh: "指定测试"})}: {plain(item.plan.test_target ?? "")}</Text>}
               <Text>{t({en: "Private files excluded", zh: "已排除私有文件"})}: {item.plan.excluded_path_fingerprints?.length ?? 0}</Text>
               {item.plan.plugins?.map(plugin => <Text key={plugin.id}>{t({en: "Commit plugin", zh: "提交插件"})}: {plain(plugin.id)} · {plugin.digest.slice(0, 12)}</Text>)}
@@ -598,11 +583,11 @@ function PublishWorkspace(props: Props) {
             <Text>{t({en: "Owner", zh: "负责人"})}: {plain(item.owner ?? "")}</Text>
             <Text>{t({en: "Remaining work", zh: "剩余工作"})}: {plain(item.rework || t({en: "Not recorded", zh: "未记录"}))}</Text>
             {item.legacy_source ? <Text>{t({en: "Legacy backup", zh: "旧记录备份"})}: {item.legacy_source.record.prefix}-{item.legacy_source.record.number} · {item.legacy_source.backup_ref}</Text> : null}
-            {item.plugin_completion ? <Text>{t({en: "Completion plugins", zh: "完成插件"})}: {item.plugin_completion.state} · {item.plugin_completion.git_result_oid}</Text> : null}
+            {item.plugin_completion ? <Text>{t({en: "Completion plugins", zh: "完成插件"})}: {stateName(item.plugin_completion.state)} · {item.plugin_completion.git_result_oid}</Text> : null}
             {item.branches ? <Box flexDirection="column">
               {item.branches.retention.map(row => <Text key={row.id}>{t({en: "Branch retained", zh: "分支保留"})}: {plain(row.ref)} · {row.oid} · {plain(row.owner)} · {plain(row.reason)}</Text>)}
               {item.branches.plan ? <Box flexDirection="column">
-                <Text bold>{t({en: "Branch change", zh: "分支变更"})}: {item.branches.plan.kind} · {item.branches.plan.state}</Text>
+                <Text bold>{t({en: "Branch change", zh: "分支变更"})}: {item.branches.plan.kind} · {stateName(item.branches.plan.state)}</Text>
                 <Text>{plain(item.branches.plan.branch)} · {item.branches.plan.expected_oid}</Text>
                 {item.branches.plan.archive_ref ? <Text>{t({en: "Recovery reference", zh: "恢复引用"})}: {item.branches.plan.archive_ref}</Text> : null}
                 {item.branches.plan.observation ? <Text>{plain(item.branches.plan.observation.remote)} · {plain(item.branches.plan.observation.ref)} · {item.branches.plan.observation.oid ?? t({en: "New branch", zh: "新分支"})}</Text> : null}
@@ -610,17 +595,18 @@ function PublishWorkspace(props: Props) {
               </Box> : null}
             </Box> : null}
             {item.packages?.map(pkg => <Box key={pkg.id} flexDirection="column">
-              <Text bold>{t({en: "Version assets", zh: "版本产物"})}: {plain(pkg.version)} · {pkg.id}</Text>
+              <Text bold>{t({en: "Version assets", zh: "版本产物"})}: {plain(pkg.version)} · {plain(pkg.filename)}</Text>
               <Text>{t({en: "Fixed source", zh: "固定源码"})}: {pkg.source_oid} · {pkg.tree_oid}</Text>
               {pkg.assets.map(asset => <Text key={asset.name}>{plain(asset.name)} · {asset.size} {t({en: "B · SHA-256", zh: "字节 · SHA-256"})} {asset.sha256}</Text>)}
             </Box>)}
             {item.distribution_operation ? <Text>{t({en: "Distribution", zh: "分发"})}: {item.distribution_operation.kind} · {item.distribution_operation.state} · {plain(item.distribution_operation.reason ?? "")}</Text> : null}
+            {item.distribution_operation?.source_only?<Text>{plain(item.distribution_operation.tag??"")} · {plain(item.distribution_operation.source_oid??"")} · {plain(item.distribution_operation.notes??"")}</Text>:null}
             {item.distribution_operation?.build_environment ? <Text>{item.distribution_operation.build_environment.platform} · {item.distribution_operation.build_environment.architecture} · {item.distribution_operation.build_environment.digest}</Text> : null}
             {item.distribution_operation?.build_log ? <Text>{plain(item.distribution_operation.build_log)}</Text> : null}
             {item.package_imports?.map(row => <Text key={row.id}>{t({en: "Imported and verified", zh: "导入并验真"})}: {plain(row.version)} · {row.sha256} · {row.verification}</Text>)}
-            {item.task_links?.map((row, index) => <Text key={row.id}>{t({en: "Linked task", zh: "关联任务"})}: {plain(row.linked_task_id ?? "")} · {plain(row.parent_task_id ?? "")} · {plain(row.note ?? "")} · {t({en: "/task", zh: "/task"})} {index + 1}</Text>)}
+            {item.task_links?.map((row, index) => <Text key={row.id}>{t({en: "Linked task", zh: "关联任务"})}: {plain(row.note || t({en:"Open conversation",zh:"打开关联对话"}))} · {t({en: "/task", zh: "/task"})} {index + 1}</Text>)}
             {item.sharing ? <Box flexDirection="column">
-              <Text bold>{t({en: "Shared metadata", zh: "共享元数据"})}: {item.sharing.state} · {plain(item.sharing.observation.remote)}</Text>
+              <Text bold>{t({en: "Shared metadata", zh: "共享元数据"})}: {stateName(item.sharing.state)} · {plain(item.sharing.observation.remote)}</Text>
               <Text>{plain(item.sharing.preview.title)} · {plain(item.sharing.preview.owner)} · {plain(item.sharing.preview.rework)}</Text>
               <Text>{item.sharing.result_oid} · {t({en: "SHA-256", zh: "SHA-256"})} {item.sharing.sha256}</Text>
               {item.allowed_actions.includes("share_publish") ? <Text>{t({en: "/share-send publishes this reviewed snapshot.", zh: "/share-send 发布此已准备快照。"})}</Text> : null}
@@ -636,8 +622,14 @@ function PublishWorkspace(props: Props) {
               {snapshot.more || snapshot.comments_more || snapshot.reviews_more || snapshot.anchors_more || snapshot.files_more ? <Text>{t({en: "/platform-more reads the next page explicitly.", zh: "/platform-more 显式读取下一页。"})}</Text> : null}
             </Box>)}
             {item.collaboration?.drafts.map(draft => <Box key={draft.id} flexDirection="column">
-              <Text bold>{t({en: "Platform draft", zh: "平台草稿"})}: {draft.id} · {draft.state} {plain(draft.reason ?? "")}</Text>
+              <Text bold>{t({en: "Platform draft", zh: "平台草稿"})}: {draft.id} · {stateName(draft.state)} {plain(draft.reason ?? "")}</Text>
               <Text>{plain(draft.target.instance)} / {plain(draft.target.repository)} · {plain(draft.target.account)} · {draft.resource.kind} {draft.resource.number ?? ""}</Text>
+              {draft.content.kind === "pull" ? <>
+                <Text>{plain(draft.content.head_repository ?? draft.target.repository)}:{plain(draft.content.head ?? "")} · {plain(draft.content.head_oid ?? "")}</Text>
+                <Text>→ {plain(draft.target.repository)}:{plain(draft.content.base ?? "")} · {plain(draft.content.base_oid ?? "")}</Text>
+                {draft.result?.number ? <Text>{t({en: "Pull request", zh: "拉取请求"})} #{draft.result.number} · {plain(draft.result.url ?? "")}</Text> : null}
+                {draft.attribution === "existing_pull_observed" ? <Text>{t({en: "Linked the existing open PR", zh: "已关联现有开放 PR"})}</Text> : null}
+              </> : null}
               <Text>{plain(draft.content.title ?? "")}{"\n"}{plain(draft.content.body)}</Text>
               <Text>{draft.content.kind} {draft.content.state ?? ""} {draft.content.reference ? `${draft.content.reference.kind}:${draft.content.reference.id}` : ""}</Text>
               {draft.binding !== item.binding ? <Text>{t({en: "Stale candidate", zh: "候选已变化，草稿失效"})}</Text> : null}
@@ -647,7 +639,7 @@ function PublishWorkspace(props: Props) {
               <Text>{plain(row.owner)} · {plain(row.note)} · {row.recorded_at}</Text>
             </Box>)}
             {item.reviews?.map(review => <Box key={review.id} flexDirection="column">
-              <Text>{t({en: "Review", zh: "审阅"})}: {review.decision} · {plain(review.owner)}{review.binding !== item.binding ? t({en: " · stale", zh: " · 已失效"}) : ""}</Text>
+              <Text>{t({en: "Review", zh: "审阅"})}: {stateName(review.decision)} · {plain(review.owner)}{review.binding !== item.binding ? t({en: " · stale", zh: " · 已失效"}) : ""}</Text>
               <Text>{plain(review.note)}</Text>
             </Box>)}
             {item.evidence?.map(evidence => <Box flexDirection="column" key={evidence.id}>
@@ -661,14 +653,17 @@ function PublishWorkspace(props: Props) {
                   : evidence.current === false ? t({en: " · superseded", zh: " · 已有后续检查"}) : ""}</Text>
               {evidence.summary ? <Text dimColor>{ERRORS[evidence.summary] ? t(ERRORS[evidence.summary]) : plain(evidence.summary)}</Text> : null}
               {evidence.detail ? <Text dimColor>{plain(evidence.detail)}</Text> : null}
-              {evidence.environment ? <Text dimColor>{evidence.environment.platform} · {evidence.environment.file_count} {t({en: "runtime files", zh: "个运行环境文件"})} · {evidence.environment.digest}</Text> : null}
+              {evidence.environment ? <Text dimColor>{evidence.environment.platform} · {evidence.environment.file_count} {t({en: "runtime files", zh: "个运行环境文件"})} · {t({en:"Fingerprint",zh:"指纹"})} {evidence.environment.digest.slice(0,12)}</Text> : null}
               {evidence.checks?.map((result, index) => <Box key={result.check.id ?? index} flexDirection="column">
                 <Text>{plain(result.check.target)} · {result.state === "not_run" ? t({en: "Not run", zh: "未运行"}) : stateName(result.passed ? "passed" : "failed")}</Text>
                 {result.error ? <Text dimColor>{plain(result.error)}</Text> : null}
-                {result.seed_results?.map(seed => <Text key={seed.seed} dimColor>{seed.seed}: {stateName(seed.exit_code === 0 ? "passed" : "failed")} · {seed.duration_ms}{t({en: "ms", zh: "毫秒"})} · {plain(seed.output_tail)}</Text>)}
+                {result.seed_results?.map(seed => <Text key={seed.seed} dimColor>{t({en:"Seed",zh:"种子"})} {seed.seed} · {stateName(seed.exit_code === 0 ? "passed" : "failed")} · {Number.isFinite(seed.duration_ms)? Math.round(seed.duration_ms)+" "+t({en:"ms",zh:"毫秒"}):"—"}{seed.output_tail ? " · "+plain(seed.output_tail) : ""}</Text>)}
               </Box>)}
             </Box>)}
-            {item.operations?.map(operation => <Text key={operation.id} dimColor>{t({en: "Observed result", zh: "已核对结果"})}: {operation.result_oid || t({en: "Pending", zh: "待核对"})}</Text>)}
+            {item.operations?.map(operation => {
+              const line=operationSummary(item,operation,t);
+              return line ? <Text key={operation.id} dimColor>{line}</Text> : null;
+            })}
             <Text>{t({en: "Available actions:", zh: "可用操作："})} {item.allowed_actions.map(action => ACTION_COMMANDS[action] ?? "/" + action).join(" · ")}</Text>
             <Text>{t({en: "/history [candidate|formal|contribution:N] reads fixed Git parents and differences.", zh: "/history [candidate|formal|contribution:N] 查看固定提交历史与差异。"})}</Text>
           </Box> : <Box flexDirection="column">
@@ -681,24 +676,19 @@ function PublishWorkspace(props: Props) {
           {item.allowed_actions?.includes("migrate") ? <Text>{t({en: "/migrate backs up this record and prepares an explicitly chosen candidate.", zh: "/migrate 备份此旧记录，并准备明确选择的候选。"})}</Text> : null}
           </Box>}
         </Box> : items.length ? <Box flexDirection="column" paddingTop={1}>
-          {items.slice(start, start + visibleCount).map((row, offset) => {
-            const active = start + offset === selected;
-            return <Box key={row.id} flexDirection="column">
-              <SelectionText selected={active}    wrap="truncate-end">
-                {plain(row.label)} {truncate(plain(row.title), Math.max(8, w - 16))}
-              </SelectionText>
-              {active ? <Box flexDirection="column">
-                <Text>{stateName(row.status)} · {t(REASONS[row.reason] ?? {en: "Verify source and target", zh: "下一步：核对来源与目标"})}</Text>
-                <Box flexDirection="row" flexWrap="wrap">{row.nodes.map((step, index) => <SelectionText selected={index === nodeIndex} key={step.id}
-                   >
-                  {index ? " → " : ""}{index === nodeIndex ? "[" : ""}{nodeName(step.id)}{index === nodeIndex ? "]" : ""}
-                </SelectionText>)}</Box>
-              </Box> : null}
-            </Box>;
+          {items.map((row, at) => {
+            const active = at === selected;
+            const clickNode = active ? nodeIndex : Math.min(1,row.nodes.length-1);
+            return <SelectionRow key={row.id} ref={active ? listSelection : undefined} selected={active}
+              onSelect={clickable ? () => selectItem(at, clickNode) : undefined}
+              onActivate={() => { if (row.nodes[clickNode]) setFocus("node"); }}>
+              <SelectionText wrap="truncate-end">{itemTitle(row)}</SelectionText>
+            </SelectionRow>;
           })}
+          {!multiList ? itemSteps : null}
           {snapshot?.next_cursor ? <Text dimColor>{t({en: "More items available", zh: "还有更多事项"})}</Text> : null}
         </Box> : !loading && !error ? <Text>{t({en: "No saved items. /prepare pins a committed source; uncommitted changes are not included.", zh: "尚无保存事项。/prepare 固定已提交来源；未提交变更不包含在内。"})}</Text> : null}
     </ScrollBox>
-    <Box flexShrink={0}></Box>
+    {multiList ? itemSteps : null}
   </Box>;
 }

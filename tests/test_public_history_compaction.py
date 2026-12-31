@@ -110,3 +110,19 @@ def test_old_boundary_copies_are_reconciled_by_archive_identity_without_rewritin
         grouped = {}
         restore_task_inputs(store, [{'task_id': 't4', 'contract_ref': row['contract_ref']}], grouped, {}, session_id='shared')
         assert len(grouped['t4']) == 7
+
+
+def test_saved_setting_fact_survives_failed_delivery_without_changing_discussion(tmp_path_factory):
+    workspace = tmp_path_factory / "sample"
+    workspace.mkdir()
+    state = tmp_path_factory / "state"
+    change = {"mode": "disabled", "state": "saved"}
+    with StorageRuntime(workspace, state_home=state) as store:
+        store.save_agent_checkpoint(dict(process_id="p", session_id="s", task_id="t", status="failed",
+            messages=[], task_description="settings", result={"status": "failed", "error": {"message": "no reply"},
+                "metadata": {"web_search_change": {**change, "extra": "unrelated"}}}))
+    with StorageRuntime(workspace, state_home=state) as store:
+        message = store._public_session_messages("s")[-1]
+        assert message["status"] == "failed" and message["web_search_change"] == change
+        from backend.core.storage.repositories.presentation import _public_session_messages
+        assert "web_search_change" not in _public_session_messages(store, "s", discussion_source=True)[-1]

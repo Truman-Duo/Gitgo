@@ -210,7 +210,8 @@ jobs:
     name: Windows final ZIP, Setup, Portable and frozen continuity
     needs: [contract, privacy, dashboard]
     runs-on: windows-2022
-    timeout-minutes: 35
+    # A release push also runs the independent, 30-minute predecessor suite.
+    timeout-minutes: ${{ github.event_name == 'push' && startsWith(github.ref_name, 'feat/') && endsWith(github.ref_name, '-release') && 65 || 35 }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -225,6 +226,7 @@ jobs:
       - run: python -m pip install --require-hashes -r packaging/requirements-build.lock
       - run: python -B scripts/provision_ci_sqlite.py
       - run: python -B scripts/provision_ci_ripgrep.py
+      - run: python -B scripts/provision_ci_debugpy.py
       - working-directory: cli/dashboard
         run: bun install --frozen-lockfile
       - name: Prepare private final-package directories
@@ -254,6 +256,17 @@ jobs:
           $env:GITGO_SANDBOX_TEST_HOST = "$env:GITGO_FINAL_PACKAGE_ROOT/unpacked/internal/gitgo-host/gitgo-host.exe"
           python -B -m pytest tests/test_native_sandbox.py tests/test_windows_sandbox_minimum.py tests/test_native_read_runtime.py -k packaged -q --tb=short
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upgrade and roll back the published predecessor with the final ZIP
+        if: github.event_name == 'push' && startsWith(github.ref_name, 'feat/') && endsWith(github.ref_name, '-release')
+        run: python -B scripts/check_published_pair.py
+      - name: Retain the Windows release-pair receipt
+        if: always() && github.event_name == 'push' && startsWith(github.ref_name, 'feat/') && endsWith(github.ref_name, '-release')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: published-pair-windows-x86_64-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/published-pair/
+          if-no-files-found: error
+          retention-days: 14
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-final-zip

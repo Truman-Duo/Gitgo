@@ -23,13 +23,16 @@ export const geometry = {
   header: {padding: 1, minimumSlot: 5}, row: {minHeight: 1},
   scale: {preferredWidth: 64}, choice: {maxVisible: 8, inset: 2, rowInset: 1},
   drawer: {maxHeightRatio: 0.5},
-  record: {indent: 2, detailMaxRows: 8, contextMaxRows: 16, thoughtMaxRows: 16, detailFrameInset: 1},
+  record: {indent: 2, detailMaxRows: 8, contextMaxRows: 16, thoughtMaxRows: 16, detailFrameInset: 1, toolDetailPaddingX: 1},
   turnGuide: {borderStyle: "single", top: "┌", bottom: "└"},
 } as const;
 export const colors = {
   scale: {active: "#fdbc2b"},
   form: {blinkMs: 500},
-  feedback: {infoMs: 4000, successMs: 4000, warningMs: 6000, errorMs: 8000},
+  feedback: {
+    infoMs: 4000, successMs: 4000, warningMs: 6000, errorMs: 8000,
+    copiedFg: "suggestion" as const, // Follow Ink's actionable text hover foreground.
+  },
   syntax: dracula,
   graph: {lanes: ["#98c379", "#c678dd", "#e5c07b", "#56b6c2", "#61afef", "#e06c75"], selected: "#f0f0f0", inactive: "#606060", background: terminalSurface},
   success: "#3fb950",
@@ -151,6 +154,7 @@ export const colors = {
     assistantFg: "#f0f0f0",
     emphasis: "#cba87f",
     reasoningFg: "#a8a8a8",
+    toolBodyBg: "#191919",
     turnGuide: "#5f5f5f", // subdued guide, distinct from the dark canvas
     gutter: "#6e7681",   // assistant/tool 行首 gutter 标记
     userMarker: "#a8a8a8", // 用户消息行首指针 ❯ 标记
@@ -189,7 +193,7 @@ export const colors = {
     // ⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏
     intervalMs: 80,
     color: "#d29922",
-    // Triangle fill pulse (hollow ▹ → large ▷ → solid ▶ → settled ▸) used as the running-tool buffer.
+    // Pulse for a running record's status dot.
     activityPulseMs: 300,
     activityPulseLow: "#9e7624",
     // Thinking pulse grows from a centre point into an outer ring.
@@ -220,13 +224,12 @@ export const colors = {
 
   // ── Diff (side-by-side / unified) ─────────────────────────
   diff: {
-    bg: dracula.background,
+    bg: "#191b20",
     added: dracula.green,
     removed: dracula.red,
-    addedBg: "#12261e",
-    removedBg: "#2d1a1a",
+    addedBg: "#142119",
+    removedBg: "#231719",
     lineNumber: dracula.comment,
-    frame: dracula.comment,
   },
 } as const;
 
@@ -281,5 +284,5 @@ export function toolColor(name: string): Color {
 }
 
 export function toolIcon(_name: string): string {
-  return "▸"; // ▸ — unified geometry glyph; color still varies via toolColor
+  return "•";
 }

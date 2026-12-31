@@ -217,6 +217,7 @@ class TestChainFormalManagement:
     def test_create_and_delete_formal(self, tmp_git):
         """step_create_formal_commit → step_delete_formal 往返。"""
         from backend.core.config import Config, ProjectConfig
+        from backend.core.history import HistoryManager
         from backend.core.sync_session import SyncSession
         from backend.models import FileAccess, FileAccessKind, RepoNode
         from backend.core.cache import FileHashCache
@@ -243,10 +244,15 @@ class TestChainFormalManagement:
         session.selected_workspace = set(indices)
 
         fc = session.step_create_formal_commit(
-            indices, message="[TEST-1] feat: chain test commit",
+            indices, message="[TEST-1] docs/fix(docs,core): Chain test commit",
         )
         assert fc is not None
         assert fc.message.startswith("[TEST-1]")
+        entry, = [item for item in HistoryManager.load()
+                  if item.operation == "formalize" and item.correlation_id == session._correlation_id]
+        assert entry.detail["commit"] == f"[TEST-{fc.number}]"
+        assert entry.detail["commit_type"] == "docs/fix"
+        assert entry.detail["commit_scope"] == "docs,core"
 
         # 删除
         ok = session.step_delete_formal(0)

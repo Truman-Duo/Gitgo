@@ -9,7 +9,7 @@ import time
 import uuid
 from ..models import StorageHealth, StorageHealthLevel
 from .ports import HealthPort
-from ..support import _utc_now, _file_family_bytes, _directory_bytes, _quick_check
+from ..support import _utc_now, _file_family_bytes, _directory_bytes, _quick_check, _metadata_io
 
 def _measure(self) -> tuple[int, int, int, int]:
     state = _file_family_bytes(self.paths.state_db)
@@ -223,7 +223,7 @@ def _write_health_snapshot(self: HealthPort, health: StorageHealth) -> None:
             handle.write(payload + "\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, self.paths.health_file)
+        _metadata_io(lambda: os.replace(temporary, self.paths.health_file))
     finally:
         temporary.unlink(missing_ok=True)
 

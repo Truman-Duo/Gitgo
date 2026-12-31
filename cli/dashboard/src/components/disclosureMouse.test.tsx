@@ -25,30 +25,32 @@ test("real SGR repeated clicks toggle the shared completed round on every releas
  try{
   ink.setAltScreenActive(true);ink.onRender();await wait();
   const row=frame().findIndex(line=>line.includes("Completed"));expect(row).toBeGreaterThanOrEqual(0);
-  const col=frame()[row]!.indexOf("▸");expect(col).toBeGreaterThanOrEqual(0);
+  const col=frame()[row]!.indexOf("Completed");expect(col).toBeGreaterThanOrEqual(0);
+  const bodyVisible=()=>frame().join("\n").includes("original progress");
+  expect(frame()[row]).not.toMatch(/[▸▾]/);
   const pulses:number[]=[];let last=performance.now();const pulse=setInterval(()=>{const now=performance.now();pulses.push(now-last);last=now;},10);
   try{for(let i=0;i<4;i++){
    stdin.write(`\x1b[<0;${col+1};${row+1}M\x1b[<0;${col+1};${row+1}m`);await wait();
-   expect(frame()[row]).toContain(i%2?"▸":"▾");
+   expect(bodyVisible()).toBe(i%2===0);
   }
    const click=()=>'\x1b[<0;'+(col+1)+';'+(row+1)+'M\x1b[<0;'+(col+1)+';'+(row+1)+'m';
    stdin.write(click()+click());await wait();
-   expect(frame()[row]).toContain("▸");
+   expect(bodyVisible()).toBe(false);
    stdin.write(click()+click()+click());await wait();
-   expect(frame()[row]).toContain("▾");
-   // Real terminal tremor, including release back on the triangle, stays an
+   expect(bodyVisible()).toBe(true);
+   // Real terminal tremor, including release back on the title, stays an
    // action. The same gesture must close and then reopen the shared round.
    const jitter='\x1b[<0;'+(col+1)+';'+(row+1)+'M'
     +'\x1b[<32;'+(col+2)+';'+(row+1)+'M'
     +'\x1b[<32;'+(col+1)+';'+(row+1)+'M'
     +'\x1b[<0;'+(col+1)+';'+(row+1)+'m';
-   stdin.write(jitter);await wait();expect(frame()[row]).toContain("▸");
-   stdin.write(jitter);await wait();expect(frame()[row]).toContain("▾");
+   stdin.write(jitter);await wait();expect(bodyVisible()).toBe(false);
+   stdin.write(jitter);await wait();expect(bodyVisible()).toBe(true);
    // A deliberate drag out of the action is cancelled, even on return.
    stdin.write('\x1b[<0;'+(col+1)+';'+(row+1)+'M'
     +'\x1b[<32;'+(col+5)+';'+(row+1)+'M'
     +'\x1b[<0;'+(col+1)+';'+(row+1)+'m');
-   await wait();expect(frame()[row]).toContain("▾");
+   await wait();expect(bodyVisible()).toBe(true);
   }finally{clearInterval(pulse);}
   expect(pulses.length).toBeGreaterThan(3);expect(Math.max(...pulses)).toBeLessThan(250);
  }finally{root.unmount();root.cleanup();stdin.destroy();stdout.destroy();stderr.destroy();}

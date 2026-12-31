@@ -1,6 +1,7 @@
 import React,{useCallback,useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {Box,Text,type ScrollBoxHandle} from '@anthropic/ink';
 import {colors} from '../theme/tokens.js';
+import {displayWidth} from '../theme/index.js';
 
 export const SCROLLBAR_HIDE_DELAY_MS=3000;
 export function scrollbarGeometry(top:number,total:number,rows:number){
@@ -41,6 +42,8 @@ export function ViewportScrollbar({scrollRef,children}:{
  });
  useLayoutEffect(()=>()=>{subscription.current?.stop();drag.current=null;},[]);
  const geometry=scrollbarGeometry(metrics.top,metrics.total,metrics.rows);
+ const railGlyph=displayWidth('│')===1?'│':'|';
+ const thumbGlyph=displayWidth('┃')===1?'┃':'#';
  const seek=(row:number,offset:number)=>{
   const handle=scrollRef.current;if(!handle)return;
   const current=scrollbarGeometry(handle.getRenderedScrollTop(),handle.getScrollHeight(),handle.getViewportHeight());
@@ -63,7 +66,7 @@ export function ViewportScrollbar({scrollRef,children}:{
   onMouseUp={event=>{event.stopImmediatePropagation();endDrag();}}>
   {Array.from({length:geometry.height},(_,row)=><Box key={row} height={1} flexShrink={0}>
    <Text color={row>=geometry.start&&row<geometry.start+geometry.length?colors.chat.reasoningFg:colors.chat.turnGuide}>
-    {visible?(row>=geometry.start&&row<geometry.start+geometry.length?'┃':'│'):' '}
+    {visible?(row>=geometry.start&&row<geometry.start+geometry.length?thumbGlyph:railGlyph):' '}
    </Text>
   </Box>)}
  </Box>;

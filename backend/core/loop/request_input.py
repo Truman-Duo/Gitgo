@@ -22,7 +22,7 @@ def text_source_page(text, source_index, offset, *, representation="canonical_pr
             "text": text[offset:end], "before": text[max(0, offset-64):offset], "after": text[end:end+64]}
 
 
-def read_request_input_view(read_detail, reference, *, source_index=None, offset=0):
+def read_request_input_view(read_detail, reference, *, source_index=None, offset=0, tools=False):
     """Read-only projection over immutable trace CAS; never rebuild live input.
 
     Metadata does not include request history/tools. Body pages resolve only
@@ -39,8 +39,26 @@ def read_request_input_view(read_detail, reference, *, source_index=None, offset
     sources = provenance.get("sources")
     if not isinstance(sources, list):
         raise ValueError("TRACE_INPUT_SNAPSHOT_UNAVAILABLE")
+    if tools:
+        # Tool declarations may be shared with an earlier immutable request.
+        # Resolve only this field. An empty delta does not mean no tools.
+        visited = {reference}
+        while detail.get("representation") == "canonical_provider_delta" and detail.get("tools_reused") is True:
+            reference = detail.get("base_detail_ref")
+            if not isinstance(reference, str) or reference in visited:
+                raise ValueError("TRACE_INPUT_DELTA_INVALID")
+            visited.add(reference)
+            detail = read_detail(reference)
+            if not isinstance(detail, dict) or detail.get("representation") not in {
+                    "canonical_provider_input", "canonical_provider_delta"}:
+                raise ValueError("TRACE_INPUT_SNAPSHOT_UNAVAILABLE")
+        if not isinstance(detail.get("tools"), list):
+            raise ValueError("TRACE_INPUT_SOURCE_UNAVAILABLE")
+        return text_source_page(json.dumps(detail["tools"], ensure_ascii=False, indent=2), 0, offset,
+                                representation="canonical_provider_tools_page")
     if source_index is None:
-        return {"representation": "canonical_provider_input_sources", "input_provenance": provenance}
+        return {"representation": "canonical_provider_input_sources", "input_provenance": provenance,
+                "has_tools": detail.get("tools_reused") is True or bool(detail.get("tools"))}
     if (isinstance(source_index, bool) or not isinstance(source_index, int)
             or not 0 <= source_index < len(sources) or not isinstance(sources[source_index], dict)
             or isinstance(offset, bool) or not isinstance(offset, int) or offset < 0):

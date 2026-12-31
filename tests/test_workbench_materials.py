@@ -1,7 +1,6 @@
 """Declared fixtures for intake, source preservation and confirmation isolation."""
 from concurrent.futures import ThreadPoolExecutor
 import json
-from queue import Queue
 from types import SimpleNamespace
 
 import pytest
@@ -40,35 +39,45 @@ def submit(work, sheet=None, ids=None, **kwargs):
     selected = sheet or default
     return submit_material(sheets, source, sheet_id=selected["sheet_id"], revision=selected["revision"],
         cell_ids=ids or ["note"], purpose=kwargs.pop("purpose", "A reusable fixture compatibility finding"),
-        project="p", task_id="task", context={"project_name": "p"}, **kwargs)
+        project="p", task_id="task", **kwargs)
 
 
-def test_material_is_selected_pinned_and_never_an_active_lesson(work):
+def old_material_record(work, sheet=None, ids=None):
+    _, runtime, _, _, _ = work
+    result = submit(work, sheet, ids)
+    detail = {**result, "task_id": "task", "information_kind": "unclassified",
+              "applicability_at_submission": result["cell_applicability"]}
+    signal_id = harvest.capture_signal("workbench_material", detail, "p",
+        source_event_id="workbench:" + result["material_digest"], storage=runtime)
+    return {**result, "signal_id": signal_id}
+
+
+def test_material_is_selected_and_pinned_without_legacy_queue_write(work):
     root, runtime, sheets, _, sheet = work
     a = submit(work)
-    assert a["state"] == "pending"
-    record = runtime.load_harvest_signal_records()[0]
-    assert record["detail"]["material"]["revision"] == sheet["revision"]
-    assert record["detail"]["material"]["cell_ids"] == ["note"]
-    assert "unselected private note" not in json.dumps(record)
+    assert a["state"] == "selected"
+    assert a["material"]["revision"] == sheet["revision"]
+    assert a["material"]["cell_ids"] == ["note"]
+    assert "unselected private note" not in json.dumps(a)
+    assert runtime.load_harvest_signal_records() == []
     assert LessonManager.load_pending(root, "p") == []
     assert sheets.open(sheet["sheet_id"])["revision"] == sheet["revision"]
 
 
 def test_repeated_material_cannot_reset_review_or_a_lease(work):
     _, runtime, _, _, _ = work
-    a = submit(work)
+    a = old_material_record(work)
     with HistoryManager.workspace_scope(str(work[0])):
         harvest.lease_harvest_signal_ids("p", [a["signal_id"]])
     before = runtime.load_harvest_signal_records()[0]
     b = submit(work, purpose="Different prose must not reset the identical material")
-    assert b["signal_id"] == a["signal_id"] and b["state"] == "leased"
+    assert b["material_digest"] == a["material_digest"] and b["state"] == "selected"
     assert runtime.load_harvest_signal_records()[0] == before
 
 
 def test_two_writers_create_only_never_overwrite_a_terminal_record(work):
     root, runtime, _, _, _ = work
-    a = submit(work)
+    old_material_record(work)
     record = runtime.load_harvest_signal_records()[0]
     record.update(state="processed", lesson_ids=["declared-test-fixture"])
     runtime.save_harvest_signal_records([record])
@@ -78,7 +87,8 @@ def test_two_writers_create_only_never_overwrite_a_terminal_record(work):
             results = list(pool.map(lambda r: r.save_harvest_signal_records([stale], create_only=True), [runtime, other]))
     assert results == [0, 0]
     assert runtime.load_harvest_signal_records()[0]["state"] == "processed"
-    assert submit(work)["state"] == "processed"
+    assert submit(work)["state"] == "selected"
+    assert runtime.load_harvest_signal_records()[0]["state"] == "processed"
 
 
 def test_stale_and_oversized_selections_do_not_silently_change_scope(work):
@@ -91,12 +101,12 @@ def test_stale_and_oversized_selections_do_not_silently_change_scope(work):
     big = sheets.create("Large", [{"id": "big", "text": "x" * 20000}])
     with pytest.raises(ValueError, match="16000"):
         submit(work, big, ["big"])
-    assert len(runtime.load_harvest_signal_records()) == 1
+    assert runtime.load_harvest_signal_records() == []
 
 
 def test_notes_only_evidence_does_not_become_current_by_empty_file_fallback(work):
     root, _, _, _, _ = work
-    a = submit(work)
+    a = old_material_record(work)
     with HistoryManager.workspace_scope(str(root)):
         signal = harvest.get_unprocessed_signals("p")[0]
         evidence = capture_lesson_evidence(root, [signal])
@@ -109,10 +119,10 @@ def test_notes_only_evidence_does_not_become_current_by_empty_file_fallback(work
 
 
 def test_material_source_binding_survives_summary_and_later_source_change(work):
-    root, _, _, source, sheet = work
+    root, runtime, _, source, sheet = work
     ref = source.contexts.put("fixture/data", {"release": "7.3", "passed": True})
     captured = source.import_context(sheet["sheet_id"], sheet["revision"], cell_id="observed", source_ref=ref["latest"])
-    a = submit(work, captured, ["note", "observed"])
+    a = old_material_record(work, captured, ["note", "observed"])
     class Provider:
         max_output_tokens = 8192
         def chat(self, messages, **kwargs):
@@ -131,41 +141,31 @@ def test_material_source_binding_survives_summary_and_later_source_change(work):
         assert assess_lesson(lessons[0], root)["state"] == "current"
         source.contexts.put("fixture/data", {"release": "7.4", "passed": True})
         assert assess_lesson(lessons[0], root)["state"] == "needs_recheck"
-        assert submit(work, captured, ["observed", "note"])["state"] == "awaiting_confirmation"
+        fresh = submit(work, captured, ["observed", "note"])
+        assert fresh["material_digest"] == a["material_digest"]
+        assert fresh["state"] == "selected"
+        assert runtime.load_harvest_signal_records()[0]["state"] == "awaiting_confirmation"
 
 
-def test_task_end_reuses_existing_harvest_trigger_for_material(work):
-    from backend.core.daemon import _observe_task_closure, _start_background_harvest
-    root, _, _, _, _ = work
-    submitted = submit(work)
-    process = SimpleNamespace(parent_id=None, cancel_requested=False, active_task_id="task", process_id="p",
-        task_description="Review one compatibility finding", steps_used=1, read_context_snapshot=lambda: ({}, 1))
-    assert _observe_task_closure({"outcome": {"status": "completed"}, "task_id": "task"}, process,
-        workspace_path=str(root), project_name="p")
-    class Inline:
-        def __init__(self, target, **kwargs): self.target = target
-        def start(self): self.target()
-    class Provider:
-        max_output_tokens = 8192
-        def chat(self, messages, **kwargs):
-            return {"content": json.dumps([{**fields([submitted["signal_id"]]), "source_excerpt_ids": [],
-                "trigger": "fixture", "rule": "Only the fixture release supports this bounded adapter placement."}])}
-    events = Queue()
-    assert _start_background_harvest({}, event_queue=events, provider=Provider(), workspace_path=str(root),
-        project_name="p", signal_type="task_closed", task_id="task", thread_factory=Inline)
-    result = next(e for e in list(events.queue) if e.get("event") == "knowledge_harvest_result")
-    assert result["status"] == "awaiting_confirmation"
-    assert LessonManager.load_pending(root, "p") == []
+def test_recorded_workbench_selection_is_available_for_experience_review(work):
+    from backend.core.loop.protocol_tools.experience import install
+    from backend.core.loop.trace import TraceJournal
 
-
-def test_postcommit_audit_failure_is_warning_without_duplicate_material(work, monkeypatch):
-    _, runtime, _, _, _ = work
-    def fail(*args, **kwargs): raise OSError("declared-test-fault")
-    monkeypatch.setattr(runtime, "append_history_record", fail)
-    a = submit(work)
-    assert a["warnings"][0]["catalog_id"] == "GITGO-W7602"
-    b = submit(work)
-    assert a["signal_id"] == b["signal_id"] and len(runtime.load_harvest_signal_records()) == 1
+    root, runtime, _, _, _ = work
+    result = submit(work)
+    with TraceJournal(root, "task", storage=runtime) as journal:
+        event = journal.append({"event": "tool_result", "tool_name": "workbench",
+                                "process_id": "p", "task_id": "task"}, detail={"data": result})
+    process = SimpleNamespace(bound_storage=runtime, role="executor", parent_id=None,
+                              process_id="p", active_task_id="task", runtime_preferences={"experience_trace_id": "task"})
+    context = SimpleNamespace(process=process, tools={}, on_stream_event=None)
+    install(context)
+    nominate = context.tools["experience_nominate"].execute
+    assert nominate({"operation": "sources"})["sources"][0]["seq"] == event["seq"]
+    pending = nominate({"operation": "propose", "first_seq": event["seq"], "reason": "Keep the bounded fixture finding."})
+    preview = runtime.open_experience_capture(pending["pending_id"], pending["version"])["preview"]
+    assert preview["events"][0]["tool_name"] == "workbench"
+    assert runtime.load_harvest_signal_records() == []
 
 
 def test_provided_data_can_calculate_without_claiming_independent_observation(work):
@@ -208,8 +208,8 @@ def test_tool_submission_requires_bound_main_task_identity(work):
             "cell_ids": ["note"], "purpose": "Fixture finding"}
     assert tool.execute(args)["error"] == "WORKBENCH_UNAVAILABLE"
     process.parent_id = None
-    assert tool.execute(args)["state"] == "pending"
-    assert runtime.load_harvest_signal_records()[0]["project_name"] == "p"
+    assert tool.execute(args)["state"] == "selected"
+    assert runtime.load_harvest_signal_records() == []
 
 
 def test_simultaneous_new_capture_has_one_creator(work):

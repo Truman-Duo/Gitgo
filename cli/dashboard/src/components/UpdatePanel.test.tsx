@@ -379,7 +379,7 @@ test("settings stage choices, cancel cleanly and confirm through the Host with a
 
 test("Chinese update page localizes settings and status without idle keyboard instructions", async () => {
  const fixture=mount({ready:true,close(){},async callTool(){return sample;}},()=>{},undefined,"zh");
- try{await wait();expect(fixture.text()).toContain("软件更新");expect(fixture.text()).toContain("当前版本");
+ try{await wait();expect(fixture.text()).toContain("版本与更新");expect(fixture.text()).toContain("当前版本");
  expect(fixture.text()).toContain("更新渠道");expect(fixture.text()).not.toContain("↑/↓ 选择");
  expect(fixture.text()).not.toContain("Automatic checks");}finally{fixture.close();}
 });

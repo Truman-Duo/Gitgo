@@ -114,6 +114,8 @@ export { getElementRect } from './core/measure-element.js'
 export { supportsTabStatus } from './core/termio/osc.js'
 export {
   setClipboard,
+  clipboardTransfer,
+  linuxClipboardTools,
   getClipboardPath,
   CLEAR_ITERM2_PROGRESS,
   CLEAR_TAB_STATUS,

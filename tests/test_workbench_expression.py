@@ -294,7 +294,7 @@ def test_source_construction_precedes_outer_completion_checks(tmp_path_factory, 
     if entry == "tool":
         p.completion_claim = CompletionClaim.from_args({"result": bad}, step=0)
         outcome = SimpleNamespace(tool_name="complete_task", is_error=False, data={"accepted": True})
-        runtime = ToolOutcomeRuntime(p, p.session, delivery, lambda _: None, lambda *_: None, lambda _: None)
+        runtime = ToolOutcomeRuntime(p, p.session, delivery, lambda _: None, lambda *_: None)
         delivered = runtime.evaluate([outcome], "", 0, window, [])
     else:
         delivered = delivery.evaluate_text(bad + "\nTASK_COMPLETE", 0, window, [])

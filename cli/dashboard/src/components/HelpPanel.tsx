@@ -34,6 +34,7 @@ export const HelpPanel=memo(function HelpPanel({scene,topic,onDismiss}:Props){
  const providerGuide=providerHelpGuide(t);
  return <PageFrame page={pages.help}>
   <PageHeader width={w} selected={tab} contentFocused={contentFocused}
+   onSelect={index => { setTab(index); setContentFocused(false); }} onActivate={() => setContentFocused(true)}
    items={[{id:"guide",label:t({en:"Usage guide",zh:"使用说明"})},{id:"keys",label:t({en:"Key reference",zh:"按键说明"})}]}/>
   <ScrollBox ref={scroll} flexDirection="column" flexGrow={1} minHeight={0}>
    {tab===0?<Box flexDirection="column" gap={1} paddingTop={1}>

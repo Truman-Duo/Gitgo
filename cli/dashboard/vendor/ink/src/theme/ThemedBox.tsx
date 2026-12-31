@@ -37,7 +37,8 @@ export type Props = BaseStylesWithoutColors &
     tabIndex?: number;
     autoFocus?: boolean;
     onClick?: (event: ClickEvent) => void;
-    clickMode?: 'action' | 'text';
+    onActionAt?: (col: number, row: number) => number | undefined;
+    clickMode?: 'action' | 'text' | 'text-action';
     onFocus?: (event: FocusEvent) => void;
     onFocusCapture?: (event: FocusEvent) => void;
     onBlur?: (event: FocusEvent) => void;

@@ -49,6 +49,7 @@ class ToolExecution:
     # Read-only information preparation may pause an untouched parallel group.
     # Once prepared, the original group keeps its parallel execution behavior.
     before_group: Callable | None = field(default=None, repr=False)
+    on_start: Callable | None = field(default=None, repr=False)
 
     def __post_init__(self):
         if not self.idempotency_key:
@@ -88,6 +89,11 @@ class ToolExecution:
         from backend.core.loop.error_taxonomy import ErrorNature
 
         pipeline = ToolPipeline()
+
+        def invoke(call, tool, index):
+            if self.on_start:
+                self.on_start(call)
+            return pipeline.execute(call, tool, self.ctx, self.execution_id, index)
 
         # 解析每个工具调用的实际资源
         resolved: list[tuple[int, dict, "AgentTool | None", set[str]]] = []
@@ -135,7 +141,7 @@ class ToolExecution:
                 else:
                     r = self.before_call(tc, tool, self.execution_id, call_index) if self.before_call else None
                     if r is None:
-                        r = pipeline.execute(tc, tool, self.ctx, self.execution_id, call_index)
+                        r = invoke(tc, tool, call_index)
                     results.append(r)
                     if r.suspended:
                         break
@@ -158,10 +164,7 @@ class ToolExecution:
                                 pipeline, tc, call_index, tools,
                             ))
                             continue
-                        future = executor.submit(
-                            pipeline.execute, tc, tool, self.ctx,
-                            self.execution_id, call_index,
-                        )
+                        future = executor.submit(invoke, tc, tool, call_index)
                         futures[future] = call_index
 
                     for future in concurrent.futures.as_completed(futures):
@@ -242,6 +245,15 @@ class ToolExecution:
             "action": "refresh_capabilities",
             "effect": "Use the current Host capability list; do not rely on old session text.",
         }])
+        if tool_name == "request_user_decision" and not lease_required:
+            from .task_execution_policy import can_propose
+            if can_propose(process) and "task_mechanism" in tools:
+                next_actions = [{
+                    "action": "distinguish_choice_from_rule",
+                    "effect": "For missing facts ask inline. For 'ask before a tool call' submit "
+                              "task_mechanism(operation=propose_execution_policy) alone and wait for acceptance. "
+                              "No authority was granted. Do not retry the unavailable question tool.",
+                }]
         payload = error_payload(
             error_name,
             details={

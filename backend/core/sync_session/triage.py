@@ -1,14 +1,38 @@
-"""Trial 三叉阶段 — step_check_trial / step_triage_incoming / _record_processed。"""
+"""Trial 三叉阶段 — step_check_trial / step_triage_incoming。"""
 
 from __future__ import annotations
 
 from datetime import datetime
+import re
+from pathlib import Path
 
 from backend.adapters.factory import create_adapters_for_node
-from backend.core.config import ConfigManager
-from backend.models import IncomingChange, TrialAction
+from backend.models import FileAccessKind, IncomingChange, TrialAction
 
-from backend.core.sync_session.models import SessionStage, FormalCommit
+from backend.core.sync_session.models import SessionStage
+
+
+def _node_path(node) -> str:
+    # The local adapter resolves a relative path at the caller, whereas Git
+    # fetch would resolve it inside the receiving repository. Bind the same
+    # location to the review and the transfer. Remote paths belong to the adapter.
+    access = node.file_access
+    if access.kind == FileAccessKind.LOCAL and access.path and not Path(access.path).is_absolute():
+        return str(Path(access.path).resolve())
+    return access.path
+
+
+def node_identity(node) -> tuple:
+    """Repository location only, excluding credentials and user-facing labels."""
+    if not node:
+        return ()
+    file = node.file_access
+    return (file.kind.value, file.host, file.port, file.username, file.share, _node_path(node))
+
+
+def trial_source(node) -> str:
+    from backend.core.publish.state import digest
+    return digest([node_identity(node), node.last_known_head])
 
 
 class TrialMixin:
@@ -29,6 +53,8 @@ class TrialMixin:
                 self.on_stage_changed(self.stage)
 
     def _check_trial_changes(self) -> list[IncomingChange]:
+        self.incoming_changes = []
+        self._trial_review_head = ""
         trial_node = self.project.trial
         if not trial_node or not trial_node.file_access.path:
             self.on_log("未配置 Trial 仓库，跳过")
@@ -49,9 +75,10 @@ class TrialMixin:
             return []
 
         if not since_hash:
-            self.on_log(f"首次记录 Trial HEAD: {current_head[:12]}")
-            trial_node.last_known_head = current_head
-            ConfigManager.save(self.config)
+            if self._advance_head(current_head, trial=True):
+                self.on_log(f"首次记录 Trial HEAD: {current_head[:12]}")
+            else:
+                self.on_log("项目配置或试验仓库进度已变更，未写入初始进度")
             return []
 
         if since_hash == current_head:
@@ -65,8 +92,12 @@ class TrialMixin:
             since_hash=since_hash,
             git_runner=self.trial_git_runner,
         )
-        # 过滤已处理的 incoming（B-4）
-        processed = getattr(self.project, 'processed_incoming', {})
+        # A fresh command creates a new SyncSession. Partial review belongs to
+        # this source and base in the durable project state, not a dynamic
+        # attribute on the transient Config object.
+        self._trial_review_head = current_head
+        processed = (set(self._trial_review["processed"])
+                     if self._trial_review.get("source") == trial_source(trial_node) else set())
         changes = [c for c in changes if c.hash not in processed]
         self.incoming_changes = changes
 
@@ -85,6 +116,7 @@ class TrialMixin:
 
         action: "accept" | "promote" | "discard"
         """
+        self._trial_failure_code = ""
         if index < 0 or index >= len(self.incoming_changes):
             return False
         change = self.incoming_changes[index]
@@ -92,21 +124,14 @@ class TrialMixin:
         if not trial_node:
             return False
 
-        trial_path = trial_node.file_access.path
+        trial_path = _node_path(trial_node)
 
         if action == "accept":
             if not self.project.release or not self.project.release.file_access.path:
                 self.on_log("未配置 Release 仓库，无法 accept")
                 return False
             self.on_log(f"Accept: cherry-pick {change.hash[:12]} 到 Release")
-            r1 = self.bk_git_runner.run(["remote", "add", "trial", trial_path])
-            if r1.returncode != 0 and "already exists" not in r1.stderr:
-                self.on_log(f"添加 remote 失败: {r1.stderr}")
-                return False
-            ok1, e1 = self.bk_git_runner.fetch("trial")
-            if not ok1:
-                self.on_log(f"Fetch 失败: {e1}")
-                self.bk_git_runner.run(["remote", "remove", "trial"])
+            if not self._fetch_trial_commit(self.bk_git_runner, trial_path, change.hash):
                 return False
             # cherry-pick with auto-resolve for modify/delete conflicts
             ok2, e2 = self.bk_git_runner.cherry_pick(change.hash)
@@ -119,40 +144,20 @@ class TrialMixin:
                 if r2.returncode != 0:
                     self.on_log(f"Cherry-pick 失败: {r2.stderr}")
                     self.bk_git_runner.run(["cherry-pick", "--abort"])
-                    self.bk_git_runner.run(["remote", "remove", "trial"])
                     return False
-            self.bk_git_runner.run(["remote", "remove", "trial"])
-            prefix = self.project.commit_format.get("prefix", "PROJ")
-            fc = FormalCommit(
-                message=change.message,
-                number=0,
-                prefix=prefix,
-                synced=True,
-                pushed=False,
-                created_at=datetime.now().strftime("%Y-%m-%d %H:%M"),
-            )
-            self.formal_commits.append(fc)
+            self._append_incoming_formal(change.message, synced=True)
             change.triage = TrialAction.ACCEPTED
             self.on_log(f"Accept 完成: {change.hash[:12]} → Release")
 
         elif action == "promote":
             self.on_log(f"Promote: fetch trial {change.hash[:12]} 到 Workspace")
-            r1 = self.ws_git_runner.run(["remote", "add", "trial", trial_path])
-            if r1.returncode != 0 and "already exists" not in r1.stderr:
-                self.on_log(f"添加 remote 失败: {r1.stderr}")
-                return False
-            ok1, e1 = self.ws_git_runner.fetch("trial")
-            if not ok1:
-                self.on_log(f"Fetch 失败: {e1}")
-                self.ws_git_runner.run(["remote", "remove", "trial"])
+            if not self._fetch_trial_commit(self.ws_git_runner, trial_path, change.hash):
                 return False
             branch = f"incoming/trial-{change.hash[:8]}"
-            r2 = self.ws_git_runner.run(["branch", branch, "FETCH_HEAD"])
+            r2 = self.ws_git_runner.run(["branch", branch, change.hash])
             if r2.returncode != 0:
                 self.on_log(f"创建分支 {branch} 失败: {r2.stderr}")
-                self.ws_git_runner.run(["remote", "remove", "trial"])
                 return False
-            self.ws_git_runner.run(["remote", "remove", "trial"])
             change.triage = TrialAction.PROMOTED
             self.on_log(f"Promote 完成: 分支 {branch} 已创建")
 
@@ -165,34 +170,42 @@ class TrialMixin:
             return False
 
         # 持久化已处理结果（B-4）
-        self._record_processed(change.hash, action)
+        source = trial_source(trial_node)
+        processed = set(self._trial_review["processed"]) if self._trial_review.get("source") == source else set()
+        processed.add(change.hash)
+        self._trial_review = {"source": source, "processed": sorted(processed)}
         self._last_op = {"op": f"triage_{action}", "status": "success",
                          "timestamp": datetime.now().isoformat()}
-        from backend.core.history import HistoryManager
-        HistoryManager.add_operation(
-            self.project.name, f"triage_{action}", "success",
-            {"trial_hash": change.hash,
-             "trial_message": change.message.split('\n')[0][:80]},
-            correlation_id=self._correlation_id,
-        )
-        self.save_session()
+        self._publish_metadata(f"Trial {action} · {change.hash[:12]}", [(f"triage_{action}", {
+            "trial_hash": change.hash, "trial_message": change.message.split("\n")[0][:80],
+        })])
 
         all_processed = all(c.triage != TrialAction.PENDING for c in self.incoming_changes)
         if all_processed and trial_node:
             head = self.trial_git_runner.rev_parse("HEAD") if self.trial_git_runner else None
-            if head:
-                trial_node.last_known_head = head
-                ConfigManager.save(self.config)
-                self.on_log(f"Trial last_known_head 已更新: {head[:12]}")
+            # A newer, unreviewed commit must never be marked as seen.
+            if head and head == self._trial_review_head:
+                if self._advance_head(head, trial=True):
+                    self.on_log(f"Trial last_known_head 已更新: {head[:12]}")
+                else:
+                    self.on_log("处理结果已保存，项目配置或试验仓库进度已变更，未改写进度")
         return True
 
-    def _record_processed(self, hash: str, action: str):
-        """记录已处理的 incoming commit，避免重启后重复显示"""
-        from datetime import datetime
-        if not hasattr(self.project, 'processed_incoming') or self.project.processed_incoming is None:
-            self.project.processed_incoming = {}
-        self.project.processed_incoming[hash] = {
-            "action": action,
-            "time": datetime.now().isoformat(),
-        }
-        ConfigManager.save(self.config)
+    def _fetch_trial_commit(self, runner, trial_path: str, oid: str) -> bool:
+        # Fetch only this selection through the existing protected Git adapter.
+        # Do not overwrite a configured remote or rely on a shared FETCH_HEAD.
+        if not Path(trial_path).is_absolute():
+            self.on_log("Trial 仓库需要明确的本地绝对路径")
+            return False
+        if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", oid):
+            self.on_log("Trial 提交标识无效")
+            return False
+        result = runner.run(["fetch", "--no-tags", "--no-write-fetch-head",
+                             "--no-recurse-submodules", "--no-auto-maintenance",
+                             trial_path, oid], timeout=60.0)
+        if result.returncode:
+            if getattr(result, "boundary_code", "") == "GIT_REPOSITORY_EXTENSION_UNSUPPORTED":
+                self._trial_failure_code = result.boundary_code
+            self.on_log(f"Fetch 失败: {result.stderr}")
+            return False
+        return True

@@ -16,6 +16,7 @@ import uuid
 from dataclasses import dataclass, field
 
 from backend.core.loop.provider_protocol import CacheIntent, deterministic_hash
+from .experience_context import ExperienceCopies, handoff_result, project_replay, quoted_content
 from backend.core.unicode_safety import unicode_integrity_error
 
 
@@ -119,6 +120,9 @@ class AgentSession:
     # Derived Provider presentation only; reset on scope/route/epoch change.
     provider_context_cache: dict = field(default_factory=dict, repr=False)
     provider_context_seed: dict = field(default_factory=dict, repr=False)
+    # Request-local projections are reassembled on restart and after compaction.
+    transient_context_characters: int = field(default=0, repr=False, compare=False)
+    _experience_copies: ExperienceCopies | None = field(default=None, repr=False, compare=False)
     request_tool_contracts: set[tuple[str, str]] | None = field(default=None, repr=False)
     manual_compact_requested: bool = False
     force_compact_requested: bool = False
@@ -333,6 +337,8 @@ class AgentSession:
             msg["referenced_files"] = referenced_files
         if message_type:
             msg["message_type"] = message_type
+        if role == "assistant" and self._experience_copies:
+            self._experience_copies.mark(msg)
         self.messages.append(msg)
 
     def append_system(self, content: str, **kwargs) -> None:
@@ -354,7 +360,10 @@ class AgentSession:
         self.messages.append(msg)
 
     def append_assistant(self, content: str, **kwargs) -> None:
-        self.messages.append({"role": "assistant", "content": content, **kwargs})
+        message = {"role": "assistant", "content": content, **kwargs}
+        if self._experience_copies:
+            self._experience_copies.mark(message)
+        self.messages.append(message)
 
     def append_assistant_provider(
         self,
@@ -370,12 +379,15 @@ class AgentSession:
             "content": content,
             "provider_state_id": state_id,
         }
-        self.messages.append(message)
         state: dict = {}
         if tool_calls:
             state["tool_calls"] = tool_calls
         if continuation_state:
             state.update(continuation_state)
+        if self._experience_copies:
+            self._experience_copies.mark(message, state)
+            self._experience_copies = None
+        self.messages.append(message)
         if state:
             if self.active_provider_route:
                 state["provider_route"] = self.active_provider_route
@@ -473,7 +485,7 @@ class AgentSession:
         total += sum(len(json.dumps(
             state, ensure_ascii=False, sort_keys=True, default=str,
         )) for state in self.provider_state.values())
-        total += self._projected_context_characters()
+        total += self._projected_context_characters() + self.transient_context_characters
         return max(1, total // 4)
 
     def _projected_context_characters(self) -> int:
@@ -526,6 +538,7 @@ class AgentSession:
         )) for state in self.provider_state.values()) // 4
         add("Provider continuation", provider_tokens)
         add("Runtime context updates", self._projected_context_characters() // 4)
+        add("Transient context", self.transient_context_characters // 4)
         if not self.provider_context_cache.get('records') or self.provider_context_cache.get('epoch') != self.context_epoch:
             add('Pending tool catalog', int(self.context_inventory.get('pending_tool_catalog_tokens',0) or 0))
         add("Tool schemas", int(self.context_inventory.get("tool_schema_tokens", 0) or 0))
@@ -635,7 +648,7 @@ class AgentSession:
             index = end
         return result
 
-    def provider_history(self, provider_route: str = "") -> list[dict]:
+    def provider_history(self, provider_route: str = "", *, visible_sources=()) -> list[dict]:
         """Select replayable history, retaining the durable transcript."""
         from .provider_history import complete_transactions, project_tool_history
         history, states = complete_transactions(_mark_legacy_unicode_chain(self.messages), self.provider_state,
@@ -644,6 +657,17 @@ class AgentSession:
         excluded_call_ids = {call_id for state in states.values()
             if provider_route and state.get('provider_route') != provider_route
             for call_id in self._provider_call_ids(state)}
+        withheld = set()
+        for m in history:
+            state_id = m.get("provider_state_id")
+            if state_id not in states or not any(key.startswith("_experience_") for key in m):
+                continue
+            previous = states[state_id]
+            states[state_id] = project_replay(m, previous, visible_sources)
+            removed = self._provider_call_ids(previous) - self._provider_call_ids(states[state_id])
+            if removed:
+                excluded_call_ids.update(removed)
+                withheld.add(state_id)
         # Re-evaluate at each Provider boundary as well as restore time.  This
         # also repairs a daemon that kept a pre-fix session alive while a new
         # Dashboard executable connected to it.
@@ -656,8 +680,15 @@ class AgentSession:
             ):
                 continue
             wire = dict(message)
+            if wire.pop("_experience_quotes", None):
+                wire["content"] = quoted_content(message, visible_sources)
+            for key in ("_experience_native", "_experience_calls", "_experience_reasoning"):
+                wire.pop(key, None)
             state_id = message.get("provider_state_id", "")
             state = states.get(state_id, {})
+            if state_id in withheld:
+                wire["content"] = (wire.get("content") or "") + (
+                    "\n[Experience-dependent tool history withheld. Check current receipts before retrying.]")
             state_matches = bool(state) and (
                 not provider_route or state.get("provider_route") == provider_route
             )
@@ -674,8 +705,14 @@ class AgentSession:
         self, *, dynamic_envelope: str = "", provider_route: str = "",
     ) -> list[dict]:
         """Combine replayable history with the current ephemeral envelope."""
-        result = self.provider_history(provider_route)
         from .provider_context import ContextSections, project
+        self._experience_copies = getattr(dynamic_envelope, "experience_copies", None)
+        self.transient_context_characters = sum(
+            len(m.get("content") or "") for m in getattr(dynamic_envelope, "transient", ())
+        )
+        result = self.provider_history(provider_route, visible_sources=(
+            self._experience_copies.sources if self._experience_copies else ()
+        ))
         if isinstance(dynamic_envelope, ContextSections):
             return project(self, result, dynamic_envelope, route=provider_route)
         if dynamic_envelope.strip():
@@ -792,6 +829,8 @@ class AgentSession:
         })
         self.context_epoch += 1
         self.provider_context_cache = {}
+        self._experience_copies = None
+        self.transient_context_characters = 0
         from .prompt_rule_updates import compact_prefix
         prefix = compact_prefix(self)
         retained_messages = [item for item in retained_messages if item.get('message_type') not in {
@@ -835,6 +874,10 @@ class AgentSession:
         """
         from copy import copy
         staged = copy(self)
+        # The successor has no inherited transient input. A large temporary
+        # excerpt alone must not compact a short, completed conversation.
+        staged.transient_context_characters = 0
+        staged._experience_copies = None
         fields = ('messages', 'provider_state', 'epoch_archive', 'context_flags',
                   'provider_context_cache', 'compiled_prompt_sections',
                   'compiled_prompt_hash', 'context_epoch')
@@ -846,6 +889,8 @@ class AgentSession:
         if changed:
             for name in fields:
                 setattr(self, name, getattr(staged, name))
+        self.transient_context_characters = 0
+        self._experience_copies = None
         return changed
 
     def _compact_completed_task_boundary(
@@ -900,7 +945,7 @@ class AgentSession:
                 continue
             if str(message.get("message_type") or "") not in {"", "conversation"}:
                 continue
-            content = str(message.get("content") or "").strip()
+            content = quoted_content(message).strip()
             if not content:
                 continue
             # Public dialogue preserves intent and user-facing conclusions, not
@@ -914,7 +959,12 @@ class AgentSession:
             })
         retained_count = max(0, int(retained_public_messages))
         retained = public[-retained_count:] if retained_count else []
-        previous_result = str(checkpoint.get("response") or "").strip()[:8000]
+        previous_result = handoff_result(self.messages, str(checkpoint.get("response") or ""))
+        for epoch in reversed(self.epoch_archive):
+            if not previous_result or epoch.get("reason") == "completed_task_boundary":
+                break
+            previous_result = handoff_result(epoch.get("messages", ()), previous_result)
+        previous_result = previous_result.strip()[:8000]
         safe_checkpoint = {
             "previous_task_status": str(checkpoint.get("status") or "unknown"),
             "deliverables": list(checkpoint.get("deliverables") or [])[:16],

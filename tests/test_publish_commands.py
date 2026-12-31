@@ -142,7 +142,9 @@ def test_trial_import_uses_fixed_oid_without_config_or_fetch_head_changes(setup,
     git(repo, "clone", "--no-hardlinks", str(repo), str(trial))
     git(trial, "config", "user.email", "test@local.gitgo.invalid")
     git(trial, "config", "user.name", "Tester")
-    (trial / "incoming.txt").write_text("incoming\n", encoding="utf8")
+    # This fixture needs a clean diff even with Git's line-ending conversion
+    # disabled. The separate rework test covers intentional whitespace errors.
+    (trial / "incoming.txt").write_bytes(b"incoming\n")
     git(trial, "add", "incoming.txt"); git(trial, "commit", "-m", "incoming")
     project.trial_path = str(trial)
     ConfigManager.save(Config(projects=[project]))

@@ -111,10 +111,16 @@ def inventory(root: Path) -> list[dict]:
 
 
 def tree_digest(root: Path) -> str:
+    return tree_snapshot(root)[0]
+
+
+def tree_snapshot(root: Path) -> tuple[str, list[dict]]:
+    """Return the exact inventory that was bound to this digest."""
     # Root mode matters too: changing a directory into a more permissive one
     # must not silently keep its installation identity.
-    return hashlib.sha256(encode({"mode": 0o700 if os.name == "nt" else stat.S_IMODE(root.stat().st_mode),
-                                  "entries": inventory(root)})).hexdigest()
+    mode = 0o700 if os.name == "nt" else stat.S_IMODE(root.stat().st_mode)
+    entries = inventory(root)
+    return hashlib.sha256(encode({"mode": mode, "entries": entries})).hexdigest(), entries
 
 
 def sync_tree(root: Path) -> None:

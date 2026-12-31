@@ -15,11 +15,12 @@ import type {
   Mode,
   OverlayType,
   Scene,
+  StatusBarSelection,
 } from "../state/store.js";
 import { isChatScene } from "../state/store.js";
 import type { Suggestion } from "../components/CommandBar.js";
 import {isBindingAction} from "./router.js";
-import { matchChord } from "./bindings.js";
+import { chordLabel, matchChord } from "./bindings.js";
 
 // ── Text buffer ops (drive useTextInput methods) ──────────
 
@@ -38,7 +39,7 @@ export type TextOp =
   | { op: "kill_to_start" }
   | { op: "kill_word_back" }
   | { op: "yank" }
-  | { op: "set_value"; text: string };
+  | { op: "set_value"; text: string; reply?: {kind:"conditions"|"discuss"; index:number} };
 
 // ── Effects (async / side-effecting intents) ──────────────
 
@@ -48,6 +49,7 @@ export type EffectAction =
   | { type: "send_chat"; text: string; decisionSubmission?: boolean }
   | { type: "scroll_chat"; delta: number }
   | { type: "scroll_chat_bottom" }
+  | { type: "focus_decision"; details?: boolean }
   | { type: "edit_prompt_external" }
   | { type: "previous_decision_question" }
   | { type: "next_decision_question" }
@@ -89,17 +91,23 @@ export type InputContext = {
   processListIds: string[];
   processListSelIdx: number;
 
-  // running B footer strip (workspace chat)
+  // Footer entries in the project workspace.
   runningBIds: string[];
-  runningBSelIdx: number;
+  statusBarSelection: StatusBarSelection;
   statusBarFocused: boolean;
+  notificationsAvailable?: boolean;
+  modelShortcutAvailable?: boolean;
+  effortShortcut?: import("../backend/tools.js").EffortOptions;
 
   // Host-owned user decision currently rendered in the A workspace.
-  decisionOptionLabels: string[];
+  decisionOptionLabels: (string | null)[];
   decisionRoundCanGoBack?: boolean;
   decisionRoundCanSelectQuestion?: boolean;
   decisionAllowFreeForm: boolean;
   decisionSelection: number;
+  decisionOffscreen?: boolean;
+  decisionHasDetails?: boolean;
+  decisionDetailsOpen?: boolean;
   decisionComposing: boolean;
   decisionSubmitting: boolean;
   chatBusy: boolean;
@@ -141,6 +149,34 @@ function pushOverlay(overlay: OverlayType, props?: Record<string, any>): InputAc
   ];
 }
 
+/** Both Enter and a double click act on the same pending decision. */
+export function activateDecisionOption(
+  ctx: Pick<InputContext,"decisionOptionLabels"|"decisionSubmitting"|"decisionAllowFreeForm">,
+  index: number,
+): InputAction[] {
+  if (index < 0 || index >= ctx.decisionOptionLabels.length + Number(ctx.decisionAllowFreeForm)) return [];
+  // A/B decisions are control messages for the current task tree.  A
+  // live root stream is expected while a child waits for approval, so
+  // only a duplicate decision submission is blocked here.
+  if (ctx.decisionSubmitting) {
+    return [effect({ type: "report_notice", code: 2004 })];
+  }
+  if (index < ctx.decisionOptionLabels.length && ctx.decisionOptionLabels[index] == null) return [];
+  if(index===ctx.decisionOptionLabels.length)return [
+    text("text",{op:"set_value",text:""}),
+    state({type:"set_chat_input_focused",focused:true}),
+    state({type:"set_decision_composing",composing:true}),
+  ];
+  return [
+    state({ type: "set_decision_submitting", submitting: true }),
+    effect({
+      type: "send_chat",
+      text: `Choose option ${index + 1}: ${ctx.decisionOptionLabels[index]}`,
+      decisionSubmission: true,
+    }),
+  ];
+}
+
 function enterCommand(): InputAction[] {
   return [
     text("cmd", { op: "set_value", text: "" }),
@@ -155,7 +191,7 @@ function exitCommand(alsoResetHistory = false): InputAction[] {
 }
 
 function suggestionValue(
-  ctx: InputContext,
+  scene: Scene,
   suggestion: Suggestion,
   current: string,
   forEditor: boolean,
@@ -171,36 +207,56 @@ function suggestionValue(
   }
   // Chat renders its slash as prompt chrome; the editor buffer never owns it.
   // Command execution, and non-chat command bars, still use a complete `/cmd`.
-  if (forEditor && isChatScene(ctx.scene) && value.startsWith("/")) {
+  if (forEditor && isChatScene(scene) && value.startsWith("/")) {
     value = value.slice(1);
   }
   return value;
 }
 
+export function acceptCommandSuggestion(scene: Scene, current: string, suggestion: Suggestion): InputAction {
+  // Browsing a partial command must not archive the selected project or process.
+  if (suggestion.label === "/archive" && current.trim().replace(/^\//, "").toLowerCase() !== "archive") {
+    return text("cmd", {op: "set_value", text: suggestionValue(scene, suggestion, current, true)});
+  }
+  if (suggestion.inputMode === "fill") {
+    const value = suggestionValue(scene, suggestion, current, true);
+    return text("cmd", {op: "set_value", text: value.trimEnd() + " "});
+  }
+  return effect({type: "run_command", cmd: suggestionValue(scene, suggestion, current, false)});
+}
+
 // ── Scene keymap ──────────────────────────────────────────
 
 export function resolveSceneKey(ctx: InputContext, input: string, key: any): InputAction[] {
-  // Execution and footer focus belong to the scene, not to the decision editor.
-  if (isChatScene(ctx.scene) && matchChord("escape", input, key)
-      && (ctx.interruptTarget.pid || ctx.interruptTarget.requestId)
-      && ctx.interruptTarget.running) {
-    return [state({ type: "push_overlay", overlay: "interruptConfirm", props: {
-      processId: ctx.interruptTarget.pid, requestId: ctx.interruptTarget.requestId,
-      project: ctx.activeProject,
-      subtree: ctx.scene === "workspace",
-    } })];
-  }
   if (ctx.scene === "workspace" && ctx.mode === "NORMAL") {
-    if (matchChord("tab", input, key) && ctx.runningBIds.length > 0) {
-      return [state({ type: "set_status_bar_focused", focused: !ctx.statusBarFocused })];
+    const targets: StatusBarSelection[] = ctx.runningBIds.map((_, index) => index);
+    if (ctx.modelShortcutAvailable) targets.push("model");
+    if (ctx.effortShortcut) targets.push("effort");
+    if (ctx.activeProject && ctx.notificationsAvailable) targets.push("notifications");
+    const count = targets.length;
+    const current = targets.indexOf(ctx.statusBarSelection);
+    if (matchChord("tab", input, key) && count > 0) {
+      const focus = state({ type: "set_status_bar_focused", focused: !ctx.statusBarFocused });
+      return !ctx.statusBarFocused && current < 0
+        ? [state({ type: "select_status_bar", selection: targets[0]! }), focus] : [focus];
     }
     if (ctx.statusBarFocused) {
-      const count = ctx.runningBIds.length;
-      if (!count) return [state({ type: "set_status_bar_focused", focused: false })];
-      if (matchChord("left", input, key)) return [state({ type: "select_running_b", index: (ctx.runningBSelIdx + count - 1) % count })];
-      if (matchChord("right", input, key)) return [state({ type: "select_running_b", index: (ctx.runningBSelIdx + 1) % count })];
-      if (matchChord("enter", input, key)) return [state({ type: "navigate", scene: "agent_detail", patch: { activeAgentId: ctx.runningBIds[ctx.runningBSelIdx % count] } })];
-      if (matchChord("escape", input, key)) return [state({ type: "set_status_bar_focused", focused: false })];
+      if (!count || current < 0 || matchChord("escape", input, key)) {
+        return [state({ type: "set_status_bar_focused", focused: false })];
+      }
+      const selected = current;
+      const left = matchChord("left", input, key);
+      if (left || matchChord("right", input, key)) {
+        const next = (selected + count + (left ? -1 : 1)) % count;
+        return [state({ type: "select_status_bar", selection: targets[next]! })];
+      }
+      if (matchChord("enter", input, key)) {
+        const target = targets[selected];
+        if (target === "model") return [state({type: "push_overlay", overlay: "modelPicker"})];
+        if (target === "effort") return [state({type: "push_overlay", overlay: "effortPicker", props: {options: ctx.effortShortcut}})];
+        if (target === "notifications") return [state({ type: "push_overlay", overlay: "notificationDrawer" })];
+        if (typeof target === "number") return [state({ type: "navigate", scene: "agent_detail", patch: { activeAgentId: ctx.runningBIds[target] } })];
+      }
       return [];
     }
   }
@@ -236,6 +292,19 @@ export function resolveSceneKey(ctx: InputContext, input: string, key: any): Inp
     return resolveCommandInput(ctx, input, key);
   }
 
+  // Close the active editor first. Awaiting a reply is also interruptible,
+  // but that action belongs to the question, not its text editor.
+  if (isChatScene(ctx.scene) && matchChord("escape", input, key)
+      && !(ctx.decisionComposing && ctx.decisionOptionLabels.length && !ctx.decisionSubmitting)
+      && (ctx.interruptTarget.pid || ctx.interruptTarget.requestId)
+      && ctx.interruptTarget.running) {
+    return [state({ type: "push_overlay", overlay: "interruptConfirm", props: {
+      processId: ctx.interruptTarget.pid, requestId: ctx.interruptTarget.requestId,
+      project: ctx.activeProject,
+      subtree: ctx.scene === "workspace",
+    } })];
+  }
+
   // A pending decision is an explicit interaction mode. Keep the routing
   // identity in useChat/sendChat, while deterministic UI bookkeeping stays in
   // the host instead of consuming model turns.
@@ -258,53 +327,45 @@ export function resolveSceneKey(ctx: InputContext, input: string, key: any): Inp
       // The ordinary NORMAL editor owns all other keys while composing.
     } else {
       const count = ctx.decisionOptionLabels.length + Number(ctx.decisionAllowFreeForm);
+      if (matchChord("end", input, key)) return [effect({type:"focus_decision"})];
+      if (ctx.decisionHasDetails && matchChord("right", input, key)) {
+        return [effect({type:"focus_decision", details:true})];
+      }
+      if (matchChord("left", input, key) && !ctx.decisionSubmitting && !ctx.textValue) {
+        if (ctx.decisionDetailsOpen) return [effect({type:"focus_decision", details:false})];
+        return ctx.scene === "agent_detail"
+          ? nav(ctx.agentReturnScene || "workspace", {activeAgentId:null}) : nav("projects");
+      }
       if (matchChord("slash", input, key)) return enterCommand();
-      if (matchChord("up", input, key)) {
-        return [state({ type: "set_decision_selection", index: (ctx.decisionSelection - 1 + count) % count })];
-      }
-      if (matchChord("down", input, key)) {
-        return [state({ type: "set_decision_selection", index: (ctx.decisionSelection + 1) % count })];
-      }
+      const select = (index: number) => {
+        const actions = [state({ type: "set_decision_selection", index })];
+        // A virtualized card may not be mounted yet when browsing history.
+        if (ctx.decisionOffscreen) actions.push(effect({type:"focus_decision"}));
+        return actions;
+      };
+      if (matchChord("up", input, key)) return select((ctx.decisionSelection - 1 + count) % count);
+      if (matchChord("down", input, key)) return select((ctx.decisionSelection + 1) % count);
       if (/^[1-9]$/.test(input)) {
         const index = Number(input) - 1;
-        return index < count ? [state({ type: "set_decision_selection", index })] : [];
+        return index < count ? select(index) : [];
       }
       if (matchChord("enterNoShift", input, key)) {
-        // A/B decisions are control messages for the current task tree.  A
-        // live root stream is expected while a child waits for approval, so
-        // only a duplicate decision submission is blocked here.
-        if (ctx.decisionSubmitting) {
-          return [effect({ type: "report_notice", code: 2004 })];
+        if (!ctx.decisionSubmitting && ctx.decisionOffscreen) return [effect({type:"focus_decision"})];
+        return activateDecisionOption(ctx,Math.min(ctx.decisionSelection,count-1));
+      }
+      if (ctx.decisionAllowFreeForm) {
+        const kind = isBindingAction("decision.conditions", input, key) ? "conditions"
+          : isBindingAction("decision.discuss", input, key) ? "discuss" : null;
+        if (kind) {
+          const index = ctx.decisionSelection;
+          const label = ctx.decisionOptionLabels[index];
+          const draft: TextOp = label === undefined ? {op:"set_value", text:""} : {
+            op:"set_value", reply:{kind, index},
+            text:kind === "conditions" ? `Choose option ${index+1}: ${label}; conditions: ` : `Discuss option ${index+1}: ${label}; concern: `,
+          };
+          return [text("text", draft), state({type:"set_chat_input_focused",focused:true}),
+            state({type:"set_decision_composing",composing:true})];
         }
-        const index = Math.min(ctx.decisionSelection, count - 1);
-        if(index===ctx.decisionOptionLabels.length)return [
-          text("text",{op:"set_value",text:""}),
-          state({type:"set_chat_input_focused",focused:true}),
-          state({type:"set_decision_composing",composing:true}),
-        ];
-        return [
-          state({ type: "set_decision_submitting", submitting: true }),
-          effect({
-            type: "send_chat",
-            text: `Choose option ${index + 1}: ${ctx.decisionOptionLabels[index]}`,
-            decisionSubmission: true,
-          }),
-        ];
-      }
-      if (ctx.decisionAllowFreeForm && isBindingAction("decision.conditions", input, key)) {
-        const index = Math.min(ctx.decisionSelection, count - 1);
-        return [
-          text("text", { op: "set_value", text: index < ctx.decisionOptionLabels.length ? `Choose option ${index + 1}: ${ctx.decisionOptionLabels[index]}; conditions: ` : "" }),
-          state({ type: "set_chat_input_focused", focused: true }),
-          state({ type: "set_decision_composing", composing: true }),
-        ];
-      }
-      if (ctx.decisionAllowFreeForm && isBindingAction("decision.discuss", input, key)) {
-        return [
-          text("text", { op: "set_value", text: ctx.decisionSelection < ctx.decisionOptionLabels.length ? "Discuss option "+(ctx.decisionSelection+1)+": "+ctx.decisionOptionLabels[ctx.decisionSelection]+"; concern: " : "" }),
-          state({ type: "set_chat_input_focused", focused: true }),
-          state({ type: "set_decision_composing", composing: true }),
-        ];
       }
       if (matchChord("escape", input, key)) return [];
       if (input && input.length >= 1 && !key.ctrl && !key.meta && ctx.decisionAllowFreeForm) {
@@ -323,7 +384,8 @@ export function resolveSceneKey(ctx: InputContext, input: string, key: any): Inp
   if (matchChord("escape", input, key)) {
     if (ctx.chatInputFocused) return [state({ type: "set_chat_input_focused", focused: false })];
     if (!isChatScene(ctx.scene)) return [];
-    return [effect({ type: "report_notice", code: 2001 })];
+    return [effect(ctx.textValue ? {type:"report_notice",code:2001}
+      : {type:"report_notice",code:2005,params:{back:chordLabel("left")}})];
   }
 
   // P3: "/" enters COMMAND mode (empty text only)
@@ -437,14 +499,7 @@ export function resolveCommandInput(ctx: InputContext, input: string, key: any):
   if (matchChord("enter", input, key)) {
     if (suggestionsActive) {
       const s = suggestions[suggestionIdx % suggestions.length];
-      if (s) {
-        if (s.inputMode === "fill") {
-          const value = suggestionValue(ctx, s, cmdBuf, true);
-          return [text("cmd", { op: "set_value", text: value.trimEnd() + " " })];
-        }
-        const fullCmd = suggestionValue(ctx, s, cmdBuf, false);
-        return [effect({ type: "run_command", cmd: fullCmd })];
-      }
+      if (s) return [acceptCommandSuggestion(ctx.scene, cmdBuf, s)];
     }
     const cmd = cmdBuf.trim();
     if (cmd) return [effect({ type: "run_command", cmd })];

@@ -1,0 +1,49 @@
+Record a decision or observed relation in terms another project could use.
+
+With propose, use or share, optional top-level index_hints describe the submitted material for later discovery. For a use, describe this project's contribution and preserve its limits. Routine work can finish without this tool.
+
+When the current user message contains the observation, call with only {"operation":"sources"} to locate its task_admitted event, then propose it. Use the earlier-message search only when the user refers to an earlier message.
+
+## Earlier conversation evidence
+
+1. Use operation=search and fill query with distinctive keywords separated by spaces. All keywords must appear in the same earlier user message. Omit query to see recent messages. The returned excerpt can be shortened.
+2. Use operation=propose with one returned source_ref and a short reason. Pass the reference as returned, including its trace ID and event number. Leave out first_seq and last_seq. The selected original message is saved in the review candidate. If the source is unavailable or the reference is ambiguous, explain the gap.
+
+Example search arguments
+{"operation":"search","query":"fixture comparison"}
+
+Example proposal arguments using a reference from search
+{"operation":"propose","source_ref":{"trace_id":"example-turn","seq":2},"reason":"The user recorded the comparison conditions and the observed result."}
+
+## Current task evidence
+
+1. When a user asks to keep something or the task produces a consequential comparison, unusual success, costly failure or decision rationale, use operation=sources to locate event numbers. If the current user message contains the observation, use its task_admitted event.
+2. Use operation=propose with first_seq and last_seq for the smallest supporting window. Describe the finding, its conditions and why it is worth keeping.
+3. Use operation=skip when an assessment found nothing to keep. Give a short reason based on what was checked, what is already covered or what evidence is missing. Do this for an explicit assessment, including a first handoff in an established project. At that handoff, check accessible records and follow relevant references within the task budget before choosing zero.
+4. Give one concrete reason of at most 240 characters. A reason can cover several reads supporting the same finding. Honor capture opt-outs. Send defects in Gitgo itself to its bug workflow.
+
+A propose call may add optional index_hints for the selected evidence. Use a concept path from broad to specific, natural aliases, or one observed relation in words another project could use. An alias gives another way to name the concept, so try wording a different team might use. The source reference already carries the file and event. Keep the conditions that made the observation true. A single relation is enough. Omit hints if they add nothing. Reviewers choose what to include when sharing.
+
+For a record where a signed ticket appeared before a repaired part passed its gauge check, a path can be ["Handoffs","Verification before release"] with the alias "independent readiness check". Refer to the actual ticket and gauge result in the evidence. A filename alone would repeat the source reference and provide no relation to search for.
+
+Attribute historical observations to their recorded reads. Report a reproduction only when this task actually observed one.
+
+## How shared experience changed this task
+
+Use operation=use once after a shared case changed a question, method, decision or action. Pass first_seq alone when one local result supports the use. Put question, outcome, sources and claims inside the use object. Copy each use_source object beside the material you actually used. Link its id in inspiration for the claim it informed. When two cases contribute different things, link each claim to its own source. Use evidence only for an original opened with source, or for a displayed claim selected by adding claim_id to use_source. Attach observation with a successful local tool result seq and conditions for every recorded action or observation. An untested idea can be a judgment with outcome=idea.
+
+Example use arguments
+{"operation":"use","first_seq":27,"reason":"The shared comparison led me to measure time to first feedback before choosing a design.","use":{"question":"Which design lets the user catch a problem earlier?","outcome":"adapted","sources":[{"id":"read_6f1a20b831e0","recall_ref":"read_6f1a20b831e0"}],"claims":[{"id":"method","kind":"judgment","text":"Measure time to first meaningful feedback before comparing total completion time.","inspiration":["read_6f1a20b831e0"]},{"id":"result","kind":"observation","text":"Design B warned the user during setup in this trial.","observation":{"seq":27,"conditions":"Same input and clean initial state for both designs."}}]}}
+
+## Suggest sharing a saved case
+
+Use operation=share when a saved project case contains a concrete observation or method another project could investigate. First open its exact instance version with experience_recall. Put case_id, version, title and a self-contained excerpt inside share. For a quoted observation, include excerpt_sources with the seq and source shown by open. Keep its conditions, uncertainty and limits. Leave private context out. A proposed measurement must remain a proposal until a real observation supports it.
+
+This creates a local draft with no readers. Only the user can choose recipients, approve sharing and separately permit a model to read it. Do not share on every save or use a share_id, pending item or memory file as a saved project case.
+
+## Boundary examples
+
+- **Illustration, propose.** Two recorded imports used the same input. The second preserved an empty column after a setting changed. Select both results and preserve the settings and outcome.
+- **Illustration, skip.** A later import succeeded with different input and unspecified settings. A reason would be "The result confirms a routine success on different input, and the log does not identify the setting that resolved the original failure."
+
+A proposal creates a project-local item for the user to review. Continue your task. Use a single use proposal for the same events, including while it is pending.

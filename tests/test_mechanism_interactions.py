@@ -53,6 +53,191 @@ def checkpoint_program(process):
             {"kind": "data", "from": {"node": "after", "port": "event"}, "to": {"node": "compare", "port": "event"}}]}
 
 
+def test_unavailable_read_pin_pairs_unstarted_calls_without_phantom_decision(runtime, monkeypatch):
+    from backend.core.errors import error_payload
+    from backend.core.loop import permission_broker
+    from backend.core.loop.agent_tool import ApprovalMode
+
+    _, process, effects, tool, _, batch, _ = runtime
+    tool.approval, tool.approval_per_invocation = ApprovalMode.ASK, True
+    calls = [{"id": name, "name": "unit", "args": {"value": name}} for name in ("one", "two")]
+    with monkeypatch.context() as patch:
+        patch.setattr(permission_broker, "automatic_permission_request",
+                      lambda *a: error_payload("FILE_MUTATION_BUSY"))
+        result = batch.execute_live_batch(calls)
+        assert result.retry and result.result is None
+        assert not effects and not process.pending_decision and not process.pending_tool_batch
+        assert not process.approval_grants and process.status != ProcessStatus.AWAITING_USER
+        one, two = process.session.messages[-2:]
+        assert one["tool_call_id"] == "one" and "FILE_MUTATION_BUSY" in one["content"]
+        assert two["tool_call_id"] == "two" and "TOOL_NOT_STARTED" in two["content"]
+    assert batch.execute_live_batch([calls[0]]).result
+    assert process.pending_decision["kind"] == "permission" and not effects
+
+
+def policy_call(identifier="propose"):
+    return {"id": identifier, "name": "task_mechanism", "args": {
+        "operation": "propose_execution_policy",
+        "execution_policy": {"rules": [{"tool": "unit", "action": "ask"}]},
+    }}
+
+
+@pytest.mark.parametrize("order", ["first", "last", "two_proposals", "misplaced"])
+@pytest.mark.parametrize("ask", [False, True])
+def test_policy_proposal_cannot_race_a_sibling_or_prompt_for_it(runtime, order, ask):
+    from backend.core.loop.agent_tool import ApprovalMode
+
+    _, process, effects, tool, _, batch, _ = runtime
+    if ask:
+        tool.approval, tool.approval_per_invocation = ApprovalMode.ASK, True
+    other = {"id": "business", "name": "unit", "args": {"value": "must not run"}}
+    calls = [policy_call(), policy_call("other") if order == "two_proposals" else other]
+    if order == "misplaced":
+        calls[0]["args"]["operation"] = "status"
+    if order in ("last", "misplaced"):
+        calls.reverse()
+    result = batch.execute_live_batch(calls)
+    assert not effects and not process.pending_decision and not process.pending_tool_batch
+    assert not process.approval_grants
+    assert [item.call_index for item in result.results] == [0, 1]
+    assert [item.tool_name for item in result.results] == [call["name"] for call in calls]
+    assert [m["tool_call_id"] for m in process.session.messages[-2:]] == [c["id"] for c in calls]
+    for item in result.results:
+        assert item.is_error and item.diagnostics["execution_state"] == "not_started"
+        assert "TOOL_NOT_STARTED" in item.formatted
+        assert "execution_policy_proposal_requires_separate_turn" in item.formatted
+        assert "was rolled back" not in item.formatted
+    assert not batch.execute_live_batch([other]).retry
+    if ask:
+        assert process.pending_decision["kind"] == "permission" and not effects
+    else:
+        assert effects == ["must not run"]
+
+
+@pytest.mark.parametrize("action", ["apply", "cancel", "controls"])
+def test_failed_proposal_requires_user_resolution_before_fresh_or_restored_work(runtime, action):
+    from backend.core.loop import task_execution_policy as policy
+    from backend.core.loop.agent_tool import ApprovalMode
+
+    _, process, effects, tool, ctx, batch, store = runtime
+    process.actor_kind = "supervisor"
+    other = {"id": "queued", "name": "unit", "args": {"value": "exact"}}
+    batch.execute_live_batch([policy_call(), other])
+    assert policy.needs_policy_repair(process) and policy.current(process) is None
+    # Unrelated answers, other tasks and other kinds of decisions are not consent.
+    for kind, task in [("clarification", process.active_task_id), ("execution_policy", "unrelated")]:
+        process.session.host_ledger.append({"event": "user_decision_received", "kind": kind,
+            "task_id": task, "process_id": process.process_id, "selected_action": "cancel", "decision_id": "unrelated"})
+    tool.approval = ApprovalMode.ASK
+    held = batch.execute_live_batch([other])
+    assert not effects and not process.pending_decision and not process.pending_tool_batch
+    assert "execution_policy_proposal_needs_correction" in held.results[0].formatted
+    assert held.results[0].diagnostics["execution_state"] == "not_started"
+    store.save_process_checkpoint(process)
+    journal = store.load_session_state(process.process_id)["host_ledger"]
+    assert len([i for i in journal if i.get("event") == "execution_policy_proposal_incomplete"]) == 1
+    process.session.host_ledger = journal
+    resumed = ToolBatchRuntime(process, process.session, lambda: {tool.name: tool}, LoopGuard(),
+        ctx, process.workspace_root, time.time(), lambda *a, **k: None)
+    assert resumed.execute_resumed_batch({"execution_id": "saved", "tool_calls": [other]}) is None
+    assert not process.pending_decision and not process.pending_tool_batch and not effects
+    assert "execution_policy_proposal_needs_correction" in process.session.messages[-1]["content"]
+    if action == "controls":
+        initial = {"rules": [], "include_children": False, "allow_only": None}
+        policy.activate(process, process.active_task_id, initial, 0, store)
+        assert policy.needs_policy_repair(process)  # unchanged revision
+        policy.activate(process, process.active_task_id, {**initial, "allow_only": ["unit"]}, 0, store)
+    else:
+        prop = policy.propose(process, policy_call()["args"]["execution_policy"], {tool.name: tool})
+        assert prop["status"] == "awaiting_user" and policy.needs_policy_repair(process)
+        process.session.host_ledger.append({"event": "user_decision_received", "kind": "execution_policy",
+            "task_id": process.active_task_id, "process_id": process.process_id,
+            "decision_id": prop["decision_id"], "selected_action": action})
+        if action == "apply":
+            policy.activate(process, process.active_task_id, process.pending_decision["display_context"]["parameters"],
+                0, store, decision_id=prop["decision_id"])
+        process.pending_decision = None
+    assert not policy.needs_policy_repair(process)
+    assert resumed.execute_live_batch([other]).result
+    assert process.pending_decision["kind"] == "permission" and not effects
+
+
+def test_incomplete_rule_repair_does_not_clear_itself_or_leak_into_other_tasks(runtime):
+    from backend.core.loop import task_execution_policy as policy
+
+    _, process, effects, tool, _, batch, _ = runtime
+    process.actor_kind = "supervisor"
+    other = {"id": "queued", "name": "unit", "args": {"value": "later"}}
+    batch.execute_live_batch([policy_call(), other])
+    assert policy.needs_policy_repair(process)
+    assert all(policy.repair_call(c) for c in [
+        policy_call(), {"name": "task_mechanism", "args": {"operation": "status"}},
+        {"name": "capability_status"}, {"name": "request_user_decision"}])
+    assert not any(policy.repair_call(c) for c in [
+        other, {"name": "delegate_task"}, {"name": "request_permission"},
+        {"name": "task_mechanism", "args": {"operation": "resume"}}])
+    proposal = policy.propose(process, {"rules": []}, {tool.name: tool})
+    assert proposal["status"] == "awaiting_user" and policy.needs_policy_repair(process)
+    process.pending_decision = None
+    process.active_task_id = "fresh-task"
+    assert not policy.needs_policy_repair(process)
+    assert not effects
+
+
+def test_mixed_policy_batches_do_not_get_lost_in_detail_discovery(runtime, monkeypatch):
+    from backend.core.loop import tool_context
+    from backend.core.loop.tool_proposal_runtime import ToolProposalRuntime
+
+    _, process, effects, tool, _, batch, _ = runtime
+    process.actor_kind = "supervisor"
+    monkeypatch.setattr(tool_context, "required_tool_context", lambda *a: pytest.fail("hidden by details"))
+    front = ToolProposalRuntime(process, process.session, lambda: {tool.name: tool}, None)
+    calls = [policy_call(), {"name": "unit", "args": {"value": "rejected"}}]
+    check = front.review(calls, "")
+    assert check.result is None and not check.retry
+    assert all(item.is_error for item in batch.execute_live_batch(calls).results)
+    assert not effects and not process.pending_decision
+
+
+def test_mixed_proposal_detail_step_only_invites_a_standalone_proposal(runtime):
+    from backend.core.loop.tool_context import provide_tool_context
+
+    _, process, effects, _, _, _, _ = runtime
+    sibling = {"name": "unit", "args": {"value": "queued"}, "id": "sibling"}
+    definition = {"name": "task_mechanism", "description": "Policy details"}
+    provide_tool_context(process, [sibling, policy_call()], {1: (definition, "digest")})
+    messages = [m["data"] for m in process.session.messages[-2:]]
+    assert [m["kind"] for m in messages] == ["tool_contract_wait", "tool_contract_details"]
+    assert all("proposal alone" in m["instruction"] and not m["executed"] for m in messages)
+    assert not effects and not process.pending_decision
+    ordinary = {**policy_call(), "args": {"operation": "status"}}
+    provide_tool_context(process, [sibling, ordinary], {1: (definition, "digest")})
+    assert "proposal alone" not in process.session.messages[-1]["data"]["instruction"]
+
+
+def test_legacy_mixed_batch_retires_once_without_resuming_any_sibling(runtime):
+    from backend.core.loop.agent_tool import ApprovalMode
+    from backend.core.loop.permission_broker import grant_from_decision
+
+    _, process, effects, tool, _, batch, _ = runtime
+    tool.approval, tool.approval_per_invocation = ApprovalMode.ASK, True
+    call = {"id": "queued", "name": "unit", "args": {"value": "old batch"}}
+    assert batch.execute_live_batch([call]).result
+    pending = process.pending_decision
+    grant = grant_from_decision(process, pending, "allow_once")
+    queued = deepcopy(process.pending_tool_batch)
+    assert grant["remaining_uses"] == 1
+    queued["tool_calls"].append(policy_call())
+    queued["decision_action"] = "allow_once"
+    process.pending_decision = process.pending_tool_batch = None
+    assert batch.execute_resumed_batch(queued) is None
+    assert not effects and grant["remaining_uses"] == 0 and not process.pending_decision
+    assert all("TOOL_NOT_STARTED" in m["content"] for m in process.session.messages[-2:])
+    assert batch.execute_live_batch([call]).result
+    assert process.pending_decision["decision_id"] != pending["decision_id"]
+    assert not effects
+
+
 def test_task_execution_policy_rechecks_queued_calls_and_preserves_manual_permissions(runtime):
     from backend.core.loop import mechanisms, task_execution_policy
     from backend.core.loop.agent_tool import ApprovalMode
@@ -79,6 +264,13 @@ def test_task_execution_policy_rechecks_queued_calls_and_preserves_manual_permis
     batch.execute_resumed_batch(saved)
     assert not effects and "TASK_EXECUTION_POLICY_DENIED" in process.session.messages[-1]["content"]
     assert "The user approved this queued invocation" in process.session.messages[-1]["content"]
+    assert "Do not retry this operation" in process.session.messages[-1]["content"]
+    assert "permitted work on a different target" in process.session.messages[-1]["content"]
+    assert "Removing a rule leaves the remaining policy in control" in process.session.messages[-1]["content"]
+    import json
+    info = json.loads(process.session.messages[-1]["content"])["error_info"]
+    assert info["next_actions"][0]["action"] == "continue_requested_alternative"
+    assert "under its own checks" in info["next_actions"][0]["effect"]
     facts = process.tool_receipts[-1]["approval_before_policy_denial"]
     assert facts == {"decision_id": pending["decision_id"], "user_action": "allow_once",
         "tool_call_id": "queued", "execution_state": "not_started", "policy_revision": 1,
@@ -88,6 +280,8 @@ def test_task_execution_policy_rechecks_queued_calls_and_preserves_manual_permis
     assert view["approval_before_policy_denial"][0]["decision_id"] == pending["decision_id"]
     batch.execute_live_batch([{**call, "id": "unrelated"}])
     assert "approval_before_policy_denial" not in process.tool_receipts[-1]
+    assert "Removing a rule" not in process.session.messages[-1]["content"]
+    assert "continue_requested_alternative" not in process.session.messages[-1]["content"]
     child = process._manager.fork(process.process_id, "worker", ToolRegistry(["unit"]), 8, RingLevel.RING_3,
         workspace_path=ctx.workspace_path, task_id="execution-policy-child")
     child_ctx = ExecutionContext(child, child.session, ctx.workspace_path, storage=store._storage)
@@ -96,15 +290,132 @@ def test_task_execution_policy_rechecks_queued_calls_and_preserves_manual_permis
 
     apply({"tool": "unit", "action": "manual_exempt", "arguments": {"value": "allowed"}}, revision=1)
     mechanisms.activate(process, "manual", 0, store)
-    result = ToolPipeline().execute(call, tool, ctx, "manual-exempt")
-    assert not result.is_error and not result.suspended and effects == ["allowed"]
-    assert result.receipt["task_execution_policy"]["manual_exempt"] is True
+    # MANUAL exemption cannot revive the earlier, policy-blocked approval.
+    assert grant["remaining_uses"] == 0
+    assert batch.execute_live_batch([call]).result
+    assert process.pending_decision["kind"] == "permission"
+    assert grant_from_decision(process, process.pending_decision, "allow_once")
+    process.pending_decision = None
+    batch.execute_resumed_batch(deepcopy(process.pending_tool_batch))
+    assert effects == ["allowed"]
+    assert process.tool_receipts[-1]["task_execution_policy"]["manual_exempt"] is True
     assert batch.missing_permission([call])  # Exact built-in approval was spent just once.
 
     tool.approval, tool.approval_per_invocation = ApprovalMode.ALLOW, False
     different = {**call, "args": {"value": "ordinary"}}
     assert ToolPipeline().execute(different, tool, ctx, "ordinary-manual").suspended
     assert effects == ["allowed"]
+
+
+@pytest.mark.parametrize("same_batch", [False, True])
+@pytest.mark.parametrize("advance", ["skip", "run_once"])
+def test_queued_permission_follows_only_its_call_across_manual_pause(runtime, same_batch, advance):
+    from backend.core.loop import mechanisms
+    from backend.core.loop.agent_tool import ApprovalMode
+    from backend.core.loop.permission_broker import consume_exact_grant, grant_from_decision
+
+    _, process, effects, tool, ctx, batch, store = runtime
+    tool.approval, tool.approval_per_invocation = ApprovalMode.ASK, True
+    mechanisms.activate(process, "manual", 0, store)
+    call = {"id": "duplicate", "name": tool.name, "args": {"value": "same"}}
+    assert batch.execute_live_batch([call, call] if same_batch else [call]).result
+    pending = process.pending_decision
+    grant = grant_from_decision(process, pending, "allow_once")
+    queued = deepcopy(process.pending_tool_batch)
+    assert grant and grant["remaining_uses"] == 1
+    assert consume_exact_grant(process, tool.name, call["args"]) is None
+    # An unrelated admission gate must not borrow this pending grant.
+    attempt = ToolPipeline().execute(call, tool, ctx, "other-call")
+    assert attempt.is_error and not effects
+    process.pending_decision = None
+    queued["decision_action"] = "allow_once"
+    batch.execute_resumed_batch(queued)
+    step = process.pending_decision
+    assert step["kind"] == "manual_execution"
+    assert grant["remaining_uses"] == 1 and not effects
+    mechanisms.approve_unit(process, step, advance)
+    process.pending_decision = None
+    batch.execute_resumed_batch(deepcopy(process.pending_tool_batch))
+    assert grant["remaining_uses"] == 0
+    assert effects == (["same"] if advance == "run_once" else [])
+    if not same_batch:
+        again = {**call, "_host_approval_id": pending["decision_id"]}
+        assert batch.execute_live_batch([again]).result
+        assert "_host_approval_id" not in process.pending_tool_batch["tool_calls"][0]
+    assert process.pending_decision["kind"] == "permission"
+    assert process.pending_decision["decision_id"] != pending["decision_id"]
+
+
+@pytest.mark.parametrize("action", ["allow_once", "allow_task"])
+@pytest.mark.parametrize("change", [{"args": {"value": "B"}}, {"name": "different"}])
+def test_permission_cannot_be_issued_for_a_replaced_queued_call(runtime, action, change):
+    from backend.core.loop.agent_tool import ApprovalMode
+    from backend.core.loop.permission_broker import grant_from_decision
+
+    _, process, effects, tool, _, batch, _ = runtime
+    tool.approval = ApprovalMode.ASK
+    call = {"id": "same", "name": tool.name, "args": {"value": "A"}}
+    assert batch.execute_live_batch([call]).result
+    original = deepcopy(process.pending_decision)
+    process.pending_tool_batch["tool_calls"][0].update(change)
+    assert grant_from_decision(process, original, action) is None
+    assert process.pending_decision == original
+    assert not effects and not process.approval_grants
+
+
+@pytest.mark.parametrize("action", ["allow_once", "allow_task"])
+def test_policy_denial_after_manual_pause_keeps_original_permission_lineage(runtime, action):
+    from backend.core.loop import mechanisms, task_execution_policy
+    from backend.core.loop.agent_tool import ApprovalMode
+    from backend.core.loop.permission_broker import grant_from_decision
+
+    _, process, effects, tool, _, batch, store = runtime
+    tool.approval = ApprovalMode.ASK
+    mechanisms.activate(process, "manual", 0, store)
+    call = {"id": "paused", "name": tool.name, "args": {"value": "A"}}
+    assert batch.execute_live_batch([call]).result
+    pending = process.pending_decision
+    grant = grant_from_decision(process, pending, action)
+    assert grant
+    process.session.host_ledger.append({"event": "user_decision_received", "kind": "permission",
+        "decision_id": pending["decision_id"], "selected_action": action, "approval_grant_id": grant["grant_id"],
+        "process_id": process.process_id, "task_id": process.active_task_id})
+    queued = deepcopy(process.pending_tool_batch)
+    process.pending_decision = None
+    batch.execute_resumed_batch({**queued, "decision_action": action})
+    step = process.pending_decision
+    assert step["kind"] == "manual_execution" and not effects
+    task_execution_policy.activate(process, process.active_task_id,
+        {"include_children": False, "allow_only": None, "rules": [{"tool": tool.name, "action": "deny"}]}, 0, store)
+    mechanisms.approve_unit(process, step, "run_once")
+    process.pending_decision = None
+    batch.execute_resumed_batch(deepcopy(process.pending_tool_batch))
+    assert not effects
+    receipt = process.tool_receipts[-1]
+    assert receipt["error_code"] == "TASK_EXECUTION_POLICY_DENIED"
+    assert receipt["execution_state"] == "not_started"
+    facts = receipt["approval_before_policy_denial"]
+    assert facts["decision_id"] == pending["decision_id"] and facts["user_action"] == action
+    assert facts["policy_revision"] == 1 and facts["tool_call_id"] == "paused"
+    assert grant["remaining_uses"] == (0 if action == "allow_once" else None)
+    batch.execute_live_batch([call])
+    assert "approval_before_policy_denial" not in process.tool_receipts[-1]
+
+
+def test_queued_task_permission_is_not_a_one_shot(runtime):
+    from backend.core.loop.agent_tool import ApprovalMode
+    from backend.core.loop.permission_broker import grant_from_decision
+
+    _, process, effects, tool, ctx, batch, _ = runtime
+    tool.approval = ApprovalMode.ASK
+    call = {"name": tool.name, "args": {"value": "again"}}
+    assert batch.execute_live_batch([call]).result
+    grant = grant_from_decision(process, process.pending_decision, "allow_task")
+    assert grant and grant["scope"] == "task"
+    process.pending_decision = None
+    batch.execute_resumed_batch(deepcopy(process.pending_tool_batch))
+    assert not ToolPipeline().execute(call, tool, ctx, "next").is_error
+    assert effects == ["again", "again"] and grant["remaining_uses"] is None
 
 
 def test_task_rule_activation_notifies_waiters_after_releasing_locks(runtime, monkeypatch):
@@ -144,6 +455,8 @@ def test_task_rule_uses_exact_permission_from_its_current_revision(runtime):
     old = process.pending_decision
     saved = deepcopy(process.pending_tool_batch)
     assert old["permission_request"]["approval_scope"] == "exact_invocation"
+    assert old["display_context"]["approval_reason"] == "task_rule"
+    assert "current task execution policy" in old["why_user_must_decide"]
     assert grant_from_decision(process, old, "allow_once")
     process.pending_decision = None
 
@@ -216,6 +529,35 @@ def test_execution_rule_confirmation_uses_catalog_and_actual_before_after(runtim
     assert "Allowed business tools: default tool range" in pending["question"]
     assert pending["display_context"]["not_mounted_tools"] == ["other"]
     assert pending["display_context"]["match_example"] == {"tool": "other", "arguments": {"value": "x"}}
+
+
+def test_named_read_rule_confirms_literal_arguments_and_preserves_ordinary_reads(runtime):
+    from backend.core.loop.operation_policy import PolicyDisposition, decide_tool_operation
+    from backend.core.loop.task_execution_policy import activate, propose
+    from backend.core.tools.catalog import build_workspace_tools
+
+    _, process, _, _, ctx, _, store = runtime
+    process.actor_kind = "supervisor"
+    catalog = build_workspace_tools(ctx.workspace_path)
+    read = catalog["read_file"]
+    rule = {"tool": read.name, "action": "ask", "arguments": {"path": "notes.txt"}}
+    proposed = propose(process, {"include_children": False, "rules": [rule]}, catalog)
+    assert proposed["status"] == "awaiting_user"
+    card = process.pending_decision
+    evidence = card["display_context"]
+    assert evidence["parameters"]["allow_only"] is None
+    assert evidence["match_example"] == {"tool": read.name, "arguments": {"path": "notes.txt"}}
+    assert evidence["has_named_read_rule"]
+    assert "Other tools and other spellings for the same file follow their own permissions" in card["question"]
+    assert decide_tool_operation(read, {"path": "notes.txt"}, process=process).disposition == PolicyDisposition.ALLOW
+
+    activate(process, evidence["task_id"], evidence["parameters"], evidence["revision"], store)
+    protected = decide_tool_operation(read, {"path": "notes.txt", "limit": 5}, process=process)
+    assert protected.disposition == PolicyDisposition.ASK and protected.grant_scope == "exact_invocation"
+    assert decide_tool_operation(read, {"path": "other.txt"}, process=process).disposition == PolicyDisposition.ALLOW
+    child = process._manager.fork(process.process_id, "worker", ToolRegistry([read.name]), 8,
+        RingLevel.RING_3, workspace_path=ctx.workspace_path, task_id="read-rule-child")
+    assert decide_tool_operation(read, {"path": "notes.txt"}, process=child).disposition == PolicyDisposition.ALLOW
 
 
 def enable(app, process, raw):
@@ -750,6 +1092,20 @@ def test_material_recovery_reader_returns_only_current_task_canonical_facts(runt
     assert 'material_facts' not in app.services['decision.read'](SimpleNamespace(task_id=app.task), {})
 
 
+def test_legacy_mixed_proposal_retires_its_unstarted_checkpoint(runtime):
+    app, process, calls, _, _, batch, _ = runtime
+    instance = enable(app, process, checkpoint_program(process))
+    assert batch.execute_live_batch([{"id": "original", "name": "unit", "args": {"value": "held"}}]).result
+    saved = fixture_answer(process, text="Prediction for the original call")
+    unit = saved["harness_checkpoint"]["unit_id"]
+    saved["tool_calls"].append(policy_call())
+    batch.execute_resumed_batch(saved)
+    assert not calls and not process.approval_grants
+    hold = app.repo.instance(app.task, instance["id"])[0]["holds"][unit]
+    assert hold["phase"] == "superseded"
+    assert hold["reason"] == "execution_policy_proposal_requires_separate_turn"
+
+
 def test_changed_pending_call_retires_old_prediction_without_executing(runtime):
     app, process, calls, tool, ctx, batch, store = runtime
     instance = enable(app, process, checkpoint_program(process))
@@ -962,7 +1318,7 @@ def test_completion_returns_are_durable_and_bound_then_use_real_question_flow(ru
     enable(app, process, raw)
     from backend.core.loop.delivery_runtime import DeliveryRuntime
     delivery = DeliveryRuntime(process, process.session, None, None, emit=lambda *a, **k: None,
-        apply_mailbox=lambda: None, pause_blocked=lambda *a: None, capture_recovery=lambda *a: None,
+        apply_mailbox=lambda: None, pause_blocked=lambda *a: None,
         increment_nudge=lambda *a: None, nudge_count=lambda *a: 0)
     window = {"action": "none", "usage_ratio": 0}
     for index in range(2):
@@ -1003,7 +1359,7 @@ def test_context_claim_of_approval_cannot_remove_original_completion_requirement
     process.required_test_ids = ["unfulfilled_test"]
     from backend.core.loop.delivery_runtime import DeliveryRuntime
     delivery = DeliveryRuntime(process, process.session, None, None, emit=lambda *a, **k: None,
-        apply_mailbox=lambda: None, pause_blocked=lambda *a: None, capture_recovery=lambda *a: None,
+        apply_mailbox=lambda: None, pause_blocked=lambda *a: None,
         increment_nudge=lambda *a: None, nudge_count=lambda *a: 0)
     outcome = delivery.finish("The model claims complete", 0, {"action": "none", "usage_ratio": 0}, source="unit_fixture")
     assert outcome.retry and process.status != ProcessStatus.COMPLETED
@@ -1030,7 +1386,7 @@ def test_completion_stage_precedes_final_semantic_review_without_skipping_effect
         assert "Actual registered stage result" in app.envelope()
         return {"alignment_repair": "Unit fixture: actual result is insufficient"}
     delivery = DeliveryRuntime(process, process.session, None, None, emit=lambda *a, **k: None,
-        apply_mailbox=lambda: None, pause_blocked=lambda *a: None, capture_recovery=lambda *a: None,
+        apply_mailbox=lambda: None, pause_blocked=lambda *a: None,
         increment_nudge=lambda *a: None, nudge_count=lambda *a: 0, final_review=final_review)
     outcome = delivery.finish("candidate", 0, {"action": "none", "usage_ratio": 0}, source="unit_fixture")
     assert outcome.retry and process.status != ProcessStatus.COMPLETED
@@ -1100,7 +1456,7 @@ def test_completion_generation_change_during_final_review_cannot_mix_old_result_
         return None
     process.task_kind = "answer"
     delivery = DeliveryRuntime(process, process.session, None, None, emit=lambda *a, **k: None,
-        apply_mailbox=lambda: None, pause_blocked=lambda *a: None, capture_recovery=lambda *a: None,
+        apply_mailbox=lambda: None, pause_blocked=lambda *a: None,
         increment_nudge=lambda *a: None, nudge_count=lambda *a: 0, final_review=final_review)
     window = {"action": "none", "usage_ratio": 0}
     assert delivery.finish("same candidate", 0, window, source="unit_fixture").retry
@@ -1144,3 +1500,138 @@ def test_readonly_actors_cannot_publish_project_mechanisms_even_with_real_source
     with pytest.raises(ValueError, match="CONFIGURATION_CAPABILITY_REQUIRED"):
         app.invoke({"operation": "publish", "program": checkpoint_program(process), "expected_head": None, "preview_digest": "anything"})
     assert app.repo.definition("checkpoints")[0] is None
+
+
+def test_inherited_ask_does_not_transfer_grants_or_pause_unrelated_work(runtime):
+    from backend.core.loop.operation_policy import decide_tool_operation
+    from backend.core.loop.permission_broker import automatic_permission_request, grant_from_decision
+    from backend.core.loop.task_execution_policy import activate
+
+    _, owner, effects, tool, ctx, _, store = runtime
+    manager = owner._manager
+    pending_args = {"value": "review"}
+    params = {"include_children": True, "allow_only": None,
+              "rules": [{"tool": tool.name, "action": "ask", "arguments": pending_args}]}
+    activate(owner, owner.active_task_id, params, 0, store)
+    child = manager.fork(owner.process_id, "worker", ToolRegistry([tool.name]), 8, RingLevel.RING_3,
+                         workspace_path=ctx.workspace_path, task_id="review-child")
+    unrelated = manager.fork(None, "worker", ToolRegistry([tool.name]), 8, RingLevel.RING_3,
+                             workspace_path=ctx.workspace_path, task_id="other-task")
+    parent_policy = decide_tool_operation(tool, pending_args, process=owner)
+    assert parent_policy.task_approval
+    assert decide_tool_operation(tool, pending_args, process=child).task_approval == parent_policy.task_approval
+    assert not decide_tool_operation(tool, pending_args, process=unrelated).requires_user
+
+    for process in (owner, child):
+        automatic_permission_request(process, tool, pending_args, ctx.workspace_path)
+    parent_card, child_card = owner.pending_decision, child.pending_decision
+    assert parent_card["decision_id"] != child_card["decision_id"]
+    assert grant_from_decision(child, parent_card, "allow_once") is None
+    assert grant_from_decision(owner, child_card, "allow_once") is None
+    assert not child.approval_grants and not owner.approval_grants
+
+    call = {"name": tool.name, "args": pending_args}
+    separate = ExecutionContext(unrelated, unrelated.session, ctx.workspace_path, storage=store._storage)
+    assert not ToolPipeline().execute(call, tool, separate, "unrelated").is_error
+    assert effects == ["review"]
+    grant = grant_from_decision(owner, parent_card, "allow_once")
+    assert grant and not child.approval_grants and child.pending_decision == child_card
+    owner.pending_decision = None
+    assert not ToolPipeline().execute(call, tool, ctx, "approved-parent").is_error
+    assert effects == ["review", "review"] and grant["remaining_uses"] == 0
+    assert grant_from_decision(child, child_card, "deny") is None
+    assert not child.approval_grants and effects == ["review", "review"]
+
+
+@pytest.mark.parametrize("misplaced", [
+    {"name": "read_file", "args": {"action": "ask", "path": "a.txt"}},
+    {"name": "document_open", "args": {"operation": "propose_execution_policy", "path": "a.txt"}},
+    {"name": "list_files", "args": {"execution_policy": {"rules": []}}},
+    {"name": "search_text", "args": {"pattern": "text", "rules": [{"tool": "read_file", "action": "ask"}]}},
+    {"name": "request_permission", "args": {"tool_name": "search_text",
+                                            "arguments": {"pattern": "a", "action": "deny"}}},
+])
+def test_rule_fields_on_a_read_hold_siblings_and_later_work_until_resolved(runtime, misplaced):
+    from backend.core.loop import task_execution_policy as policy
+
+    _, process, effects, _, _, batch, _ = runtime
+    process.actor_kind = "supervisor"
+    other = {"id": "other", "name": "unit", "args": {"value": "unstarted"}}
+    result = batch.execute_live_batch([other, {"id": "bad-read", **misplaced}])
+    assert not effects and not process.pending_decision and not process.approval_grants
+    assert len(result.results) == 2 and policy.needs_policy_repair(process)
+    assert all("execution_policy_fields_on_read" in item.formatted for item in result.results)
+    held = batch.execute_live_batch([other])
+    assert not effects and "execution_policy_proposal_needs_correction" in held.results[0].formatted
+    assert policy.misplaced_read_rule({"name": "read_file", "args": {"path": "ask"}}) is None
+    assert policy.misplaced_read_rule({"name": "unit", "args": {"action": "ask"}}) is None
+
+
+def test_repeated_active_action_still_rejects_malformed_reads_without_reconfirming_rule(runtime):
+    from backend.core.loop import task_execution_policy as policy
+
+    _, process, effects, _, _, batch, store = runtime
+    process.actor_kind = "supervisor"
+    policy.activate(process, process.active_task_id, {"allow_only": None, "include_children": False,
+        "rules": [{"tool": "read_file", "arguments": {"path": "a.txt"}, "action": "ask"}]}, 0, store)
+    call = {"id": "bad-read", "name": "read_file", "args": {"path": "a.txt", "action": "ask"}}
+    rejected = batch.execute_live_batch([call])
+    assert not policy.needs_policy_repair(process)
+    assert "correct_read_arguments" in rejected.results[0].formatted
+    assert "Remove action" in rejected.results[0].formatted
+    assert "只传 path" in rejected.results[0].formatted
+    assert "a.txt" not in rejected.results[0].formatted
+    compound = batch.execute_live_batch([
+        {**call, "id": "mixed"}, {"id": "neighbor", "name": "unit", "args": {"value": "held"}},
+    ])
+    assert len(compound.results) == 2
+    assert all("只传 path" not in item.formatted for item in compound.results)
+    assert not effects and not policy.needs_policy_repair(process)
+    wrapped = batch.execute_live_batch([{
+        "id": "wrapped", "name": "request_permission",
+        "args": {"tool_name": "read_file", "arguments": call["args"]},
+    }])
+    assert "只传 path" not in wrapped.results[0].formatted
+    assert not effects and not process.pending_decision and not process.approval_grants
+    batch.execute_live_batch([{"id": "other", "name": "unit", "args": {"value": "safe"}}])
+    assert effects == ["safe"]
+    batch.execute_live_batch([{**call, "args": {"path": "b.txt", "action": "ask"}}])
+    assert policy.needs_policy_repair(process)
+
+
+def test_prior_refusal_preserves_unrelated_work_and_rechecks_policy(runtime):
+    from backend.core.loop import task_execution_policy as policy
+    from backend.core.loop.permission_broker import grant_from_decision
+
+    _, process, effects, tool, _, batch, store = runtime
+    process.actor_kind = "supervisor"
+    blocked = {"id": "initial", "name": tool.name, "args": {"value": "restricted"}}
+    other = {"id": "independent", "name": tool.name, "args": {"value": "allowed"}}
+    params = {"include_children": False, "allow_only": None, "rules": [
+        {"tool": tool.name, "action": "ask", "arguments": blocked["args"]}]}
+    policy.activate(process, process.active_task_id, params, 0, store)
+    assert batch.execute_live_batch([blocked]).result
+    card = process.pending_decision
+    assert grant_from_decision(process, card, "deny") is None
+    process.session.host_ledger.append({"event": "user_decision_received", "kind": "permission",
+        "decision_id": card["decision_id"], "selected_action": "deny",
+        "process_id": process.process_id, "task_id": process.active_task_id})
+    saved = process.pending_tool_batch
+    process.pending_decision = process.pending_tool_batch = None
+    assert batch.execute_resumed_batch({**saved, "decision_action": "deny"}) is None
+    assert not effects
+    assert "continue_requested_alternative" in process.session.messages[-1]["content"]
+    retried = batch.execute_live_batch([{**blocked, "id": "repeated"}, other])
+    assert not process.pending_decision and not process.pending_tool_batch
+    assert effects == ["allowed"] and not process.approval_grants
+    refusal, allowed = retried.results
+    assert refusal.receipt["error_code"] == "TOOL_PERMISSION_DENIED" and not allowed.is_error
+    assert refusal.receipt["execution_state"] == "not_started"
+    assert card["decision_id"] in refusal.formatted
+    assert not [x for x in process.session.host_ledger if x.get("event") == "user_decision_requested"
+                and x.get("decision_id") != card["decision_id"]]
+    # A different accepted revision does not spend, inherit or invent permission.
+    policy.activate(process, process.active_task_id, {**params, "include_children": True}, 1, store)
+    assert batch.execute_live_batch([{**blocked, "id": "changed"}]).result
+    assert process.pending_decision["decision_id"] != card["decision_id"]
+    assert effects == ["allowed"] and not process.approval_grants

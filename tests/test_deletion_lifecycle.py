@@ -180,3 +180,79 @@ def test_unfinished_task_is_blocking_and_delay_validation(tmp_path_factory, monk
         with pytest.raises(OperationError):
             app.config_set("safety.process_delete_delay_minutes", value)
     assert ws.exists()
+
+
+def test_bin_scan_never_creates_project_stores_or_evicts_open_project(tmp_path_factory, monkeypatch):
+    from backend.core.storage import bindings, resolve_existing_storage_paths
+    from backend.core.application.process_presentation import ProcessPresentation
+    ws, services = setup_project(tmp_path_factory, monkeypatch)
+    monkeypatch.setattr(bindings, "_MAX_OWNED_RUNTIMES", 2)
+    writer = get_storage(ws)
+    sessions = SessionStore(str(ws), storage=writer)
+    manager = AgentProcessManager()
+    parent = manager.fork(None, "supervisor", ToolRegistry([]), 5, RingLevel.RING_0,
+                          actor_kind="supervisor", task_id="parent")
+    sessions.save_process_checkpoint(parent)
+    children = []
+    for i in range(3):
+        child = manager.fork(parent.process_id, "worker", ToolRegistry([]), 5, RingLevel.RING_3,
+                             task_id=f"worker-{i}")
+        sessions.save_process_checkpoint(child)
+        children.append(child)
+    presentation = ProcessPresentation(writer)
+    presentation.rename(children[0].process_id, "Display")
+    presentation.archive(children[0].process_id)
+    presentation.archive(children[1].process_id)
+    cfg = ConfigManager.load()
+    others = [tmp_path_factory / f"empty-{i}" for i in range(4)]
+    for other in others:
+        other.mkdir()
+        cfg.projects.append(ProjectConfig(name=other.name, archived=True,
+                            workspace=RepoNode(file_access=FileAccess(path=str(other)))))
+    ConfigManager.save(cfg)
+    result = services.deletion.targets()
+    assert len(result["projects"]) == len(others)
+    assert {row["process_id"]: row["display_name"] for row in result["processes"]} == {
+        children[0].process_id: "Display", children[1].process_id: children[1].session.display_name}
+    assert all(row["archived"] and row["project"] == "test" for row in result["processes"])
+    assert get_storage(ws) is writer
+    assert all(resolve_existing_storage_paths(other) is None for other in others)
+    release_storage(ws)
+    assert services.deletion.targets("test")["processes"] == result["processes"]
+    assert bindings.peek_storage(ws) is None
+
+
+def test_bin_uses_the_same_explicitly_bound_profile_as_live_processes(tmp_path_factory, monkeypatch):
+    from backend.core.application.process_presentation import ProcessPresentation
+    from backend.core.storage.bindings import bind_storage, unbind_storage
+    from backend.core.storage.runtime import read_project_list_status
+    ws, services = setup_project(tmp_path_factory, monkeypatch)
+    # One workspace, two independent state roots. Both can contain an archive.
+    def save_archive(store, name):
+        sessions = SessionStore(str(ws), storage=store)
+        manager = AgentProcessManager()
+        owner = manager.fork(None, "supervisor", ToolRegistry([]), 5, RingLevel.RING_0,
+                             actor_kind="supervisor", task_id="main")
+        sessions.save_process_checkpoint(owner)
+        worker = manager.fork(owner.process_id, "worker", ToolRegistry([]), 5, RingLevel.RING_3, task_id="child")
+        sessions.save_process_checkpoint(worker)
+        view = ProcessPresentation(store)
+        view.rename(worker.process_id, name)
+        view.archive(worker.process_id)
+        return worker.process_id
+
+    normal_id = save_archive(get_storage(ws), "Normal")
+    release_storage(ws)
+    with StorageRuntime(ws, state_home=tmp_path_factory / "other-profile") as store:
+        bind_storage(ws, store)
+        try:
+            current_id = save_archive(store, "Isolated")
+            assert get_storage(ws) is store
+            statuses = read_project_list_status(ws)["process_statuses"]
+            assert current_id in statuses and normal_id not in statuses
+            assert [p["process_id"] for p in services.deletion.targets("test")["processes"]] == [current_id]
+        finally:
+            unbind_storage(ws, store)
+    assert [p["process_id"] for p in services.deletion.targets("test")["processes"]] == [normal_id]
+    statuses = read_project_list_status(ws)["process_statuses"]
+    assert normal_id in statuses and current_id not in statuses

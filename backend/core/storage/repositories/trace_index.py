@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 
 _DELTAS = ("reasoning_delta", "text_delta", "toolcall_delta", "progress_delta")
-_BODY_FIELDS = ("delta", "result_preview", "diff", "arguments", "messages", "tools", "payload", "request_body", "content", "text")
+_BODY_FIELDS = ("delta", "result_preview", "display_preview", "diff", "arguments", "messages", "tools", "payload", "request_body", "content", "text")
 
 
 def _integer(value, name, minimum=0):
@@ -47,6 +47,27 @@ def _snapshot(self, trace_id, process_id, supplied):
     return actual
 
 
+def _page_spans(cursor, after_seq: int, limit: int) -> tuple[list[tuple[int, int, int, int]], bool]:
+    """Group this page only. One row of lookahead establishes has_more."""
+    spans = []
+    previous = None
+    for seq, identity, chars in cursor:
+        if seq <= after_seq:
+            previous = identity
+            continue
+        if identity != previous:
+            if len(spans) == limit:
+                return spans, True
+            spans.append((seq, seq, 1, chars))
+            previous = identity
+        elif not spans:
+            raise ValueError("TRACE_INDEX_CURSOR_SPLIT_BLOCK")
+        else:
+            first, _, count, total = spans[-1]
+            spans[-1] = (first, seq, count + 1, total + chars)
+    return spans, False
+
+
 def read_trace_index(self, trace_id: str, *, process_id: str = "", after_seq: int = -1,
                      limit: int = 200, snapshot: dict | None = None) -> dict:
     self._ensure_open()
@@ -57,12 +78,19 @@ def read_trace_index(self, trace_id: str, *, process_id: str = "", after_seq: in
         if after_seq > frozen["last_seq"]:
             raise ValueError("TRACE_INDEX_INVALID_AFTER_SEQ")
         where, parameters = _where(trace_id, process_id)
-        parameters.extend([frozen["first_seq"], frozen["last_seq"]])
+        # In a sparse or process-filtered trace the cursor can be between rows.
+        # Include the preceding in-scope event to detect a split block.
+        start = frozen["first_seq"]
+        if start <= after_seq:
+            start = self._observability.execute(
+                f"SELECT MAX(sequence) FROM trace_events WHERE {where} AND sequence BETWEEN ? AND ?",
+                [*parameters, start, after_seq],
+            ).fetchone()[0] or start
         delta_names = ",".join("?" for _ in _DELTAS)
         # Only adjacent fragments with identical source/channel/update identity
         # share a body range. A semantic boundary or another actor splits it.
-        cte = f"""WITH source AS (
-          SELECT sequence, event_type, record_json,
+        cursor = self._observability.execute(f"""
+          SELECT sequence,
             CASE WHEN event_type IN ({delta_names}) THEN json_array(event_type,
               COALESCE(json_extract(record_json,'$.process_id'),''),
               COALESCE(json_extract(record_json,'$.visibility'),''),
@@ -73,28 +101,27 @@ def read_trace_index(self, trace_id: str, *, process_id: str = "", after_seq: in
             CASE WHEN event_type IN ({delta_names})
               THEN length(COALESCE(json_extract(record_json,'$.delta'),'')) ELSE 0 END AS chars
           FROM trace_events WHERE {where} AND sequence>=? AND sequence<=?
-        ), boundaries AS (
-          SELECT *, CASE WHEN lag(identity) OVER (ORDER BY sequence)=identity THEN 0 ELSE 1 END AS starts
-          FROM source
-        ), located AS (
-          SELECT *, sum(starts) OVER (ORDER BY sequence) AS block FROM boundaries
-        ), spans AS (
-          SELECT min(sequence) AS first_seq,max(sequence) AS last_seq,count(*) AS event_count,sum(chars) AS text_chars
-          FROM located GROUP BY block
-        ) """
-        query_parameters = [*_DELTAS, *_DELTAS, *parameters]
-        split = self._observability.execute(cte + "SELECT 1 FROM spans WHERE first_seq<=? AND last_seq>? LIMIT 1",
-                                            [*query_parameters, after_seq, after_seq]).fetchone()
-        if split:
-            raise ValueError("TRACE_INDEX_CURSOR_SPLIT_BLOCK")
+          ORDER BY sequence
+        """, [*_DELTAS, *_DELTAS, *parameters, start, frozen["last_seq"]])
+        try:
+            spans, has_more = _page_spans(cursor, after_seq, bounded)
+        finally:
+            cursor.close()
+        # Only the first event of each block supplies a header. Keep all
+        # body filtering in SQLite and apply the original actor scope again.
+        heads = json.dumps([span[0] for span in spans])
         ignored = ",".join("?" for _ in _BODY_FIELDS)
-        rows = self._observability.execute(cte + f"""
-          SELECT s.*, e.event_type, json_extract(e.record_json,'$.decision.decision_id') AS decision_id,
+        rows = self._observability.execute(f"""
+          SELECT e.event_type, json_extract(e.record_json,'$.decision.decision_id') AS decision_id,
             (SELECT json_group_object(j.key,json(CASE j.type
               WHEN 'text' THEN json_quote(substr(j.value,1,512))
               WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' WHEN 'null' THEN 'null'
               WHEN 'object' THEN CASE
                 WHEN length(j.value)<=2048 THEN j.value
+                WHEN e.event_type='agent_complete' AND j.key='outcome'
+                  AND json_type(j.value,'$.status')='text'
+                  AND length(json_extract(j.value,'$.status')) BETWEEN 1 AND 64
+                  THEN json_object('status',json_extract(j.value,'$.status'))
                 WHEN e.event_type='worktree_promoted' AND j.key='promotion'
                   AND json_type(j.value,'$.process_ids')='array'
                   AND length(json_extract(j.value,'$.process_ids'))<=2048
@@ -103,24 +130,24 @@ def read_trace_index(self, trace_id: str, *, process_id: str = "", after_seq: in
               WHEN 'array' THEN CASE WHEN length(j.value)<=2048 THEN j.value ELSE 'null' END
               ELSE json_quote(j.value) END))
              FROM json_each(e.record_json) j WHERE j.key NOT IN ({ignored})) AS header
-          FROM spans s JOIN trace_events e ON e.trace_id=? AND e.sequence=s.first_seq
-          WHERE s.first_seq>? ORDER BY s.first_seq LIMIT ?
-        """, [*query_parameters, *_BODY_FIELDS, trace_id, after_seq, bounded + 1]).fetchall()
-        has_more = len(rows) > bounded
-        rows = rows[:bounded]
+          FROM trace_events e WHERE {where} AND e.sequence IN (SELECT value FROM json_each(?))
+          ORDER BY e.sequence
+        """, [*_BODY_FIELDS, *parameters, heads]).fetchall()
+        if len(rows) != len(spans):
+            raise ValueError("TRACE_INDEX_SNAPSHOT_EXPIRED")
         events = []
-        for row in rows:
+        for row, (first, last, count, chars) in zip(rows, spans):
             header = json.loads(row["header"] or "{}")
             if row["decision_id"] and not header.get("decision_id"):
                 header["decision_id"] = str(row["decision_id"])
-            reference = {"schema": 1, "snapshot": frozen, "first_seq": int(row["first_seq"]),
-                         "last_seq": int(row["last_seq"]), "event": str(row["event_type"]),
+            reference = {"schema": 1, "snapshot": frozen, "first_seq": first,
+                         "last_seq": last, "event": str(row["event_type"]),
                          "process_id": str(header.get("process_id") or ""),
-                         "event_count": int(row["event_count"]), "text_chars": int(row["text_chars"])}
-            header.update({"seq": int(row["first_seq"]), "event": str(row["event_type"]), "body_ref": reference})
+                         "event_count": count, "text_chars": chars}
+            header.update({"seq": first, "event": str(row["event_type"]), "body_ref": reference})
             events.append(header)
     return {"trace_id": trace_id, "schema": 1, "snapshot": frozen, "events": events,
-            "next_seq": int(rows[-1]["last_seq"]) if rows else after_seq, "has_more": has_more}
+            "next_seq": spans[-1][1] if spans else after_seq, "has_more": has_more}
 
 
 def read_trace_block(self, trace_id: str, reference: dict, *, after_seq: int | None = None, limit: int = 500) -> dict:

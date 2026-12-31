@@ -143,7 +143,10 @@ class ToolPipeline:
         from backend.core.mechanism_runtime.invocations import InvocationScope
         from .feedback_identity import call_identity
         delivery_identity = call_identity(tool_call, execution_id) if tool.name == "send_feedback" else None
-        with AdmissionResources() as admission, native_invocation_scope(ctx, execution_id, call_index, call_identity=delivery_identity) as native_scope, InvocationScope(ctx) as mechanism_scope:
+        with AdmissionResources() as admission, native_invocation_scope(
+            ctx, execution_id, call_index, call_identity=delivery_identity,
+            approval_id=tool_call.get("_host_approval_id"),
+        ) as native_scope, InvocationScope(ctx) as mechanism_scope:
             result = self._execute(tool_call, tool, ctx, execution_id, call_index, admission=admission)
             if registered is not None:
                 result.receipt.setdefault("execution_contract", registered.to_dict())
@@ -299,14 +302,28 @@ class ToolPipeline:
                                  "effect_state": "not_committed", "execution_state": "not_started"})
         explicit_user_grant = None
         if operation_policy.disposition == PolicyDisposition.DENY:
+            from .mechanisms import projection
+            advancement = projection(ctx.process)
+            details = {"task_id": operation_policy.rule_task, "rule_revision": operation_policy.rule_revision}
+            if advancement.get("phase") == "effective":
+                details["advancement_mode"] = advancement.get("mode")
             return self._error_result(
                 tool_name, execution_id, call_index, start,
                 operation_policy.reason,
                 diagnostics={"nature": "governance",
                     "code": "TASK_EXECUTION_POLICY_DENIED" if operation_policy.rule_revision else "TOOL_DENIED",
-                    "details": {"task_id": operation_policy.rule_task, "rule_revision": operation_policy.rule_revision},
+                    "details": details,
                     "effect_state": "not_committed", "execution_state": "not_started"},
             )
+        if execution_contract.file_action in ("read_existing_file", "read_resource"):
+            try:
+                validate_read_arguments(tool, raw_args)
+            except ValueError as exc:
+                from .provider_tool_transport import argument_error_guidance
+                guidance = argument_error_guidance(tool_name, raw_args, tool.parameters)
+                return self._error_result(tool_name, execution_id, call_index, start, guidance or str(exc),
+                    diagnostics={"nature": "business", "code": "INVALID_TOOL_ARGUMENTS", "source": "llm",
+                                 "effect_state": "not_committed", "execution_state": "not_started"})
         if (not operation_policy.requires_user
                 and (tool_name in FILE_MUTATION_TOOLS or
                      (execution_contract.kind.value == "data_broker" and execution_contract.broker.startswith("files.workspace.")))):
@@ -333,6 +350,17 @@ class ToolPipeline:
             )
             if grant is None:
                 from backend.core.errors import error_payload
+                from .permission_broker import prior_permission_denial, prior_denial_result
+                refused = prior_permission_denial(ctx.process, tool, public_raw,
+                    task_approval=operation_policy.task_approval)
+                if refused:
+                    prior = prior_denial_result(refused)
+                    result = self._error_result(tool_name, execution_id, call_index, start, prior["message"],
+                        diagnostics={"nature": "governance", "source": "host", "code": prior["error"],
+                            "error_info": prior["error_info"], "execution_state": "not_started",
+                            "effect_state": "not_committed"})
+                    result.receipt["previous_permission_denial_id"] = refused
+                    return result
                 sensitive = bool(getattr(tool, "approval_per_invocation", False) or operation_policy.task_approval)
                 public_args = {
                     key: value for key, value in public_raw.items()
@@ -365,7 +393,7 @@ class ToolPipeline:
                         "nature": "governance",
                         "code": info["error"],
                         "source": "host",
-                        "error_info": info["error_info"],
+                        "error_info": _permission_feedback(ctx, info["error_info"]),
                     },
                 )
             explicit_user_grant = grant
@@ -435,7 +463,7 @@ class ToolPipeline:
                             "nature": "governance",
                             "code": "RESOURCE_SCOPE_APPROVAL_REQUIRED",
                             "source": "host",
-                            "error_info": scope_error,
+                            "error_info": _permission_feedback(ctx, scope_error),
                         },
                     )
                 args["_allowed_roots"] = allowed_roots
@@ -462,10 +490,6 @@ class ToolPipeline:
         )
         try:
             _validate_args(args, tool.parameters)
-            if (tool.runner_name == "read_file" and execution_contract.file_action == "read_existing_file"
-                    and "ranges" in args):
-                from backend.core.tools.workspace_tools import file_read_ranges
-                file_read_ranges(args)
         except ValueError as exc:
             from .provider_tool_transport import argument_error_guidance
             guidance = argument_error_guidance(tool_name, args, tool.parameters)
@@ -683,7 +707,7 @@ class ToolPipeline:
             result = self._error_result(
                 tool_name, execution_id, call_index, start, admission_error["message"],
                 diagnostics={"nature": "governance", "code": admission_error["name"],
-                             "source": "host", "error_info": admission_error},
+                             "source": "host", "error_info": _permission_feedback(ctx, admission_error)},
             )
             result.receipt["effect_state"] = "not_committed"
             return result
@@ -856,6 +880,8 @@ class ToolPipeline:
             elif execution_contract.kind.value == "data_broker" and execution_contract.broker == "runtime.workbench.compute":
                 from backend.core.workbench.compute_runtime import WorkbenchComputeRuntime
                 runtime = WorkbenchComputeRuntime(self, ctx, registered_digest, runtime_metadata["owner"], tool)
+                runtime.debug_authority = (admission.selected_grants, runtime_metadata.get("mechanism_revision"),
+                                           operation_policy)
                 try:
                     result_data = runtime.run(args, timeout=effective_timeout, diagnostics=runner_diagnostics)
                     runtime_metadata["effect_state"] = "not_committed" if result_data.get("error") else "committed"
@@ -959,7 +985,8 @@ class ToolPipeline:
         if business_error and untrusted_program_result:
             business_error = "CUSTOM_TOOL_EXECUTION_FAILED"
         if ((execution_contract.file_action == "produce_workspace" or
-                (execution_contract.kind.value == "data_broker" and (execution_contract.broker.startswith("files.workspace.") or execution_contract.broker in {"governance.formalize", "governance.publish", "identity.memory_snapshot", "host.runtime.declare_task_contract", "host.runtime.asset_maintenance"})))
+                (execution_contract.kind.value == "data_broker" and (execution_contract.broker.startswith("files.workspace.") or execution_contract.broker in {"governance.formalize", "governance.publish", "identity.memory_snapshot", "host.runtime.declare_task_contract", "host.runtime.asset_maintenance",
+                 "host.runtime.configure_capability"})))
                 and isinstance(result_data, dict) and result_data.get("effect_state") in {"not_committed", "committed", "partial", "ambiguous"}):
             runtime_metadata["effect_state"] = result_data["effect_state"]
         if business_error:
@@ -1265,6 +1292,16 @@ class ToolPipeline:
             # Registration-owned provenance, never tool-returned JSON. This
             # locates the operation; it does not establish a semantic root cause.
             receipt["execution_contract"] = execution_contract.to_dict()
+            if tool_name == "experience_nominate" and execution_contract.broker == "knowledge.experience_nomination":
+                status = result_data.get("status")
+                if status in {"pending", "committed", "discarded", "expired"} and "case_id" in (result_data.get("source") or {}):
+                    receipt["experience_share_proposal"] = {"status": status, "source": result_data["source"]}
+                elif status == "skipped":
+                    receipt["experience_capture"] = {"status": "skipped", "reason": result_data["reason"],
+                                                     "source": result_data["source"]}
+                elif status in {"pending", "committed", "discarded", "expired"}:
+                    receipt["experience_capture"] = {"status": "proposed", "proposal_status": status,
+                                                     "source": result_data["source"]}
         from .execution_contract import ExecutionType
         trusted_files = (getattr(execution_contract, "file_action", "") == "produce_workspace" or
                          (getattr(execution_contract, "kind", None) == ExecutionType.DATA_BROKER
@@ -1673,6 +1710,41 @@ class ToolPipeline:
             "committed": bool(succeeded),
             "completed_at": time.time(),
         }
+
+
+def _permission_feedback(ctx: ExecutionContext, info: dict) -> dict:
+    """Offer a request only via this task's active surface. Preserve the refusal."""
+    if ctx.tool_bindings is None and "tool_catalog" not in ctx.artifacts:
+        return info  # A standalone pipeline may not have an assembled catalog.
+    actions = info.get("next_actions") or []
+    if not actions or "request_permission" in ctx.tool_catalog:
+        return info
+    alternative = {"action": "use_authorized_scope",
+                   "effect": ("This task cannot initiate an approval request. Use only authorized resources. "
+                              "If this target is required, report the limitation instead of retrying.")}
+    return {**info, "next_actions": [
+        alternative if isinstance(action, dict) and action.get("action") == "request_permission" else action
+        for action in actions
+    ]}
+
+
+def validate_read_arguments(tool, args: dict) -> None:
+    """Check the same public request before asking for or using read authority."""
+    if not isinstance(args, dict) or any(str(key).startswith("_") for key in args):
+        raise ValueError("Read arguments must contain only public fields.")
+    schema = tool.parameters
+    _validate_args(args, schema)
+    if tool.runner_name == "read_file":
+        from backend.core.tools.workspace_tools import file_read_ranges
+        file_read_ranges(args)
+    elif schema.get("additionalProperties") is False:
+        # document_open, list_files and search_text also declare bounds,
+        # enum values or item types. Never clamp a bad scope to a default.
+        from jsonschema import Draft202012Validator
+        error = next(Draft202012Validator(schema).iter_errors(args), None)
+        if error is not None:
+            field = ".".join(map(str, error.path))
+            raise ValueError(f"Invalid {tool.name} argument {field}: expected {error.validator} {error.validator_value}.")
 
 
 def _validate_args(args: dict, schema: dict) -> None:

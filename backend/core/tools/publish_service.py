@@ -4,7 +4,6 @@ from pathlib import Path
 from backend.core.loop.agent_tool import AgentTool, CancellationMode, ApprovalMode, ToolEffect
 from backend.core.loop.execution_contract import data_broker
 from backend.core.loop.operation_policy import decide_tool_operation, PolicyDisposition
-from backend.core.publish.service import PublishService
 from backend.core.publish.state import PublishError
 
 _STRING = {"type": "string"}
@@ -61,7 +60,7 @@ SCHEMAS = {
         "draft": {"type": "object", "additionalProperties": False, "properties": {
             "kind": {"type": "string", "enum": ["comment", "review", "issue", "pull", "edit", "state", "comment_edit", "reply"]},
             "reference": _PLATFORM_REFERENCE, "state": {"type": "string", "enum": ["open", "closed"]},
-            **{key: _STRING for key in ["body", "title", "head", "base", "head_oid", "base_oid", "decision"]},
+            **{key: _STRING for key in ["body", "title", "head", "head_repository", "base", "head_oid", "base_oid", "decision"]},
             "anchor": {"type": "object", "additionalProperties": False, "properties": {
                 "path": _STRING, "line": {"type": "integer", "minimum": 1}, "side": {"type": "string", "enum": ["LEFT", "RIGHT"]}, "commit_id": _STRING},
                 "required": ["path", "line", "side", "commit_id"]}}, "required": ["kind", "body"]}},
@@ -74,7 +73,8 @@ SCHEMAS = {
             "outputs": {"type": "array", "minItems": 1, "maxItems": 8, "items": _STRING},
             "timeout": {"type": "integer", "minimum": 1, "maximum": 120}}, "required": ["entry", "outputs"]}}, ["item_id", "expected_revision", "version"]),
     "export": ({"item_id": _STRING, "expected_revision": _REVISION, "package_id": _STRING, "destination": _STRING}, ["item_id", "expected_revision", "package_id", "destination"]),
-    "tag": ({"item_id": _STRING, "expected_revision": _REVISION, "package_id": _STRING, "remote": _STRING}, ["item_id", "expected_revision", "package_id"]),
+    "tag": ({"item_id": _STRING, "expected_revision": _REVISION, "package_id": _STRING, "remote": _STRING,
+             "source_only": {"type":"boolean"}, "version": _STRING, "notes": _STRING}, ["item_id", "expected_revision", "package_id"]),
     "release": ({"item_id": _STRING, "expected_revision": _REVISION, "package_id": _STRING, "target": _PLATFORM_TARGET}, ["item_id", "expected_revision", "package_id", "target"]),
     "import_package": ({"item_id": _STRING, "expected_revision": _REVISION, "path": _STRING, "sha256": _STRING}, ["item_id", "expected_revision", "path", "sha256"]),
     "distribution_reconcile": ({"item_id": _STRING, "expected_revision": _REVISION}, ["item_id", "expected_revision"]),
@@ -107,6 +107,24 @@ SCHEMAS.update({
 })
 
 
+_DESCRIPTIONS = {
+    "adopt": "Accept the fixed candidate on a new local work branch. No checkout change or remote publication.",
+    "branch": "Record retention or prepare a branch plan. Remote plans inspect the named remote. "
+              "Only publish_branch_apply can apply the prepared change.",
+    "branch_apply": "Apply the exact prepared branch plan once after approval. Check publish_item for its action, "
+                    "target and revision. This can publish or delete a branch.",
+    "publish_diff": "Read a fixed candidate diff through protected Git. No adoption, checkout change or publication.",
+    "publish_history": "Read commit history through protected Git. No branch change or publication.",
+}
+
+SCHEMAS["watch"] = ({"action": {"type": "string", "enum": ["track", "refresh", "defer", "link", "draft", "reconcile", "recover_review", "enable_reviews", "stop_reviews", "acknowledge"]},
+    "watch_id": _STRING, "expected_revision": _REVISION, "note": _STRING, "observation": _STRING,
+    "draft_id": _STRING, "candidate_id": _STRING,
+    **{key: SCHEMAS["collaborate"][0][key] for key in ("resource", "draft")}}, ["action"])
+SCHEMAS["watch_send"] = ({"watch_id": _STRING, "expected_revision": _REVISION, "draft_id": _STRING},
+                         ["watch_id", "expected_revision", "draft_id"])
+
+
 def build_publish_tools(project, *, operator_controls=False):
     result = {}
     def current_project():
@@ -115,9 +133,13 @@ def build_publish_tools(project, *, operator_controls=False):
         if Path(current.workspace_path).resolve() != Path(project.workspace_path).resolve():
             raise PublishError("PUBLISH_CONTEXT_UNAVAILABLE")
         return current
+    def preview_branch(args):
+        from backend.core.publish.branches import branch_approval_preview
+        return branch_approval_preview(current_project().workspace_path, args)
+
     for operation, (properties, required) in SCHEMAS.items():
         from backend.core.publish.release_controller import CONTROLLER_COMMANDS
-        if operation in CONTROLLER_COMMANDS and not operator_controls:
+        if (operation in CONTROLLER_COMMANDS or operation in {"watch", "watch_send"}) and not operator_controls:
             continue
         def prepare(args, operation=operation):
             current = current_project()
@@ -191,6 +213,9 @@ def build_publish_tools(project, *, operator_controls=False):
                 fresh = prepare(args, operation=operation)
                 if any(fresh.get(key) != args.get(key) for key in ("_publish_source_path", "_publish_trial_path")):
                     raise PublishError("PUBLISH_SOURCE_CHANGED")
+            # Tool registration runs during daemon startup. Only an actual
+            # command needs the publish engine and remote platform clients.
+            from backend.core.publish.service import PublishService
             service = PublishService(current, actor=args["_publish_actor"], task_id=args.get("_publish_task", ""))
             try:
                 return service.command(operation, {key: value for key, value in args.items() if not key.startswith("_")})
@@ -204,14 +229,15 @@ def build_publish_tools(project, *, operator_controls=False):
             except PublishError as exc:
                 return {"error": exc.code, "effect_state": "not_committed", "request_id": args.get("request_id"), "operation_id": ""}
         tool = AgentTool(name="publish_" + operation,
-            description="Publish " + operation + ": explicit scoped operation on fixed candidates, collaboration drafts, shared metadata or verified distribution assets. Saved queries never perform these actions.",
+            description=_DESCRIPTIONS.get(operation, "Publish " + operation + ": explicit scoped operation on fixed candidates, collaboration drafts, shared metadata or verified distribution assets. Saved queries never perform these actions."),
+            approval_preview=preview_branch if operation == "branch_apply" and not operator_controls else None,
             parameters={"type": "object", "properties": {"request_id": _STRING, **properties},
                 "required": ["request_id", *required], "additionalProperties": False},
             execute=execute, prepare_args=prepare,
             read_only=False, resources=["governance:publish"], timeout=300,
             cancellation=CancellationMode.COOPERATIVE if operation in {"verify", "run", "package"} else CancellationMode.NON_INTERRUPTIBLE,
             execution_contract=data_broker("governance.publish"))
-        if operation in {"share_publish", "collaborate_send", "tag", "release", "download", "branch_apply", "release_run"}:
+        if operation in {"watch_send", "share_publish", "collaborate_send", "tag", "release", "download", "branch_apply", "release_run"}:
             tool.effect, tool.approval, tool.approval_per_invocation = ToolEffect.EXTERNAL, ApprovalMode.ASK, True
             tool.resources = ["publish://" + operation]
         result[tool.name] = tool
@@ -259,7 +285,8 @@ def build_publish_tools(project, *, operator_controls=False):
                 if args.get("_publish_history_path") != actual:
                     return {"error": "PUBLISH_CONTEXT_UNAVAILABLE", "effect_state": "not_committed"}
             return query(args)
-        result[name] = AgentTool(name=name, description="Read saved Publish facts without preparing, checking or executing Git.",
+        result[name] = AgentTool(name=name,
+            description=_DESCRIPTIONS.get(name, "Read saved Publish facts without preparing, checking or executing Git."),
             parameters={"type": "object", "properties": properties, "required": required, "additionalProperties": False},
             execute=execute_query, prepare_args=prepare_query,
             read_only=True, execution_contract=data_broker("governance.publish.query"))

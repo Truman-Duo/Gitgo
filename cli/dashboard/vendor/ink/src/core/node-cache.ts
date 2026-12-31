@@ -3,9 +3,9 @@ import type { Rectangle } from './layout/geometry.js'
 
 /**
  * Cached layout bounds for each rendered node (used for blit + clearing).
- * `top` is the yoga-local getComputedTop() — stored so ScrollBox viewport
- * culling can skip yoga reads for clean children whose position hasn't
- * shifted (O(dirty) instead of O(mounted) first-pass).
+ * `top` is the parent-relative row. For a ScrollBox's content wrapper it
+ * includes the painted scroll offset. Clean children use it for culling
+ * without reading Yoga again.
  */
 export type CachedLayout = {
   x: number
@@ -16,6 +16,21 @@ export type CachedLayout = {
 }
 
 export const nodeCache = new WeakMap<DOMElement, CachedLayout>()
+
+/** A scroll blit can move pixels without repainting the corresponding nodes.
+ * Project their cached local rows from the current painted parent without
+ * modifying the previous positions used by the renderer's damage tracking. */
+export function placedLayout(node: DOMElement, parent: CachedLayout | undefined): CachedLayout | undefined {
+  const cached = nodeCache.get(node)
+  if (!parent || cached?.top === undefined) return cached
+  const top = parent.y + cached.top
+  const y = node.style.position === 'absolute' ? Math.max(0, top) : top
+  return y === cached.y ? cached : {...cached, y}
+}
+
+export function paintedLayout(node: DOMElement): CachedLayout | undefined {
+  return placedLayout(node, node.parentNode ? paintedLayout(node.parentNode) : undefined)
+}
 
 /** Rects of removed children that need clearing on next render */
 export const pendingClears = new WeakMap<DOMElement, Rectangle[]>()

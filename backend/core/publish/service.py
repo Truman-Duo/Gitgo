@@ -6,23 +6,19 @@ Formal trees. They never push or declare a collaboration issue resolved.
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import datetime, timezone
 import inspect
 
 from backend.core.storage import get_storage
 from backend.core.storage.redaction import redact_for_persistence
 from .git import CandidateGit, RefWriteRefused, branch_ref
-from .state import Repository, PublishError, digest, identifier, identity, find_item, projection
+from .state import Repository, PublishError, digest, identifier, identity, find_item, now, projection
 from .integration import FormalMixin
+from .watch import WatchMixin
 from .sharing import SharingMixin
 from .collaboration import CollaborationMixin
 from .distribution import DistributionMixin
 from .branches import BranchesMixin
 from .release_controller import ReleaseControllerMixin, CONTROLLER_COMMANDS
-
-
-def now():
-    return datetime.now(timezone.utc).isoformat()
 
 
 def text(value, maximum, *, required=True):
@@ -32,7 +28,7 @@ def text(value, maximum, *, required=True):
     return value.strip()
 
 
-class PublishService(FormalMixin, SharingMixin, CollaborationMixin, DistributionMixin, BranchesMixin, ReleaseControllerMixin):
+class PublishService(WatchMixin, FormalMixin, SharingMixin, CollaborationMixin, DistributionMixin, BranchesMixin, ReleaseControllerMixin):
     def __init__(self, project, *, actor, task_id=""):
         self.project = project
         self.workspace = identity(project.workspace_path)
@@ -41,7 +37,7 @@ class PublishService(FormalMixin, SharingMixin, CollaborationMixin, Distribution
     def command(self, operation, arguments):
         args = dict(arguments)
         request_id = identifier(args.pop("request_id", None))
-        if operation not in {"prepare", "plan", "adopt", "reconcile", "verify", "execute", "pause", "resume", "run", "migrate", "decide", "share", "share_publish", "collaborate", "collaborate_send",
+        if operation not in {"watch", "watch_send", "prepare", "plan", "adopt", "reconcile", "verify", "execute", "pause", "resume", "run", "migrate", "decide", "share", "share_publish", "collaborate", "collaborate_send",
                               "link_task", "package", "export", "tag", "release", "download", "import_package", "distribution_reconcile", "branch", "branch_apply", *CONTROLLER_COMMANDS}:
             raise PublishError("PUBLISH_INVALID_OPERATION")
         if any(str(key).startswith("_") for key in args):
@@ -121,6 +117,8 @@ class PublishService(FormalMixin, SharingMixin, CollaborationMixin, Distribution
         return self._collaborate(item_id=item_id, expected_revision=expected_revision, action="send", draft_id=draft_id)
 
     def _save_item(self, ledger, item, ref):
+        if ledger.get("watches", {}).get(item["id"]) is item:
+            return self._save_watch(ledger, item, ref)
         from backend.core.loop.publish_queue import ACTIVE, owns_step
         job = item.get("run", {})
         if (job and (job.get("state") in ACTIVE or job.get("current"))

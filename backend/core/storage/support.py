@@ -1,7 +1,9 @@
 """Shared storage encodings and connection guards; no business repositories."""
 from __future__ import annotations
 import base64
+import errno
 import json
+import math
 import os
 import sqlite3
 import threading
@@ -30,6 +32,21 @@ def _decode_page_cursor(cursor: str) -> tuple[str, str] | None:
         raise ValueError("invalid task usage cursor") from exc
 
 
+def _metadata_io(operation):
+    """Bound Windows sharing races for metadata reads and diagnostic renames only."""
+    # The new filename can be visible before the competing rename handle
+    # closes. Python's Windows text open can report plain EACCES in this gap.
+    for delay in (0.005, 0.01, 0.02, 0.04, 0.08, None):
+        try:
+            return operation()
+        except PermissionError as exc:
+            code = getattr(exc, "winerror", None)
+            sharing = code in {5, 32, 33} or (code is None and os.name == "nt" and exc.errno == errno.EACCES)
+            if not sharing or delay is None:
+                raise
+            time.sleep(delay)
+
+
 def validate_sqlite_runtime(version: tuple[int, ...] | None = None) -> None:
     """Reject known unsafe WAL engines, including in alternate entry points.
 
@@ -47,6 +64,32 @@ def validate_sqlite_runtime(version: tuple[int, ...] | None = None) -> None:
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def is_storage_contention(exc: BaseException) -> bool:
+    """Only lock/busy failures are known safe to retry before maintenance."""
+    return (isinstance(exc, sqlite3.OperationalError)
+            and (getattr(exc, "sqlite_errorcode", 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))
+
+
+def outcome_duration_fields(outcome: dict, *, for_checkpoint: bool = False) -> dict:
+    """Tolerate legacy records on read, but validate new scalars before any CAS write."""
+    value = outcome.get("duration_ms")
+    if value is None or isinstance(value, bool):
+        return {}
+    try:
+        duration = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        if for_checkpoint:
+            raise ValueError("invalid checkpoint duration") from exc
+        return {}
+    if not math.isfinite(duration):
+        if for_checkpoint:
+            raise ValueError("non-finite checkpoint duration")
+        return {}
+    if duration < 0:
+        return {}
+    return {"duration_ms": duration, **({"duration_recorded": True} if duration == 0 else {})}
 
 
 def _sql_literal(value: str) -> str:

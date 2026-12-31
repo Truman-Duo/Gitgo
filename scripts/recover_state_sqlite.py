@@ -23,11 +23,10 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
-from backend.core.storage.migrations import STATE_MIGRATIONS
 from backend.core.storage.runtime import StorageRuntime, validate_sqlite_runtime
 from backend.core.storage.maintenance import StorageLease
 from backend.core.storage.paths import validate_storage_location
-from backend.core.storage.protocol import require_legacy_storage_format
+from backend.core.storage.protocol import experience_history
 
 
 COPY_TABLES = (
@@ -264,7 +263,7 @@ def recover(source_path: Path, destination_path: Path, cas_dir: Path) -> dict:
             shadow.as_uri() + "?mode=rw", uri=True,
         )
         try:
-            require_legacy_storage_format(source, STATE_MIGRATIONS)
+            experience_history(source)
             source.execute("PRAGMA writable_schema=ON")
             destination = sqlite3.connect(destination_path)
         except BaseException:
@@ -272,7 +271,7 @@ def recover(source_path: Path, destination_path: Path, cas_dir: Path) -> dict:
             raise
         destination.row_factory = sqlite3.Row
         try:
-            StorageRuntime._apply_migrations(destination, STATE_MIGRATIONS)
+            StorageRuntime._apply_state_migrations(destination)
             destination.execute("PRAGMA foreign_keys=OFF")
             copied: dict[str, dict] = {}
             destination.execute("BEGIN IMMEDIATE")

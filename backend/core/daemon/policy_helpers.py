@@ -61,19 +61,6 @@ def _snapshot_workspace(session: SyncSession, project: ProjectConfig) -> list[st
         return None
 
 
-def _harvest_from_rejection_chain(project_name: str, rejections: list, session: SyncSession) -> None:
-    """Actual task revisions are not frequency-derived knowledge."""
-    from backend.core.history import HistoryManager
-    from backend.core.knowledge.harvest import capture_signal
-    with HistoryManager.workspace_scope(str(session.workspace_path)):
-        for revision in rejections[-3:]:
-            detail = revision.detail if isinstance(revision.detail, dict) else {}
-            identity = str(getattr(revision, "correlation_id", "") or "") + ":" + str(revision.timestamp)
-            capture_signal("user_task_revision", {"information_kind": "task",
-                "reason": detail.get("reason", ""), "instruction": detail.get("instruction", ""),
-                "source": "user_task_revision"}, project_name, source_event_id=identity)
-
-
 def _runtime_llm_from_config(cfg, *, current=None):
     """Honor explicit environment overrides; otherwise use configured routing."""
     if cfg is None:

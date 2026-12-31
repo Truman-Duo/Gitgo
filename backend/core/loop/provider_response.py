@@ -308,6 +308,6 @@ class ProviderResponseCollector:
                 "tool_call_id": p["id"],
                 "tool_name": call["name"],
                 "output_index": idx,
-                "argument_preview": tool_argument_preview(call['args']),
-            }, detail={"arguments": call['args'], "arguments_raw": p["partial_json"],
+                "argument_preview": tool_argument_preview(call['args'], call['name']),
+            }, detail={"arguments": call['args'], "arguments_raw": p["partial_json"], "tool_name": call['name'],
                 'provider_wire_call':call.get('_provider_wire_call')})

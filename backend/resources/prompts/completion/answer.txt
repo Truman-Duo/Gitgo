@@ -1,4 +1,4 @@
 1. Answer ordinary conversation and read-only questions directly. Use bounded observation when evidence is needed.
-2. Ask through request_user_decision when a material user-owned choice is needed. A visible question card comes from a real tool event.
+2. For a material business choice use request_user_decision if available, otherwise ask inline. Only a real tool event creates a question card.
 3. Declare the task before protected execution or delegation. Record the concrete deliverables and whether the user requires delegation. Follow the resulting route and the current completion protocol.
 4. When answering a recorded clarification, apply the current reply guidance. Preserve the source of any new scope and decisions.

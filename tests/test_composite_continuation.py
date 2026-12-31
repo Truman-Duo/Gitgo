@@ -87,3 +87,21 @@ def test_ordered_batch_does_not_start_suffix_while_leaf_waits(tmp_path_factory):
         results = execution.execute_batch(catalog)
         assert len(results) == 1 and results[0].suspended and calls == ["prefix"]
     finally: execution.commit()
+
+
+def test_prior_refusal_in_component_does_not_suspend_wrapper_again(tmp_path_factory):
+    from backend.core.loop.permission_broker import automatic_permission_request, grant_from_decision
+
+    process, ctx, outer, leaf, calls = setup(tmp_path_factory)
+    request = automatic_permission_request(process, leaf, {"value": "derived"}, str(tmp_path_factory))
+    assert grant_from_decision(process, process.pending_decision, "deny") is None
+    process.session.host_ledger.append({"event": "user_decision_received", "kind": "permission",
+        "decision_id": request["decision_id"], "selected_action": "deny",
+        "process_id": process.process_id, "task_id": process.active_task_id})
+    process.pending_decision = None
+    result = ToolPipeline().execute({"id": "next", "name": outer.name, "args": {}}, outer, ctx, "next")
+    assert result.is_error and not result.suspended and calls == ["prefix"]
+    assert "nested_permission" not in ctx.artifacts
+    assert not process.runtime_preferences["composite_continuations"]
+    assert not process.pending_decision and not process.approval_grants
+    assert any(r.get("error_code") == "TOOL_PERMISSION_DENIED" for r in process.tool_receipts)

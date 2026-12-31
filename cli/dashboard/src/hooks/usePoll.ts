@@ -1,41 +1,38 @@
 // src/hooks/usePoll.ts — Generic polling hook.
-import { useEffect, useRef, useCallback } from "react";
+import { useEffect, useCallback } from "react";
 
 export function usePoll(
   fn: () => Promise<void>,
   intervalMs: number,
   deps: unknown[],
 ) {
-  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const inFlightRef = useRef(false);
-  const queuedRef = useRef(false);
-
   const stableFn = useCallback(fn, deps);
 
   useEffect(() => {
-    let disposed = false;
+    // A previous binding's unresolved promise cannot own this effect's first tick.
+    let disposed = false, inFlight = false, queued = false;
     const tick = async () => {
-      if (inFlightRef.current) {
-        queuedRef.current = true;
+      if (inFlight) {
+        queued = true;
         return;
       }
-      inFlightRef.current = true;
+      inFlight = true;
       try {
         await stableFn();
       } finally {
-        inFlightRef.current = false;
-        if (queuedRef.current && !disposed) {
-          queuedRef.current = false;
+        inFlight = false;
+        if (queued && !disposed) {
+          queued = false;
           void tick();
         }
       }
     };
     void tick();
-    timerRef.current = setInterval(() => void tick(), intervalMs);
+    const timer = setInterval(() => void tick(), intervalMs);
     return () => {
       disposed = true;
-      queuedRef.current = false;
-      if (timerRef.current) clearInterval(timerRef.current);
+      queued = false;
+      clearInterval(timer);
     };
   }, [stableFn, intervalMs]);
 }

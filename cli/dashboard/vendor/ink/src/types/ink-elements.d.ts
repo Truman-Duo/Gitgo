@@ -18,7 +18,8 @@ declare global {
         tabIndex?: number
         autoFocus?: boolean
         onClick?: (event: ClickEvent) => void
-        clickMode?: 'action' | 'text'
+        onActionAt?: (col: number, row: number) => number | undefined
+        clickMode?: 'action' | 'text' | 'text-action'
         onFocus?: (event: FocusEvent) => void
         onFocusCapture?: (event: FocusEvent) => void
         onBlur?: (event: FocusEvent) => void
@@ -37,6 +38,7 @@ declare global {
       'ink-text': {
         style?: Styles
         textStyles?: TextStyles
+        onActionHover?: (hovered: boolean) => void
         children?: ReactNode
       }
       'ink-link': {

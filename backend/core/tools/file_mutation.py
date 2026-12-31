@@ -62,9 +62,17 @@ class FileMutation:
                 "candidate_sha256": self.after_sha256}
 
 
+def mutation_lease(root: Path, path: Path, *, exclusive: bool):
+    """Coordinate on the same name across the Host and file services."""
+    from backend.core.storage.maintenance import StorageLease
+    directory = root / hashlib.sha256(str(path).casefold().encode()).hexdigest()
+    directory.mkdir(parents=True, exist_ok=True)
+    return StorageLease(directory, exclusive=exclusive)
+
+
 def commit_file_mutation(candidate: FileMutation, args: dict) -> dict:
     from .workspace_tools import _confined_path, _allowed_roots
-    from backend.core.storage.maintenance import StorageLease, StorageMaintenanceActive
+    from backend.core.storage.maintenance import StorageMaintenanceActive
 
     denied = metadata_mutation_error(candidate.workspace, candidate.path) or metadata_mutation_error(candidate.workspace, args.get("path", candidate.path))
     if denied:
@@ -77,11 +85,8 @@ def commit_file_mutation(candidate: FileMutation, args: dict) -> dict:
     # Runtime-injected lock root is shared by all cooperating project runners.
     # Direct service callers use a workspace-local fallback, not a sandbox.
     lock_root = Path(args.get("_mutation_lock_root") or candidate.workspace / ".gitgo" / "mutation-locks")
-    key = hashlib.sha256(str(candidate.path).casefold().encode()).hexdigest()
-    lock_dir = lock_root / key
-    lock_dir.mkdir(parents=True, exist_ok=True)
     try:
-        lease = StorageLease(lock_dir, exclusive=True)
+        lease = mutation_lease(lock_root, candidate.path, exclusive=True)
     except StorageMaintenanceActive:
         return {"error": "FILE_MUTATION_BUSY", "effect_state": "not_committed",
                 "execution_state": "not_started", **candidate.binding()}
@@ -139,7 +144,7 @@ def commit_checked_file(candidate: FileMutation, feedback: dict) -> dict:
     denied = metadata_mutation_error(candidate.workspace, candidate.path)
     if denied:
         return {**candidate.binding(), **denied}
-    from .workspace_tools import _atomic_write, _rel, _text_diff
+    from .workspace_tools import _atomic_write, _edit_projection, _rel
     path = candidate.path
     # Write precisely this frozen candidate. There is no second model call
     # and no regeneration of replacement parameters after inspection.
@@ -166,11 +171,13 @@ def commit_checked_file(candidate: FileMutation, feedback: dict) -> dict:
         return {**candidate.binding(), "error": "FILE_MUTATION_FAILED", "detail": str(exc),
                 "effect_state": "ambiguous", "execution_state": "completed",
                 "lesson_feedback": feedback}
-    result = {"path": _rel(candidate.workspace, path),
+    relative = _rel(candidate.workspace, path)
+    patch, comparison = _edit_projection(relative, candidate.before, candidate.after)
+    result = {"path": relative,
               "before_sha256": candidate.before_sha256, "after_sha256": observed,
               "candidate_sha256": candidate.after_sha256,
               "size": len(candidate.payload),
-              "diff": _text_diff(_rel(candidate.workspace, path), candidate.before, candidate.after),
+              "diff": patch,
               "lesson_feedback": feedback}
     if deletion is not None:
         result.update(deletion)
@@ -182,7 +189,7 @@ def commit_checked_file(candidate: FileMutation, feedback: dict) -> dict:
         try:
             from backend.core.knowledge.excerpts import changed_excerpts
             result["knowledge_excerpts"] = changed_excerpts(
-                _rel(candidate.workspace, path), candidate.before, candidate.after, observed)
+                relative, candidate.before, candidate.after, observed, comparison)
         except Exception as exc:
             # An observer must not turn a committed write into a retry.
             result["knowledge_capture_warning"] = {

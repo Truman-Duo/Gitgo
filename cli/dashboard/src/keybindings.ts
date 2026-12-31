@@ -23,16 +23,20 @@ function description(def: CommandDef, language: Language) {
   return copy(def.title, language);
 }
 
+export const CONFIG_COMMAND = "config";
+
 export const REGISTRY: CommandDef[] = [
-  {name:"provider.model",title:{en:"Switch between configured models of the current API",zh:"切换当前 API 已配置的模型"},category:"action",keys:[],slashName:"model",scene:["projects","workspace"]},
-  {name:"provider.effort",title:{en:"Change reasoning effort for the current model",zh:"调整当前模型的思考强度"},category:"action",keys:[],slashName:"effort",scene:["projects","workspace"]},
+  {name:"provider.model",title:{en:"Choose a provider, model and reasoning effort",zh:"选择模型服务商、模型与思考档位"},category:"action",keys:[],slashName:"model",scene:["projects","workspace"]},
   {name:"process.detail",title:{en:"Selected subprocess details",zh:"子进程详情"},category:"navigation",
     keys:[],slashName:"detail",scene:["process_list","agent_detail"]},
-  {name: "process.create", title: {en:"Ask A to create and supervise a new B",zh:"请主进程创建并监督子进程"}, category: "action",
+  // Recover a mistyped /create without exposing a second submission command.
+  {name: "workspace.delegationDraft", title: {en:"Draft a delegation",zh:"委派草稿"}, category: "navigation",
+    keys: [], slashName: "create", hidden: true, scene: ["workspace"]},
+  {name: "process.create", title: {en:"Ask the main process to delegate a task",zh:"请主进程委派助手任务"}, category: "action",
     keys: [], slashName: "create", inputMode: "fill", scene: ["process_list"]},
-  {name: "process.rename", title: {en:"Rename selected B (identity unchanged)",zh:"重命名所选 B（ID 不变）"}, category: "action",
+  {name: "process.rename", title: {en:"Rename the selected subprocess",zh:"重命名所选子进程"}, category: "action",
     keys: [], slashName: "rename", inputMode: "fill", scene: ["process_list"]},
-  {name: "process.archive", title: {en:"Archive selected B (execution unchanged)",zh:"归档所选 B（不停止、不删除）"}, category: "action",
+  {name: "process.archive", title: {en:"Archive the selected subprocess without stopping or deleting it",zh:"归档所选子进程（不停止、不删除）"}, category: "action",
     keys: [], slashName: "archive", scene: ["process_list"]},
   // ═══════════════════════════════════════════════════════════
   // Global
@@ -54,7 +58,7 @@ export const REGISTRY: CommandDef[] = [
   },
   {
     name: "projects.bin",
-    title: {en:"Archived Projects",zh:"归档项目"},
+    title: {en:"Manage archives",zh:"管理归档"},
     category: "action",
     keys: [],
     slashName: "bin",
@@ -73,16 +77,16 @@ export const REGISTRY: CommandDef[] = [
     scene: ["projects"],
   },
   {
-    name: "projects.update",
-    title: {en:"Software Update",zh:"软件更新"},
+    name: "projects.version",
+    title: {en:"Version & updates",zh:"版本与更新"},
     category: "system",
     keys: [],
-    slashName: "update",
+    slashName: "version",
     scene: ["projects"],
   },
   {
     name: "projects.archive",
-    title: {en:"Archive Project",zh:"归档项目"},
+    title: {en:"Archive selected project",zh:"归档所选项目"},
     category: "action",
     keys: [],
     slashName: "archive",
@@ -106,31 +110,26 @@ export const REGISTRY: CommandDef[] = [
     scene: ["projects"],
   },
   {
-    name: "projects.config",
-    title: {en:"Settings",zh:"设置"},
-    category: "system",
-    keys: [],
-    slashName: "config",
-    slashAliases: ["llm", "lcfg"],
+    name: "projects.preferences",
+    title: {en:"Preferences · display, work and keybindings",zh:"使用偏好 · 界面、工作与按键"},
+    category: "system", keys: [], slashName: "preferences", slashAliases: ["prefs"],
     children: [
+      {name:"preferences.display", title:{en:"Display",zh:"界面显示"}, category:"system", keys:[], slashName:"display"},
+      {name:"preferences.work", title:{en:"Work preferences",zh:"工作偏好"}, category:"system", keys:[], slashName:"work"},
+      {name:"config.keybindings", title:{en:"Keybindings",zh:"按键绑定"}, category:"system", keys:[], slashName:"keybindings", slashAliases:["keys"]},
+    ],
+  },
+  {
+    name: "projects.config",
+    title: {en:"Providers and failover",zh:"模型服务商与备用切换"},
+    category: "system", keys: [], slashName: CONFIG_COMMAND, slashAliases: ["llm", "lcfg"],
+    children: [
+      {name:"config.general", title:{en:"Display",zh:"界面显示"}, category:"system", keys:[], slashName:"general", hidden:true},
+      {name:"config.keybindings", title:{en:"Keybindings",zh:"按键绑定"}, category:"system", keys:[], slashName:"keybindings", slashAliases:["keys"], hidden:true},
       {
-        name: "config.general",
-        title: {en:"General Settings",zh:"通用设置"},
-        category: "system",
-        keys: [],
-        slashName: "general",
-      },
-      {name: "config.keybindings", title: {en: "Keybindings", zh: "绑键"}, category: "system",
-        keys: [], slashName: "keybindings", slashAliases: ["keys"]},
-      {
-        name: "config.llm",
-        title: {en:"Providers",zh:"模型服务商"},
-        category: "system",
-        keys: [],
-        slashName: "providers",
-        slashAliases: ["llm"],
+        name: "config.llm", title:{en:"Providers",zh:"模型服务商"}, category:"system", keys:[], slashName:"providers", slashAliases:["llm"],
         children: [
-          { name: "config.llm.default", title: {en:"Default Provider",zh:"默认服务商"}, category: "system", keys: [], slashName: "default" },
+          {name:"config.llm.default", title:{en:"Default provider",zh:"默认服务商"}, category:"system", keys:[], slashName:"default", hidden:true},
         ],
       },
       {
@@ -152,7 +151,7 @@ export const REGISTRY: CommandDef[] = [
   // ═══════════════════════════════════════════════════════════
   {
     name: "nav.processlist",
-    title: {en:"Process List",zh:"Agent 进程列表"},
+    title: {en:"View assistants or request delegation",zh:"查看助手或发起委派"},
     category: "navigation",
     keys: [],
     slashName: "processlist",
@@ -161,7 +160,7 @@ export const REGISTRY: CommandDef[] = [
   {
     name:"workspace.publish",title:{en:"Publish",zh:"发布管理"},category:"action",keys:[],slashName:"publish",
     scene:["projects","workspace","agent_detail"],children:[
-      {name:"publish.trial",title:{en:"Trial changes",zh:"试验变更"},category:"action",keys:[],slashName:"trial"},
+      {name:"publish.trial",title:{en:"Legacy trial changes",zh:"旧版试验变更"},category:"action",keys:[],slashName:"trial",hidden:true},
       {name:"publish.formal",title:{en:"Formal commits",zh:"正式提交"},category:"action",keys:[],slashName:"formal"},
     ],
   },
@@ -236,8 +235,9 @@ export const REGISTRY: CommandDef[] = [
         children: [
           { name: "runtime.governance.quality", title: {en:"Quality Metrics",zh:"质量指标"}, category: "action", keys: [], slashName: "quality" },
           { name: "runtime.governance.patterns", title: {en:"Change Patterns",zh:"变更模式"}, category: "action", keys: [], slashName: "patterns" },
-          { name: "runtime.governance.feed", title: {en:"Event Feed",zh:"事件记录"}, category: "action", keys: [], slashName: "feed" },
+          { name: "runtime.governance.feed", title: {en:"Governance feed",zh:"治理动态"}, category: "action", keys: [], slashName: "feed" },
           { name: "runtime.governance.releases", title: {en:"Releases",zh:"发布记录"}, category: "action", keys: [], slashName: "releases" },
+          { name: "runtime.governance.events", title: {en:"Recent project events",zh:"项目近期事件"}, category: "action", keys: [], slashName: "events" },
         ],
       },
       {

@@ -1,10 +1,28 @@
 import type {Copy} from "./pageContract.js";
 import {chordLabel as key} from "../input/bindings.js";
 import {menuHelpGuide,type MenuHelpTopic} from "./menuHelp.js";
-export type HelpTopic="providers"|"model"|"effort"|"interrupt"|"request-inputs"|MenuHelpTopic|`publish${string}`;
+export type HelpTopic="providers"|"model"|"routing"|"effort"|"interrupt"|"request-inputs"|"experience-library"|"experience-pending"|"experience-draft"|MenuHelpTopic|`publish${string}`;
 type Translate=(value:Copy)=>string;
 export function moduleHelpGuide(topic:HelpTopic,t:Translate){
  const menu=menuHelpGuide(topic,t);if(menu)return menu;
+ if(topic==="experience-library")return {title:t({en:"Saved experience",zh:"已存经验"}),
+  purpose:t({en:"Review pending items, find saved cases or manage sharing. Legacy lessons have their own search.",zh:"处理待办、查找已存经验或管理共享。旧经验在独立入口中搜索。"}),steps:[
+   t({en:`${key("upDown")} or one click selects. ${key("enter")} or a double-click opens the selected case. ${key("escape")} returns one level.`,zh:`${key("upDown")} 或单击选中，${key("enter")} 或双击进入，${key("escape")} 逐级返回。`}),
+   t({en:`Use Edit draft and ${key("shiftTab")} to choose recipients. Save with ${key("formSave")} and confirm separately.`,zh:`进入「修改草稿」，用 ${key("shiftTab")} 选择接收项目与权限。按 ${key("formSave")} 保存后另行确认。`}),
+   t({en:"Open an outgoing share to approve the current model or revoke access. Discovery is controlled in the receiving project.",zh:"从「已对外共享」进入可许可当前模型或撤回授权。在接收项目单独设置检索范围。"}),
+  ]};
+ if(topic==="experience-pending")return {title:t({en:"Pending experience",zh:"经验待办"}),
+  purpose:t({en:"Review a candidate before saving it to the project or sharing it.",zh:"先审阅候选，再决定是否存入项目或共享。"}),steps:[
+   t({en:`${key("upDown")} selects a candidate and ${key("enter")} opens it. Check the selection, use and evidence, or sharing scope.`,zh:`${key("upDown")} 选择候选，${key("enter")} 打开。核对保留选区、用法与证据，或共享范围。`}),
+   t({en:`${key("upDown")} or a click selects an action. ${key("enter")} or a double-click runs it. ${key("escape")} keeps the item pending.`,zh:`${key("upDown")} 或单击选中操作，${key("enter")} 或双击执行。按 ${key("escape")} 返回并保留待办。`}),
+   t({en:`Edit draft opens the text editor. ${key("shiftTab")} selects fields. ${key("tab")} opens BTW with the current edits. ${key("formSave")} saves a draft for separate confirmation.`,zh:`「修改草稿」直接打开正文编辑器。${key("shiftTab")} 选择字段，${key("tab")} 带着当前修改打开 BTW。${key("formSave")} 保存待审版本，再单独确认。`}),
+   t({en:"The BTW reply keeps the standard follow-up input and horizontal actions. Use suggestion fills the open draft.",zh:"BTW 回稿沿用继续提问和底部横排操作。「采用建议」会回填当前草稿。"}),
+  ]};
+ if(topic==="experience-draft")return {title:t({en:"Experience draft",zh:"经验草稿"}),
+  purpose:t({en:"Update a candidate for a separate save or sharing decision.",zh:"修改候选草稿，再决定是否存入项目或共享。"}),steps:[
+   t({en:`${key("upDown")} selects a field, ${key("enter")} edits it, and ${key("leftRight")} cycles an option.`,zh:`${key("upDown")} 选择字段，${key("enter")} 编辑，${key("leftRight")} 切换枚举选项。`}),
+   t({en:`${key("tab")} returns from fields to the text. Press it again to open BTW. ${key("formSave")} saves the revision to Pending.`,zh:`从字段按 ${key("tab")} 回到正文，再按一次打开 BTW。${key("formSave")} 保存待确认版本。`}),
+  ]};
  if(topic==="request-inputs")return {title:t({en:"Recorded model inputs",zh:"已记录的模型输入"}),purpose:t({en:"Read the exact request snapshot without changing model context.",zh:"读取确切请求快照，不改变模型上下文。"}),steps:[
   t({en:`${key("upDown")} selects a request or source, ${key("enter")} opens it and ${key("escape")} returns one level. In opened content, ${key("upDown")} scrolls and ${key("leftRight")} reads adjacent text chunks.`,zh:`${key("upDown")} 选择请求或来源，${key("enter")} 打开，${key("escape")} 逐级返回。内容展开后，${key("upDown")} 滚动，${key("leftRight")} 读取相邻文本片段。`}),
   t({en:"Model, protocol, effort and output limit are the recorded request values. Context budget is a client limit, not a provider acknowledgement. Dispatch preparation, response completion and server confirmation are different facts.",zh:"模型、协议、强度和输出上限来自当次记录；上下文预算属于客户端限制，不代表服务端确认。发送准备、响应完成和服务端确认分别属于不同事实。"}),
@@ -13,14 +31,19 @@ export function moduleHelpGuide(topic:HelpTopic,t:Translate){
  if(topic==="interrupt")return {title:t({en:"Interruption",zh:"中断确认"}),purpose:t({en:"Choose whether to stop the displayed process or keep it working.",zh:"决定停止当前显示的进程，或让它继续工作。"}),steps:[
   t({en:`${key("leftRight")} selects an action, ${key("enter")} confirms and ${key("escape")} closes without interrupting. The initial selection keeps the process working.`,zh:`${key("leftRight")} 选择动作，${key("enter")} 确认，${key("escape")} 关闭且不中断；初始选择为继续工作。`}),
   t({en:"Confirming interruption asks the existing runtime to stop the displayed target and its indicated descendants. Opening or closing this view does not stop a request. Conversation and completed file changes are preserved; no automatic rollback occurs.",zh:"确认中断后，沿现有运行时停止显示的目标及其标明的子进程。仅打开或关闭此处不会停止请求；保留对话与已完成文件更改，不自动回滚。"}),
-  t({en:"The acknowledgement distinguishes a stopped tree from a stop request that is still being processed. Failure remains visible and does not become a successful interruption.",zh:"回执区分已经停止与正在处理中断请求；失败会显示原因，不会冒充中断成功。"}),
+  t({en:"Acceptance only means the stop was requested. The drawer closes when its target ends. The conversation shows the actual outcome. Expand a cancelled turn for the original receipt.",zh:"接收请求时仍在等待停止。目标结束后抽屉自动关闭，对话中显示实际结果。展开已取消的轮次可查看原始回执。"}),
+ ]};
+ if(topic==="routing")return {title:t({en:"Model settings",zh:"模型设置"}),
+  purpose:t({en:"Choose the Provider, model and reasoning effort in one save.",zh:"一次保存 Provider、模型和思考档位。"}),steps:[
+  t({en:`Select the Provider with ${key("upDown")} and ${key("enter")}. Use ${key("leftRight")} on the model field, then ${key("enter")} to move to effort or save when no effort is available.`,zh:`用 ${key("upDown")} 和 ${key("enter")} 选择 Provider；用 ${key("leftRight")} 切模型，${key("enter")} 移到档位，无档位时直接保存。`}),
+  t({en:`On effort, ${key("enter")} saves. ${key("escape")} returns first to the Provider list, then closes the drawer.`,zh:`在档位上按 ${key("enter")} 保存。按 ${key("escape")} 先返回 Provider，再退出抽屉。`}),
  ]};
  const model=topic==="model",effort=topic==="effort";
  if(model||effort)return {title:t(model?{en:"Model selection",zh:"切换模型"}:{en:"Reasoning effort",zh:"思考强度"}),purpose:t(model?{en:"Choose a configured model of the current API.",zh:"切换当前 API 已配置的模型。"}:{en:"Adjust the current model's reasoning effort.",zh:"调整当前模型的思考强度。"}),steps:model?[
-  t({en:`Type to filter models, ${key("upDown")} selects and ${key("enter")} confirms. The current tag identifies the saved selection.`,zh:`输入文字筛选模型，${key("upDown")} 选择，${key("enter")} 确认。“当前”表示已保存的选择。`}),
+  t({en:`Use ${key("leftRight")} or click a bracket to choose a model, then ${key("enter")} to save.`,zh:`用 ${key("leftRight")} 或点击尖括号选择模型，${key("enter")} 保存。`}),
   t({en:"Only models saved under the active API appear here. Add or edit them in /config providers. Connection protocols are edited in the API configuration.",zh:"这里只显示当前 API 保存的模型；在 /config providers 中添加或编辑。连接协议在 API 配置里管理。"}),
   t({en:"Changing the model requires an idle task boundary. A busy refusal retains the previous selection and does not interrupt the running request.",zh:"切换模型需要任务处于空闲边界；忙碌时保留原选择，不中断运行中的请求。"}),
-  t({en:`${key("escape")} cancels without saving. /help opens this guide; closing it restores your filter and selection.`,zh:`${key("escape")} 取消且不保存；/help 打开本说明，关闭后恢复筛选与选择。`}),
+  t({en:`${key("escape")} cancels. /help opens this guide and preserves your selection.`,zh:`${key("escape")} 取消。/help 打开说明并保留当前候选。`}),
  ]:[
   t({en:`${key("leftRight")} adjusts the highlighted level; ${key("enter")} saves it and ${key("escape")} cancels.`,zh:`${key("leftRight")} 调整档位，${key("enter")} 保存，${key("escape")} 取消。`}),
   t({en:"The saved value takes precedence, followed by a declared service default. Otherwise Gitgo initially selects medium, high, or the first available level, in that order. Only a confirmed selection is saved.",zh:"已有设置优先，其次服务默认值；均缺失时依次初选 medium、high 或首个可用档位。只有确认后才保存。"}),
@@ -77,9 +100,10 @@ export function moduleHelpGuide(topic:HelpTopic,t:Translate){
  ]};
 }
 export function moduleHelpKeys(topic:HelpTopic,t:Translate){return [
- {keys:key(topic==="effort"||topic==="publish.history"?"leftRight":"upDown"),meaning:t({en:"Select / adjust",zh:"选择／调整"})},
+ {keys:key(topic==="model"||topic==="effort"||topic==="publish.history"?"leftRight":"upDown"),meaning:t({en:"Select / adjust",zh:"选择／调整"})},
  {keys:key("enter"),meaning:t({en:"Open, stage or confirm the focused action",zh:"打开、暂存或确认当前操作"})},
  ...(topic.startsWith("publish")||topic==="providers"||topic==="create"||topic==="export"?[{keys:key("formSave"),meaning:t({en:"Save the complete form",zh:"保存整张表单"})},{keys:key("leftRight"),meaning:t({en:"Change a header, graph node or enum value",zh:"切换页头、图节点或枚举值"})}]:[]),
+ ...(topic==="experience-pending"?[{keys:key("leftRight"),meaning:t({en:"Select the review action",zh:"选择审阅操作"})}]:[]),
  ...(topic==="providers"?[{keys:key("providerModelsRefresh"),meaning:t({en:"Refresh models and connection checks on a model row",zh:"在模型行刷新模型及连接检查"})},{keys:key("delete"),meaning:t({en:"Remove the focused model from the draft",zh:"从草稿移除当前模型"})}]:[]),
  {keys:key("escape"),meaning:t({en:"Cancel the current edit or return one level",zh:"取消当前修改或逐级返回"})},
  ];}

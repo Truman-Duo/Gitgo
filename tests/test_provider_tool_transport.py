@@ -51,7 +51,7 @@ def test_stream_unwraps_once_and_retains_exact_native_call_for_replay():
     assert wire['id']=='actual' and wire['function']['name']==CALL and wire['function']['arguments']==raw
     assert ui[0]['tool_name']=='edit_file' and all(e.get('tool_name')!=CALL for e in ui)
     assert trace[-1][0][0]['tool_name']=='edit_file'
-    assert trace[-1][0][0]['argument_preview']=={'path':'中文.py'}
+    assert trace[-1][0][0]['argument_preview']=={'version':1,'path':'中文.py'}
     assert 'new_string' not in trace[-1][0][0]['argument_preview']
 
 

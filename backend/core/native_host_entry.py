@@ -224,7 +224,7 @@ def _main(values: list[str]) -> int:
         return _run_daemon_role(role_argv)
     if name == TOOL_RUNNER_ROLE:
         from backend.core.tools.runner import main as tool_runner_main
-        tool_runner_main()
+        tool_runner_main(role_argv)
         return 0
     if name == PYTHON_ROLE:
         return _run_python_role(role_argv)

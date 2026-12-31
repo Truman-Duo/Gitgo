@@ -27,3 +27,27 @@ test('live transport retains immediate answer mode, advice and compact option de
  expect(decision.options[0]!.description).toBe('Preserves records');
  expect(JSON.parse(answerRound(decision,{},'Keep both').instruction!)).toEqual({answers:{policy:'Keep both'}});
 });
+
+test("live manual approval identifies its work unit and keeps the task approval reason", () => {
+  const manual_unit = {unit_id:"u", revision:4, scope_id:"s", tool_name:"configure_capability",
+    arguments:{capability:"web_search", mode:"disabled"}};
+  const raw = {decision_id:"d", process_id:"p", task_id:"t", kind:"manual_execution", manual_unit};
+  const read = (pending_decision:unknown) => pendingDecisionFromOutcome({metadata:{pending_decision}})!;
+  expect(read(raw).manual_unit).toEqual(manual_unit);
+  expect(read({...raw, manual_unit:{tool_name:"partial"}}).manual_unit).toBeUndefined();
+  const permission = read({...raw, kind:"permission", permission_request:{task_approval:"rule-2"}});
+  expect(permission.manual_unit).toBeUndefined();
+  expect(permission.permission_request?.task_approval).toBe("rule-2");
+});
+
+test("the live approval retains its exact Host deadline before the first poll", async () => {
+  const {unavailableApproval} = await import("../ui/decisionCopy.js");
+  const expires_at = "2026-12-29T13:34:24.380666+00:00";
+  const decision = pendingDecisionFromOutcome({metadata:{pending_decision:{
+    task_id:"task", process_id:"p", decision_id:"one", kind:"permission",
+    permission_request:{tool_name:"read_file", approval_scope:"exact_invocation", expires_at},
+  }}})!;
+  expect(decision.permission_request?.expires_at).toBe(expires_at);
+  expect(unavailableApproval(decision, Date.parse(expires_at)-1)).toBeUndefined();
+  expect(unavailableApproval(decision, Date.parse(expires_at))).toBe("expired");
+});

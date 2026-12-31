@@ -104,6 +104,11 @@ cp "$ROOT/cli/dashboard/dist/cli.js" "$ROOT/cli/dashboard/dist/trace.js" "$STAGE
 
 HOST_BUILD="$ROOT/build/terminal-host-linux-$ARCH"
 "$PYTHON_BIN" -B "$ROOT/scripts/build_sandbox_native.py"
+DEBUG_IMPORTS=()
+if [ -n "${GITGO_DEBUGPY_BUNDLE:-}" ]; then
+  # The verified adapter is data. Its stdlib imports are invisible to analysis.
+  DEBUG_IMPORTS=(--hidden-import pdb --hidden-import code --hidden-import sysconfig --hidden-import bdb --hidden-import xmlrpc.server)
+fi
 "$PYTHON_BIN" -B -m PyInstaller \
   --noconfirm --clean --onedir \
   --name gitgo-host \
@@ -111,6 +116,7 @@ HOST_BUILD="$ROOT/build/terminal-host-linux-$ARCH"
   --additional-hooks-dir "$ROOT/packaging/pyinstaller-hooks" \
   --hidden-import backend.core.tools.registrations \
   --hidden-import csv --hidden-import fractions --hidden-import statistics \
+  "${DEBUG_IMPORTS[@]}" \
   --add-data "$ROOT/backend/resources/keyboard:backend/resources/keyboard" \
   --add-data "$ROOT/backend/resources/prompts:backend/resources/prompts" \
   --distpath "$STAGE/internal" \
@@ -121,6 +127,11 @@ HOST_BUILD="$ROOT/build/terminal-host-linux-$ARCH"
 "$PYTHON_BIN" -B "$ROOT/scripts/stage_search_engine.py" \
   --binary "$RIPGREP_BIN" --notices "$RIPGREP_NOTICES" \
   --destination "$STAGE/internal/gitgo-host"
+
+if [ -n "${GITGO_DEBUGPY_BUNDLE:-}" ]; then
+  "$PYTHON_BIN" -B "$ROOT/scripts/stage_workbench_debug.py" \
+    --bundle "$GITGO_DEBUGPY_BUNDLE" --destination "$STAGE/internal/gitgo-host"
+fi
 
 if [ -n "${GITGO_CLOC_BUNDLE:-}" ]; then
   "$PYTHON_BIN" -B "$ROOT/scripts/stage_workbench_cloc.py" \

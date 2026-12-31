@@ -1706,7 +1706,7 @@ def test_linux_real_runner_descriptor_read_protocol(linux_box):
     _assert_descriptor_read_protocol(ProcessToolRunner(timeout=30), workspace)
 
 
-@pytest.mark.parametrize('handler', ['read_file', 'file_read'])
+@pytest.mark.parametrize('handler', ['read_file', 'file_read', 'inspect_native'])
 def test_packaged_host_descriptor_read_protocol(cross_platform_box, handler):
     import hashlib
     workspace, policy, _ = cross_platform_box
@@ -1722,7 +1722,11 @@ def test_packaged_host_descriptor_read_protocol(cross_platform_box, handler):
     os.link(target, workspace / 'alias.txt')
     # Separate positive control remains singly linked.
     positive = workspace / 'positive.txt'
-    positive.write_bytes(b'bound-read\nsecond\n')
+    if handler == 'inspect_native':
+        from tests.test_native_inventory import build_pe
+        positive.write_bytes(build_pe(['entry']))
+    else:
+        positive.write_bytes(b'bound-read\nsecond\n')
     commands = [{'path': 'positive.txt'}, {'path': 'alias.txt'},
         {'path': str(secret), '_allowed_roots': [str(secret)]}]
     source = (
@@ -1737,13 +1741,19 @@ def test_packaged_host_descriptor_read_protocol(cross_platform_box, handler):
                             capture_output=True, text=True, encoding='utf8', timeout=100)
     assert result.returncode == 0, result.stderr
     results = json.loads(result.stdout)
-    assert results[0]['success'] and results[0]['data']['content'].startswith('bound-read'), results
-    assert results[0]['data']['size'] == 18, results
-    if handler == 'read_file':
-        assert results[0]['data']['sha256'] == hashlib.sha256(positive.read_bytes()).hexdigest()
+    assert results[0]['success'], results
+    observed = results[0]['data']
+    if handler == 'inspect_native':
+        assert observed['inventory']['named_exports'] == [{'name': 'entry', 'ordinal': 1, 'file_offset': 0x2A0}]
+        assert observed['target']['sha256'] == hashlib.sha256(positive.read_bytes()).hexdigest()
+    else:
+        assert observed['content'].startswith('bound-read') and observed['size'] == 18, results
+        if handler == 'read_file':
+            assert observed['sha256'] == hashlib.sha256(positive.read_bytes()).hexdigest()
     for blocked in results[1:]:
         assert not blocked['success'] or (blocked['data'] or {}).get('error'), results
         assert 'content' not in (blocked['data'] or {}), results
+        assert 'inventory' not in (blocked['data'] or {}), results
         assert 'stable-read-host-private' not in json.dumps(blocked), results
 
 

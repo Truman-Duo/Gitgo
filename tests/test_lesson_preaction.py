@@ -202,3 +202,25 @@ def test_feedback_exposure_requires_matching_runtime_receipt_owner(tmp_path_fact
     p.session.append_tool_result(result.formatted,tool_name='write_file',tool_call_id='mismatch',data=result.data,receipt=receipt)
     observe_provider_input(p,[{'role':'tool','content':result.formatted}])
     assert not any(e.get('event')=='lesson_feedback_provider_input' for e in p.session.host_ledger)
+
+
+def test_prior_refusal_of_project_check_does_not_create_another_descriptor(tmp_path_factory):
+    from backend.core.knowledge.checker import request_change
+    from backend.core.loop.permission_broker import grant_from_decision
+
+    p, _, _ = setup(tmp_path_factory)
+    storage = get_storage(tmp_path_factory)
+    args = {"lesson_id": "advice", "action": "enable", "violation_literal": "bad",
+            "paths": ["cache.py"], "expected_version": content_version(storage.get_lesson_record("advice")[1])}
+    first = request_change(p, storage, tmp_path_factory, args)
+    assert grant_from_decision(p, p.pending_decision, "deny") is None
+    p.session.host_ledger.append({"event": "user_decision_received", "kind": "permission",
+        "task_id": p.active_task_id, "process_id": p.process_id, "decision_id": first["decision_id"],
+        "selected_action": "deny"})
+    p.pending_decision = None
+    mark = len(p.session.host_ledger)
+    retry = request_change(p, storage, tmp_path_factory, args)
+    assert retry["error"] == "TOOL_PERMISSION_DENIED"
+    assert retry["error_info"]["details"]["previous_decision_id"] == first["decision_id"]
+    assert len(p.session.host_ledger) == mark and not p.pending_decision
+    assert not p.approval_grants and not storage.get_lesson_record("advice")[1].get("check")

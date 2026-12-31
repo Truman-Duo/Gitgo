@@ -4,14 +4,15 @@ import {Box,Text} from "@anthropic/ink";
 import {useCopy} from "../../ui/PageFrame.js";
 import {useManagedInput} from "../../input/runtime.js";
 import {matchChord,chordLabel} from "../../input/bindings.js";
-import {applyCommandAction,resolveCommandKeys,isCommandMode} from "../../input/commandInput.js";
+import {isCommandMode} from "../../input/commandInput.js";
+import {useCommandChoices} from "../../hooks/useCommandChoices.js";
 import {resolveDialogSelectKey} from "../../input/overlays/dialogSelect.js";
 import {cycleChoiceIndex} from "../../input/choice.js";
 import {applyTextOp} from "../../hooks/useTextInput.js";
 import {useStagedForm} from "../../hooks/useStagedForm.js";
 import {useFeedback} from "../../hooks/useFeedback.js";
 import {usePanelSize} from "../../theme/index.js";
-import {FormFieldRow,fieldLabelWidth} from "../FormFieldRow.js";
+import {EnumValue,FormFieldRow,fieldLabelWidth} from "../FormFieldRow.js";
 import {SelectionText} from "../Selection.js";
 import {NavigableListRow} from "../NavigableListRow.js";
 import {SearchableChoiceScene} from "../SearchableChoiceScene.js";
@@ -141,34 +142,45 @@ export function ProviderEditor({client,project,cmdInput,onFooter,seed,local:requ
  };
  const openJson=()=>{cancel();setJsonSeed(configurationJson(form.values,profilesRef.current));cmdInput.setValue("");setScene("json");};
  const openModels=()=>{setChosen([]);setManualCandidates([]);cmdInput.setValue("");feedback.clear();setScene("add");};
+ const stepProtocol=(direction:-1|1)=>form.setChoice(protocols[cycleChoiceIndex(protocols.indexOf(draft.protocol),direction,protocols.length)]!);
+ const enterField=(field:string)=>{
+  if(form.editing||savingRef.current||cmdInput.value.startsWith("/"))return;
+  if(field==="preset"){setPresetOrigin("field");setScene("presets");}
+  else if(field==="add")openModels();
+  else if(field==="advanced")openJson();
+  else if(!field.startsWith("model:")){
+   if(["base_url","api_key","protocol"].includes(field))cancel(true);
+   feedback.clear();form.begin(fields.indexOf(field));
+  }
+ };
  const mergeModels=(ids:string[])=>{setProfiles(items=>{const seen=new Set(items.map(p=>p.model_id)),index=new Map([...manualCandidates,...catalog].map(p=>[p.model_id,p]));return [...items,...[...new Set(ids)].filter(id=>!seen.has(id)).map(id=>index.get(id) || defaultProfile(id,draft.protocol))];});setChosen([]);cmdInput.setValue("");feedback.clear();setScene(null);};
  useEffect(()=>{if(!scene&&returnField.current){const index=fields.indexOf(returnField.current);returnField.current=null;form.select(index<0?fields.length-1:index);}else if(form.fieldIdx>=fields.length)form.select(fields.length-1);},[scene,fields.length,form.fieldIdx]);
+ const choices=useCommandChoices(cmdInput,suggestions,suggestionIdx,setSuggestionIdx,command=>{
+  cmdInput.setValue("");
+  if(command==="/help"){if(moduleHelp)moduleHelp.open("providers");else setScene("help");}
+ },!scene&&!form.editing&&!saving);
  useEffect(()=>{
   if(scene)return;
   if(!form.editing&&!cmdInput.value.startsWith("/")||form.editing&&form.isChoice){onFooter({hidden:true});return()=>onFooter(null);}
-  onFooter({kind:form.editing?"normal":"command",secret:form.field==="api_key",cmdInput,suggestions:form.editing?[]:suggestions,suggestionIdx,cmdResult:"",statusText:""});return()=>onFooter(null);
+  onFooter({kind:form.editing?"normal":"command",secret:form.editing&&form.field==="api_key",cmdInput,suggestions:form.editing?[]:suggestions,
+   suggestionIdx:choices.index,onSuggestionSelect:setSuggestionIdx,onSuggestionActivate:choices.activate,cmdResult:"",statusText:""});return()=>onFooter(null);
  },[scene,form.editing,form.field,cmdInput,onFooter,t,suggestionIdx]);
  useManagedInput((input,key)=>{
   if(scene)return false;if(savingRef.current)return true;
   if((focused||form.field==="add")&&matchChord("providerModelsRefresh",input,key)){for(const p of focused?[focused]:profiles)connectionAttempts.current.delete(identity(draft,p));void request("models");return true;}
   if(matchChord("escape",input,key)){if(!form.editing&&cmdInput.value.startsWith("/"))cmdInput.setValue("");else if(form.editing)form.cancel();else leaveForm();return true;}
-  if(!form.editing&&isCommandMode(cmdInput.value,input)){const idx=Math.min(suggestionIdx,Math.max(0,suggestions.length-1));for(const action of resolveCommandKeys(cmdInput.value,suggestions.length,input,key,suggestions[idx]?.label || "","execute"))applyCommandAction(action,{cmdInput,suggestionLabels:suggestions.map(s=>s.label),suggestionIdx,setSuggestionIdx,runCommand:command=>{cmdInput.setValue("");if(command==="/help"){if(moduleHelp)moduleHelp.open("providers");else setScene("help");}}});return true;}
+  if(!form.editing&&isCommandMode(cmdInput.value,input)){choices.handle(input,key);return true;}
   if(matchChord("formSave",input,key)){void save();return true;}
   if(form.editing){
    if(matchChord("enter",input,key)){invalidateConnection(draft);form.confirm();feedback.clear();}
-   else if(form.isChoice){if(matchChord("left",input,key)||matchChord("right",input,key))form.setChoice(protocols[cycleChoiceIndex(protocols.indexOf(draft.protocol),matchChord("right",input,key)?1:-1,protocols.length)]!);}
+   else if(form.isChoice){if(matchChord("left",input,key)||matchChord("right",input,key))stepProtocol(matchChord("right",input,key)?1:-1);}
    else for(const action of resolveDialogSelectKey(input,key))if(action.type==="text")applyTextOp(action.op,cmdInput);
    return true;
   }
   if(matchChord("up",input,key)||matchChord("shiftTab",input,key))form.move(-1);
   else if(matchChord("down",input,key)||matchChord("tab",input,key))form.move(1);
   else if(focused&&matchChord("delete",input,key)){cancel();setProfiles(items=>items.filter(p=>p.model_id!==focused.model_id));}
-  else if(matchChord("enter",input,key)){
-   if(form.field==="preset"){setPresetOrigin("field");setScene("presets");}
-   else if(form.field==="add")openModels();
-   else if(form.field==="advanced")openJson();
-   else if(!focused){if(["base_url","api_key","protocol"].includes(form.field))cancel(true);feedback.clear();form.begin();}
-  }
+  else if(matchChord("enter",input,key))enterField(form.field);
   return true;
  },{bindingContext:"form",isActive:!scene,clipboard:form.editing?!form.isChoice&&!saving:true,inputTarget:form.editing?form.field:"commands"});
  if(scene==="help")return <HelpPanel scene="projects" topic="providers" onDismiss={()=>setScene(null)}/>;
@@ -186,16 +198,27 @@ export function ProviderEditor({client,project,cmdInput,onFooter,seed,local:requ
   mergeModels(ids);
  }} onCancel={()=>{if(pendingAction.current==="models")cancel();setChosen([]);cmdInput.setValue("");setScene(null);}}/>;
  const labels:Record<string,string>={preset:t({en:"Provider",zh:"模型服务商"}),name:t({en:"Name",zh:"名称"}),base_url:t({en:"API address",zh:"API 地址"}),api_key:t({en:"API Key",zh:"密钥"}),protocol:t({en:"Protocol",zh:"协议"})};
+ const protocolLabels:Record<string,string>={openai_chat:"OpenAI Chat Completions",openai_responses:"OpenAI Responses",anthropic_messages:"Anthropic Messages",auto:t({en:"Automatic",zh:"自动选择"})};
  const width=fieldLabelWidth(Object.values(labels),Math.max(1,Math.floor(w/3)));
+ const selectField=(id:string)=>!form.editing&&!saving&&!cmdInput.value.startsWith("/") ? ()=>form.select(fields.indexOf(id)) : undefined;
  return <Box flexDirection="column">
   <Text bold>{seed?t({en:"Edit API connection",zh:"编辑 API 连接"}):t({en:"Configure API connection",zh:"配置 API 连接"})}</Text>
-  {baseFields.map((field,index)=><FormFieldRow key={field} label={labels[field]!} labelWidth={width} selected={form.fieldIdx===index} editing={form.editing&&form.fieldIdx===index}><SelectionText wrap="truncate-end">{field==="api_key"?(draft.api_key?"•".repeat(Math.min(24,draft.api_key.length)):retained(draft)?t({en:"existing key retained",zh:"保留已有密钥"}):local?t({en:"not required",zh:"不需要"}):t({en:"required",zh:"待填写"})):field==="preset"?(presets.find(p=>p.id===draft.preset)?.name || draft.preset):draft[field] || "—"}</SelectionText></FormFieldRow>)}
+  {baseFields.map((field,index)=>{
+    const editing=form.editing&&form.fieldIdx===index;
+    return <FormFieldRow key={field} label={labels[field]!} labelWidth={width} selected={form.fieldIdx===index}
+      editing={editing} enumField={field==="protocol"} onSelect={selectField(field)} onActivate={()=>enterField(field)}>
+      {field==="protocol"?<EnumValue value={protocolLabels[draft.protocol] ?? draft.protocol} maxWidth={Math.max(3,w-width)} editing={editing} onStep={editing && !saving ? stepProtocol : undefined}/>
+        : <SelectionText wrap="truncate-end">{field==="api_key"?(draft.api_key?"•".repeat(Math.min(24,draft.api_key.length)):retained(draft)?t({en:"existing key retained",zh:"保留已有密钥"}):local?t({en:"not required",zh:"不需要"}):t({en:"required",zh:"待填写"})):field==="preset"?(presets.find(p=>p.id===draft.preset)?.name || draft.preset):draft[field] || "—"}</SelectionText>}
+    </FormFieldRow>;
+  })}
   <Text dimColor>{t({en:"Models",zh:"模型"})} ({profiles.length})</Text>
-  {profiles.map(p=><NavigableListRow key={p.model_id} selected={form.field==="model:"+p.model_id}><ConnectivityDot state={health[identity(draft,p)]?.state || "unknown"}/><SelectionText wrap="truncate-end">{p.model_id}</SelectionText></NavigableListRow>)}
+  {profiles.map(p=><NavigableListRow key={p.model_id} selected={form.field==="model:"+p.model_id} onSelect={selectField("model:"+p.model_id)}>
+    <ConnectivityDot state={health[identity(draft,p)]?.state || "unknown"}/><SelectionText wrap="truncate-end">{p.model_id}</SelectionText>
+  </NavigableListRow>)}
   {!profiles.length?<Text dimColor>{t({en:"No models added",zh:"尚未添加模型"})}</Text>:null}
   {!form.editing?<InlineNotice notice={modelNotice} wrap="wrap"/>:null}
-  <NavigableListRow selected={form.field==="add"}><SelectionText>{t({en:"Add models…",zh:"添加模型…"})}</SelectionText></NavigableListRow>
-  <NavigableListRow selected={form.field==="advanced"}><SelectionText>{t({en:"Advanced · configuration JSON",zh:"高级 · 配置 JSON"})}</SelectionText></NavigableListRow>
+  <NavigableListRow selected={form.field==="add"} onSelect={selectField("add")} onActivate={()=>enterField("add")}><SelectionText>{t({en:"Add models…",zh:"添加模型…"})}</SelectionText></NavigableListRow>
+  <NavigableListRow selected={form.field==="advanced"} onSelect={selectField("advanced")} onActivate={()=>enterField("advanced")}><SelectionText>{t({en:"Advanced · configuration JSON",zh:"高级 · 配置 JSON"})}</SelectionText></NavigableListRow>
   {focused&&health[identity(draft,focused)]?.reason?<Text dimColor>{t({en:"Last connection check failed",zh:"最近连接检查失败"})}: {health[identity(draft,focused)]?.reason}</Text>:null}
   <FeedbackMessage feedback={feedback.message}/>
   {saving?<Text dimColor>{t({en:"Saving…",zh:"正在保存…"})}</Text>:null}

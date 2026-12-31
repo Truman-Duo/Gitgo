@@ -1,0 +1,1 @@
+Before working in a listed scope, use read_file to consult the relevant current original and its required references. Apply the guidance under the existing instruction hierarchy. Listed versions identify the last indexed sources.

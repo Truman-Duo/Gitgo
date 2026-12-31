@@ -203,6 +203,8 @@ def test_sensitive_tool_requires_a_new_exact_grant_for_every_invocation(tmp_path
         "tool_name": "shell_script", "arguments": invocation,
     }, {"shell_script": tool}, str(root))
     assert [option["action"] for option in request["options"]] == ["allow_once", "deny"]
+    assert request["display_context"]["approval_reason"] == "tool_contract"
+    assert "tool contract requires approval" in request["why_user_must_decide"]
     assert "printf approved" in request["permission_request"]["arguments_preview"]
     grant = grant_from_decision(process, process.pending_decision, "allow_once")
     assert grant and grant["scope"] == "once"
@@ -463,4 +465,76 @@ def test_tool_permission_denied_has_a_canonical_recoverable_payload():
     )
     assert denied["error"] == "TOOL_PERMISSION_DENIED"
     assert denied["error_info"]["catalog_id"] == "GITGO-E3205"
+    assert "Do not ask again" in denied["message"]
+    assert "independent permitted work" in denied["message"]
     assert denied["error_info"]["retryable"] is False
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+def test_web_search_setting_names_its_real_scope_even_for_an_explicit_request(tmp_path_factory, automatic):
+    from backend.core.loop.executor import _build_internal_tools
+    from backend.core.loop.permission_broker import automatic_permission_request, pending_for_display
+
+    process = _process(tmp_path_factory)
+    tool = _build_internal_tools(process)["configure_capability"]
+    arguments = {"capability": "web_search", "mode": "disabled"}
+    if automatic:
+        automatic_permission_request(process, tool, arguments, str(tmp_path_factory))
+    else:
+        create_permission_request(process, {
+            "tool_name": tool.name, "purpose": "Check search", "arguments": arguments,
+            "resource": "capability://a-single-document",
+        }, {tool.name: tool}, str(tmp_path_factory))
+    card = process.pending_decision
+    assert card["display_context"]["approval_reason"] == "tool_contract"
+    assert card["display_context"]["setting_mode"] == "disabled"
+    assert card["permission_request"]["resource"] == "capability://config/provider-capabilities"
+    assert card["permission_request"]["approval_scope"] == "exact_invocation"
+    assert [option["action"] for option in card["options"]] == ["allow_once", "deny"]
+    assert pending_for_display(card) == card  # No daemon-local file handle required.
+    if automatic:
+        assert "all projects" in card["permission_request"]["purpose"]
+    else:
+        assert card["permission_request"]["purpose"] == "Check search"
+    assert not process.approval_grants
+
+@pytest.mark.parametrize("mounted", [False, True])
+@pytest.mark.parametrize("sensitive", [False, True])
+def test_approval_recovery_follows_the_mounted_surface_without_changing_the_denial(
+    tmp_path_factory, mounted, sensitive,
+):
+    import json
+    from backend.core.loop.execution_context import ToolBindings
+
+    root = tmp_path_factory / "narrow"
+    root.mkdir()
+    path = tmp_path_factory / "other.txt"
+    path.write_text("unread")
+    process = _process(root)
+    invoked = []
+    tool = replace(_read_tool(root), execute=lambda args: invoked.append(args) or {})
+    if sensitive:
+        tool = replace(tool, approval=ApprovalMode.ASK, approval_per_invocation=True)
+    permission = replace(tool, name="request_permission")
+    tools = {tool.name: tool}
+    if mounted:
+        tools[permission.name] = permission
+    # The dependency catalog includes the request tool in both cases.
+    ctx = ExecutionContext(process, process.session, str(root),
+        tool_bindings=ToolBindings(tools, {**tools, permission.name: permission}))
+    result = ToolPipeline().execute(
+        {"name": tool.name, "args": {"path": str(path)}}, tool, ctx, "test-scope")
+    code = "SENSITIVE_TOOL_APPROVAL_REQUIRED" if sensitive else "RESOURCE_SCOPE_APPROVAL_REQUIRED"
+    assert result.is_error and result.receipt["error_code"] == code
+    info = json.loads(result.formatted)["error_info"]
+    assert result.diagnostics["error_info"] == info
+    assert info["occurrence_id"] == result.receipt["error_occurrence_id"]
+    assert info["details"]["tool_name"] == tool.name
+    action, = info["next_actions"]
+    if mounted:
+        assert action["action"] == "request_permission"
+        assert action["tool_name"] == tool.name
+    else:
+        assert action["action"] == "use_authorized_scope"
+        assert "cannot initiate" in action["effect"]
+    assert not invoked and not process.pending_decision and not process.approval_grants

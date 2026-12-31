@@ -9,7 +9,7 @@ import {App} from "./App.js";
 import {InputProvider} from "../input/runtime.js";
 
 const wait=()=>new Promise(resolve=>setTimeout(resolve,100));
-for(const managed of [false,true])test(`complete App /update can navigate or browse the actual ${managed?"managed":"source-only"} status`,async()=>{
+for(const managed of [false,true])test(`complete App /version can navigate or browse the actual ${managed?"managed":"source-only"} status`,async()=>{
  const previous=chalk.level;chalk.level=3;
  const stdin:any=new PassThrough();Object.assign(stdin,{isTTY:true,setRawMode(){},ref(){},unref(){}});
  const stdout:any=new PassThrough();Object.assign(stdout,{isTTY:true,columns:44,rows:10});stdout.on("data",()=>{});
@@ -32,8 +32,8 @@ for(const managed of [false,true])test(`complete App /update can navigate or bro
  const text=()=>{const screen=ink.frontFrame.screen;return Array.from({length:screen.height},(_,y)=>Array.from({length:screen.width},(_,x)=>cellAt(screen,x,y)?.char||"").join("")).join("\n");};
  const scroll=(node:any):any=>node.scrollViewportHeight!==undefined?node:node.childNodes?.map(scroll).find(Boolean);
  try{
-  ink.setAltScreenActive(true);ink.onRender();await wait();await send("/");await send("update");await send("\r");
-  expect(text()).toContain("软件更新");const node=scroll(ink.rootNode);expect(node).toBeDefined();
+  ink.setAltScreenActive(true);ink.onRender();await wait();await send("/");await send("version");await send("\r");
+  expect(text()).toContain("版本与更新");const node=scroll(ink.rootNode);expect(node).toBeDefined();
   if(managed){
     await send("\x1b[B".repeat(3));await send("\r");await send("\x1b[C");
     expect(text()).toContain("开启"); // Draft changed, with no write before confirmation.

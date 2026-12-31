@@ -4,9 +4,9 @@ import {useCopy} from "../ui/PageFrame.js";
 import React, { memo } from "react";
 import { Box, Text } from "@anthropic/ink";
 import type { Color } from "@anthropic/ink";
-import { colors } from "../theme/index.js";
+import { colors, truncate } from "../theme/index.js";
 
-type Props = { lessons: any; width: number };
+type Props = { lessons: any; width: number; legacy?: boolean };
 
 const SEV_LABEL: Record<string, string> = {
   critical: "C", high: "H", medium: "M", low: "L",
@@ -24,18 +24,20 @@ function freshness(lesson: any,t:Parameters<typeof label>[1]): string {
   return state === "current" ? "" : " · "+label(state,t);
 }
 
-export const LessonsTab = memo(function LessonsTab({ lessons, width }: Props) {
+export const LessonsTab = memo(function LessonsTab({ lessons, width, legacy }: Props) {
   const t=useCopy();
   if (!lessons) return <Text dimColor>{t({en:"Loading...",zh:"正在读取…"})}</Text>;
 
   const pending = lessons?.pending || [];
   const abstract = lessons?.abstract || [];
   const instances = lessons?.instances || [];
+  const noSummary = t({en:"No description recorded",zh:"未记录说明"});
   const hasAny = pending.length > 0 || abstract.length > 0 || instances.length > 0;
-  if (!hasAny) return <Text dimColor>{t({en:"No lessons recorded",zh:"尚无经验记录"})}</Text>;
+  if (!hasAny) return legacy ? null : <Text dimColor>{t({en:"No legacy lessons recorded.",zh:"尚无旧经验记录。"})}</Text>;
 
   return (
     <Box flexDirection="column">
+      {legacy && <Text bold>{t({en:"Legacy lessons",zh:"旧经验"})}</Text>}
       {/* Pending */}
       {pending.length > 0 ? (
         <Box flexDirection="column">
@@ -44,11 +46,11 @@ export const LessonsTab = memo(function LessonsTab({ lessons, width }: Props) {
             const sev = l.severity || "medium";
             const letter = SEV_LABEL[sev] || "M";
             const color = SEV_COLOR[sev] || colors.named.gray;
-            const trigger = l.trigger || l.description || "?";
+            const trigger = l.trigger || l.description || l.rule || noSummary;
             return (
               <Box key={i} flexDirection="row">
                 <Text color={color}>[{letter}]</Text>
-                <Text dimColor> {trigger.slice(0, width - 10)}{freshness(l,t)}</Text>
+                <Text dimColor> {truncate(trigger, Math.max(1,width-10))}{freshness(l,t)}</Text>
               </Box>
             );
           })}
@@ -60,14 +62,14 @@ export const LessonsTab = memo(function LessonsTab({ lessons, width }: Props) {
         <Box flexDirection="column">
           <Text bold>{t({en:"Abstract",zh:"抽象规则"})} ({abstract.length})</Text>
           {abstract.slice(0, 10).map((a: any, i: number) => {
-            const rule = a.rule || a.id || "?";
+            const rule = a.rule || a.trigger || a.description || noSummary;
             const sev = a.severity || "medium";
             const letter = SEV_LABEL[sev] || "M";
             const color = SEV_COLOR[sev] || colors.named.gray;
             return (
               <Box key={i} flexDirection="row">
                 <Text color={color}>[{letter}]</Text>
-                <Text dimColor> {rule.slice(0, width - 10)}{freshness(a,t)}</Text>
+                <Text dimColor> {truncate(rule, Math.max(1,width-10))}{freshness(a,t)}</Text>
               </Box>
             );
           })}
@@ -79,9 +81,8 @@ export const LessonsTab = memo(function LessonsTab({ lessons, width }: Props) {
         <Box flexDirection="column">
           <Text bold>{t({en:"Instances",zh:"应用实例"})} ({instances.length})</Text>
           {instances.slice(0, 10).map((ins: any, i: number) => {
-            const loc = ins.file
-              ? `${ins.file}${ins.line ? `:${ins.line}` : ""}`
-              : "?";
+            const loc = ins.file ? ins.file + (ins.line ? ":" + ins.line : "") : ins.trigger;
+            const summary = [loc, ins.rule || ins.description].filter(Boolean).join(" · ") || noSummary;
             const date = ins.applied_at || ins.verified_at || "";
             const dateStr = date ? date.slice(0, 10) : "";
             const sev = ins.severity || "medium";
@@ -90,7 +91,7 @@ export const LessonsTab = memo(function LessonsTab({ lessons, width }: Props) {
             return (
               <Box key={i} flexDirection="row">
                 <Text color={color}>[{letter}]</Text>
-                <Text dimColor> {loc.slice(0, width - 20)}</Text>
+                <Text dimColor> {truncate(summary, Math.max(1,width-(dateStr?20:7)))}</Text>
                 {dateStr ? <Text dimColor> {"—"} {dateStr}</Text> : null}
                 <Text dimColor>{freshness(ins,t)}</Text>
               </Box>

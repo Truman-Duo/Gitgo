@@ -1,5 +1,9 @@
 # Gitgo 版本
 
+## Alpha 3.3
+
+产品、Dashboard 与 Native Host 版本为 `1.0.0-alpha.3.3`，Windows 文件版本为 `1.0.0.9`。本次预览加入项目经验审阅、授权共享与检索，更新终端看板、Markdown 和公式显示，改进发布协作、沙箱工具授权及调试支持。请先阅读[安装说明](INSTALL.md)和[本版发布说明](https://github.com/Truman-Duo/Gitgo/releases/tag/v1.0.0-alpha.3.3)。
+
 ## Alpha 3.2.1
 
 产品、Dashboard 与 Native Host 版本为 `1.0.0-alpha.3.2.1`，Windows 文件版本为 `1.0.0.8`。这个预览版本更新了 Windows 安装向导的协议和配置选项，并统一三平台的卸载默认值。下载安装包和校验文件见 [GitHub Releases](https://github.com/Truman-Duo/Gitgo/releases)，现有程序如何切换和保留配置见 [安装与卸载](INSTALL.md)。

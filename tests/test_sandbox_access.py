@@ -456,3 +456,40 @@ def test_metadata_scope_cannot_name_an_unrelated_directory(access_tree):
     with pytest.raises(Exception,match='immediate execution parent'):
         WorkspaceAccess(w,[r],p/'invalid.json',metadata_roots=[r])
     assert not list(p.iterdir())
+
+
+def test_document_writer_leaves_other_formats_untouched(access_tree, monkeypatch):
+    from backend.core import sandbox_access
+    from backend.core.windows_acl_plan import _entries, _profile_sid
+
+    workspace, runtime, private = access_tree
+    (runtime / "python.exe").touch()
+    for name in ("backend", "docx", "reportlab"):
+        module = runtime / name
+        module.mkdir()
+        (module / "__init__.py").write_text("pass")
+    monkeypatch.setattr(sandbox_access, "native_runtime_access", lambda: ([runtime], []))
+    roots, shallow = sandbox_access.native_document_runtime_access(".docx")
+    other = runtime / "reportlab"
+
+    def snapshot(root):
+        with AccessTree([root], writable=False) as tree:
+            return tree.snapshot()
+
+    before = snapshot(other)
+    access = WorkspaceAccess(workspace, roots, private / "doc.json",
+                             shallow_runtimes=shallow, reuse_runtime_pins=True)
+    try:
+        access.prepare()
+        sid = _profile_sid(access.payload["principal"])
+        with AccessTree([runtime], writable=False, shallow=[runtime]) as tree:
+            root = tree.record_descriptor(tree.snapshot()[0])
+            grants = [entry for entry in _entries(root.dacl) if sid in entry]
+            assert len(grants) == 1 and grants[0][1] == 0
+        assert all(access.payload["principal"] in row["sddl"] for row in snapshot(runtime / "docx"))
+        assert snapshot(other) == before
+    finally:
+        access.close()
+    assert access.timings["reused_runtime_pins"] > 0
+    assert snapshot(other) == before
+    assert all(access.payload["principal"] not in row["sddl"] for row in snapshot(runtime))

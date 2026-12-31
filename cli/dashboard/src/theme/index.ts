@@ -4,11 +4,10 @@ export { colors, toolColor, toolIcon } from "./tokens.js";
 export {
   diffAvail,
   diffLineNo,
-  diffCell,
   unifiedColWidth,
   splitColWidth,
   canUseSplitDiff,
-  DIFF_FRAME_OVERHEAD,
+  DIFF_PADDING_X,
 } from "./diffLayout.js";
 export { useSelectionStyle } from "./useSelectionStyle.js";
 export { useInputStyle } from "./useInputStyle.js";

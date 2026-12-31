@@ -20,6 +20,29 @@ def key(row):
     return digest({field: value[field] for field in ("prefix", "number", "created_at")})
 
 
+def trial_rows(session, *, compatibility=False):
+    time_field = "date" if compatibility else "timestamp"
+    return [{"index": i, "hash": row.hash, "message": row.message, "author": row.author,
+             time_field: row.timestamp, "triage": row.triage.value,
+             "revision": selection_revision(session, i, trial=True)}
+            for i, row in enumerate(session.incoming_changes)]
+
+
+def selection_revision(session, index, *, trial=False):
+    """Bind the displayed position to the project, operation targets and exact row."""
+    rows = session.incoming_changes if trial else session.formal_commits
+    if type(index) is not int or not 0 <= index < len(rows):
+        return None
+    row = rows[index]
+    if trial:
+        from backend.core.sync_session.triage import node_identity, trial_source
+        basis = ["trial", trial_source(session.project.trial),
+                 node_identity(session.project.release), row.hash, row.triage.value]
+    else:
+        basis = ["formal", session._governance_state_ref, record(row)]
+    return digest([identity(session.workspace_path), index, basis])
+
+
 @contextmanager
 def writer(workspace):
     name = identity(workspace)

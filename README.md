@@ -8,7 +8,7 @@
 <p align="center">Gitgo brings task orchestration, version and asset management, project memory, and a data workbench into one terminal environment. Give instructions in natural language, review changes and verification results, and resume work from the same project.</p>
 
 <p align="center">
-  <a href="https://github.com/Truman-Duo/Gitgo/releases/tag/v1.0.0-alpha.3.2.1"><img src="./assets/brand/readme/preview.png" height="22" alt="Alpha 3.2.1 preview"></a>
+  <a href="https://github.com/Truman-Duo/Gitgo/releases/tag/v1.0.0-alpha.3.3"><img src="./assets/brand/readme/preview.svg" height="22" alt="Alpha 3.3 preview"></a>
   <a href="./LICENSE.md"><img src="./assets/brand/readme/license.png" height="22" alt="Apache-2.0 license"></a>
   <br>
   <a href="#quick-start"><img src="./assets/brand/readme/windows.png" height="22" alt="Windows x64"></a>
@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Truman-Duo/Gitgo/releases/tag/v1.0.0-alpha.3.2.1">Download</a> ·
+  <a href="https://github.com/Truman-Duo/Gitgo/releases/tag/v1.0.0-alpha.3.3">Download</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#current-capability-limits">Capability limits</a> ·
   <a href="./docs/README.md">Documentation (中文)</a> ·
@@ -75,7 +75,7 @@ block-beta
 
 ## Current capability limits
 
-This applies to the [Alpha 3.2.1 public preview](https://github.com/Truman-Duo/Gitgo/releases/tag/v1.0.0-alpha.3.2.1).
+This applies to the [Alpha 3.3 public preview](https://github.com/Truman-Duo/Gitgo/releases/tag/v1.0.0-alpha.3.3).
 
 | Area | Current scope |
 | --- | --- |
@@ -86,7 +86,7 @@ This applies to the [Alpha 3.2.1 public preview](https://github.com/Truman-Duo/G
 
 ## Quick start
 
-1. Download the package for your platform from the [Alpha 3.2.1 release](https://github.com/Truman-Duo/Gitgo/releases/tag/v1.0.0-alpha.3.2.1). Preview packages are available for Windows x64, macOS 26 ARM64, and Linux x86_64 / ARM64. [Installation (中文)](./docs/INSTALL.md)
+1. Download the package for your platform from the [Alpha 3.3 release](https://github.com/Truman-Duo/Gitgo/releases/tag/v1.0.0-alpha.3.3). Preview packages are available for Windows x64, macOS 26 ARM64, and Linux x86_64 / ARM64. [Installation (中文)](./docs/INSTALL.md)
 2. Launch Gitgo and configure a model provider and model in `/config`. [Configuration (中文)](./docs/CONFIGURATION.md)
 3. Open a project folder and try, “Check the results of this round of work, write a handoff note, and list anything that still needs verifying.”
 
@@ -98,7 +98,7 @@ On Windows, follow the [development setup (中文)](./CONTRIBUTING.md#开发入�
 .\run_dashboard_native.bat
 ```
 
-After launch, configure your model provider and model in `/config`.
+After launch, configure your model provider and model in `/config`. Choose your terminal, editor and search service in `/prefs work`. Use `/version` on the project list to see version and update options.
 
 ## Documentation and validation
 

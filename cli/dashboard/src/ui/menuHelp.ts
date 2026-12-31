@@ -89,8 +89,8 @@ const guides={
     },
     "steps": [
       {
-        "en": "Request inputs lists model requests from the loaded turn. Enter opens the selected immutable record and its saved rules, memory, Lesson and parameter sources. Missing versions remain unknown; the current configuration never substitutes for historical input.",
-        "zh": "请求输入列出已载入轮次的模型请求。Enter 打开所选固定记录及保存的规则、记忆、Lesson 和参数来源。缺失版本仍显示未知，不用当前配置替代历史输入。",
+        "en": "Request inputs lists recorded model requests for the selected task. Enter opens the saved input, rules, experience and parameters. Missing versions stay unknown.",
+        "zh": "请求输入列出所选任务已载入的模型请求。Enter 打开当时保存的输入、规则、经验和参数来源。缺失的版本显示为未知。",
         "keys": true
       },
       {
@@ -99,20 +99,20 @@ const guides={
         "keys": true
       },
       {
-        "en": "←/→ turn · ↑/↓ or PgUp/PgDn scroll · Tab actions · Esc back",
-        "zh": "←/→ 轮次 · ↑/↓ 或 PgUp/PgDn 滚动 · Tab 操作 · Esc 返回",
+        "en": "←/→ task · ↑/↓ or PgUp/PgDn scroll · Tab actions · Esc back",
+        "zh": "←/→ 任务 · ↑/↓ 或 PgUp/PgDn 滚动 · Tab 操作 · Esc 返回",
         "keys": true
       }
     ]
   },
   "update": {
     "title": {
-      "en": "Software update",
-      "zh": "软件更新"
+      "en": "Version & updates",
+      "zh": "版本与更新"
     },
     "purpose": {
-      "en": "Inspect installation capability and review download, update or rollback actions.",
-      "zh": "查看安装能力，核对下载、更新或回退操作。"
+      "en": "Check your current version and available update or rollback options.",
+      "zh": "查看当前版本和此安装可用的更新、回退操作。"
     },
     "steps": [
       {
@@ -122,45 +122,33 @@ const guides={
       }
     ]
   },
+  "preferences": {
+    title: {en:"Preferences",zh:"使用偏好"},
+    purpose: {en:"These defaults apply across projects in this profile.",zh:"偏好适用于当前配置下的所有项目。"},
+    steps: [
+      {en:"Enter edits or saves a field. Esc cancels the edit or returns to the tabs.", zh:"Enter 编辑或保存单项，Esc 取消编辑或退回页头。", keys:true},
+      {en:"Work preferences lists terminal, editor, web search, engine and endpoint together. Press R to rescan installed tools. Terminal changes apply on next launch.",zh:"工作偏好里直接选择终端、编辑器、网页搜索和搜索引擎，按需填写端点。按 R 重新检测终端和编辑器。默认终端在下次启动时生效。", keys:true},
+      {en:"/config manages connections. /model selects the active model.", zh:"/config 管理接入，/model 选择当前使用的模型。"},
+    ],
+  },
   "config": {
     "title": {
-      "en": "General configuration",
-      "zh": "通用配置"
+      "en": "Connections",
+      "zh": "接入配置"
     },
     "purpose": {
-      "en": "Select a setting, edit it and confirm the change.",
-      "zh": "选择设置，进入编辑并确认修改。"
+      "en": "Manage model providers and automatic failover. Use /prefs work for terminal, editor and search settings.",
+      "zh": "管理模型服务商和自动备用切换。终端、编辑器和搜索设置在 /prefs work 中。"
     },
     "steps": [
       {
-        "en": "Enter save · Esc cancel",
-        "zh": "Enter 保存 · Esc 取消",
+        "en": "Press Enter or double-click the tab. Select a field and press Enter to edit. Use ←/→ to switch, Enter to save and Esc to cancel.",
+        "zh": "按 Enter 或双击页签进入。选中字段按 Enter 修改，左右键切换，Enter 保存，Esc 取消。",
         "keys": true
       },
       {
-        "en": "←/→ choose · Enter save · Esc cancel",
-        "zh": "←/→ 选择 · Enter 保存 · Esc 取消",
-        "keys": true
-      },
-      {
-        "en": "↑↓ select · Enter change · Esc tabs",
-        "zh": "↑↓ 选择 · Enter 修改 · Esc 页签",
-        "keys": true
-      },
-      {
-        "en": "←/→ tabs · Enter open · Esc back",
-        "zh": "←/→ 页签 · Enter 打开 · Esc 返回",
-        "keys": true
-      },
-      {
-        "en": "First launch · choose a terminal and press Enter. ",
-        "zh": "首次启动：选择终端并按 Enter。 ",
-        "keys": true
-      },
-      {
-        "en": "Changes apply on the next launch. ",
-        "zh": "更改在下次启动时生效。 ",
-        "keys": true
+        "en": "In Providers, type / to see commands. Use /new to add a connection or /edit on an existing API.",
+        "zh": "在服务商列表输入 / 查看命令。用 /new 新增连接，选中 API 后用 /edit 修改。"
       }
     ]
   },
@@ -197,8 +185,8 @@ const guides={
       "zh": "运行信息"
     },
     "purpose": {
-      "en": "Choose a runtime section; only Enter transfers focus into its content.",
-      "zh": "选择运行信息页签；只有 Enter 将焦点移入内容。"
+      "en": "Select a section, then press Enter or double-click to enter.",
+      "zh": "单击选中运行信息页签，双击或按 Enter 进入内容。"
     },
     "steps": [
       {
@@ -207,6 +195,11 @@ const guides={
         "keys": true
       }
     ]
+  },
+  "contract": {
+    "title": {"en":"Project contract","zh":"项目契约"},
+    "purpose": {"en":"Read this project’s contract. For legacy lessons, open Experience → Legacy lessons. Project history is in Governance → Recent events.","zh":"查看当前项目契约。旧资料在「经验 → 旧经验」，项目历史在「治理 → 近期事件」。"},
+    "steps":[{"en":"↑/↓ or PgUp/PgDn scroll. Esc returns to the header, then to the previous screen.","zh":"↑/↓ 或 PgUp/PgDn 滚动，Esc 退回页头，再按一次返回来源页面。","keys":true}]
   },
   "context": {
     "title": {
@@ -231,8 +224,8 @@ const guides={
       "zh": "治理信息"
     },
     "purpose": {
-      "en": "Inspect Quality, Patterns, Feed and Releases observations.",
-      "zh": "查看质量、模式、事件流及版本观察。"
+      "en": "Inspect quality, patterns and pushes. Feed shows governance activity. Recent events includes project history and recent tool calls.",
+      "zh": "查看质量、模式和推送记录。「动态」显示治理活动，「近期事件」显示项目历史与最近的工具调用。"
     },
     "steps": [
       {
@@ -337,30 +330,24 @@ const guides={
         "en": "Tab list/actions · ←/→ action · ↑/↓ select · Enter open · Esc back",
         "zh": "Tab 列表/操作 · ←/→ 操作 · ↑/↓ 选择 · Enter 打开 · Esc 返回",
         "keys": true
+      },
+      {
+        "en": "Pending shows project saves and sharing candidates when available. Up/down selects an item and Enter opens its summary. Esc returns to the list.",
+        "zh": "待处理可查看待存入项目和待共享的候选。上下选择，Enter 查看摘要，Esc 返回列表。",
+        "keys": true
       }
     ]
   },
   "trial": {
-    "title": {
-      "en": "Trial contributions",
-      "zh": "待接手贡献"
-    },
-    "purpose": {
-      "en": "Inspect incoming contributions and explicitly select their handling action.",
-      "zh": "查看待接手贡献并明确选择处理动作。"
-    },
-    "steps": []
+    "title":{"en":"Legacy incoming changes","zh":"旧版试验传入变更"},
+    "purpose":{"en":"Check the incoming change before selecting its destination.","zh":"核对传入变更和目标位置。"},
+    "steps":[{"en":"Press Enter to review a change. Choose an action and confirm it separately. Esc returns.","zh":"Enter 查看变更，选择处理动作后再单独确认。Esc 返回。","keys":true}]
   },
   "formal": {
-    "title": {
-      "en": "Formal commits",
-      "zh": "正式提交"
-    },
-    "purpose": {
-      "en": "Inspect formal commits and review deletion or dissolution effects.",
-      "zh": "查看正式提交并核对删除或解散的效果。"
-    },
-    "steps": []
+    "title":{"en":"Legacy formal records","zh":"旧版正式记录"},
+    "purpose":{"en":"This list belongs to legacy sync. Check local formal Git in /publish.","zh":"这里是旧版同步记录。本地正式 Git 请在 /publish 查看。"},
+    "steps":[{"en":"Enter opens a record. Deleting or dissolving it requires confirmation.","zh":"Enter 查看记录。删除或拆解前需确认。","keys":true},
+      {"en":"To edit a message, return to chat and enter /runtime formal edit <index> <message>. Use the number after #.","zh":"修改说明时请返回对话，输入 /runtime formal edit <序号> <说明>。序号取 # 后的数字。"}]
   },
   "btw": {
     "title": {
@@ -368,8 +355,8 @@ const guides={
       "zh": "BTW"
     },
     "purpose": {
-      "en": "Side discussions are read-only by default; adopting work requires an explicit target and action.",
-      "zh": "侧讨论默认只读；纳入工作需要明确目标与动作。"
+      "en": "A side discussion starts read-only. After a recorded reply, select a running task from that discussion and confirm before applying it. Without an eligible task you can still keep a note.",
+      "zh": "侧讨论默认只读。获得已记录的答复后，可选中本次讨论涉及的进行中任务，确认后再追加。没有可追加的任务时，仍可保留笔记。"
     },
     "steps": [
       {

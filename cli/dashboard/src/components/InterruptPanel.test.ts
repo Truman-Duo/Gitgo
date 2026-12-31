@@ -21,3 +21,14 @@ test("interrupt falls back from stale request correlation to the durable process
     { operation: "runtime.stop", args: { project: "project-1", process_id: "process-1" } },
   ]);
 });
+
+test("a rejected process stop is not submitted twice, and a refused cancellation is not bypassed", async () => {
+  const calls: string[] = [];
+  const client = {callTool: async (op: string) => {
+    calls.push(op);
+    return {requested:false, reason:"unavailable"};
+  }} as any;
+  await requestInterruption(client, "project", "p");
+  await requestInterruption(client, "project", "p", "r");
+  expect(calls).toEqual(["runtime.stop", "host.cancel"]);
+});

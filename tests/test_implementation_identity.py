@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import hashlib
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,28 @@ def source_tree(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(identity, "__file__", str(current))
     monkeypatch.delattr(identity.sys, "frozen", raising=False)
     return package
+
+
+def test_source_identity_retains_v2_names_and_order(source_tree, monkeypatch):
+    from backend.core import native_diff, native_sandbox
+    monkeypatch.setattr(native_sandbox, "implementation_identity", lambda: {})
+    monkeypatch.setattr(native_diff, "implementation_identity", lambda: {})
+    files = [source_tree / "core" / "implementation_identity.py"]
+    for name in ("a.py", "a/子目录/B.py", "a/child.py", "Z.py", "core/v2/main.py"):
+        path = source_tree / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(name.encode())
+        files.append(path)
+    ignored = source_tree / "a" / "__pycache__"
+    ignored.mkdir()
+    (ignored / "extra.py").write_bytes(b"ignored")
+    expected = hashlib.sha256(b"gitgo.runtime-implementation.v2\0")
+    for path in sorted(files):
+        expected.update(path.relative_to(source_tree).as_posix().encode())
+        expected.update(hashlib.sha256(path.read_bytes()).hexdigest().encode())
+    if identity.sys.platform in {"win32", "linux", "darwin"}:
+        expected.update(b"{}{}")
+    assert identity.runtime_implementation_digest() == expected.hexdigest()
 
 
 def test_new_component_source_is_covered_without_a_handwritten_import_list(source_tree):

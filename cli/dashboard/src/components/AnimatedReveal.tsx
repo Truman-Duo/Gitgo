@@ -4,28 +4,29 @@ import { colors } from "../theme/index.js";
 import { animateNumber } from "../theme/motion.js";
 import {useContentViewport} from '../ui/ContentViewport.js';
 
-/** Animate explicit toggles. Open lazy/virtual content grows naturally, without
- * restarting a clipping animation on every newly measured body page. */
-export function AnimatedReveal({
-  expanded,
-  children,
-}: {
-  expanded: boolean;
-  children: React.ReactNode;
-}) {
-  const viewport=useContentViewport();
+type RevealProps = {expanded: boolean} & (
+  | {preview?: undefined; children: React.ReactNode}
+  | {preview: {rows: number; viewportRows: number}; children: (showFull: boolean) => React.ReactNode}
+);
+
+/** Animate explicit toggles. Open lazy/virtual content grows naturally. */
+export function AnimatedReveal(props: RevealProps) {
+  const viewport = useContentViewport();
   // Virtual readers restore semantic anchors when geometry changes. Height
-  // animation would repeatedly move the hit target and remeasure the virtual
-  // tree for one click. Commit reader geometry once; other scenes keep motion.
-  return viewport?<Box flexDirection='column' flexShrink={0}>{expanded?children:null}</Box>
-    :<MotionReveal expanded={expanded}>{children}</MotionReveal>;
+  // motion inside these readers is limited to the viewport-sized preview.
+  if (viewport && !props.preview) {
+    return <Box flexDirection="column" flexShrink={0}>{props.expanded ? props.children : null}</Box>;
+  }
+  return <MotionReveal {...props}/>;
 }
-function MotionReveal({expanded,children}:{expanded:boolean;children:React.ReactNode}){
+function MotionReveal(props: RevealProps) {
+  const {expanded, preview} = props;
   const inner = useRef<DOMElement>(null);
   const measured = useRef(0);
-  const initial = useRef(true);
-  const current = useRef<number | undefined>(expanded ? undefined : 0);
-  const [height, setHeight] = useState<number | undefined>(current.current);
+  const previous = useRef(expanded);
+  const current = useRef<number | undefined>(undefined);
+  const [height, setHeight] = useState<number>();
+  const [retainFull, setRetainFull] = useState(expanded);
   const update = (value: number | undefined) => {
     current.current = value;
     setHeight(value);
@@ -37,21 +38,21 @@ function MotionReveal({expanded,children}:{expanded:boolean;children:React.React
     }
   });
   useLayoutEffect(() => {
-    if (initial.current) {
-      initial.current = false;
-      return;
-    }
-    const target = expanded ? measured.current : 0;
-    const from = current.current ?? measured.current;
+    if (previous.current === expanded) return;
+    previous.current = expanded;
+    const fullHeight = Math.min(measured.current, preview?.viewportRows ?? Infinity);
+    const previewHeight = Math.min(fullHeight, preview?.rows ?? 0);
+    const target = expanded ? fullHeight : previewHeight;
+    const from = current.current ?? (expanded ? previewHeight : fullHeight);
+    if (expanded) setRetainFull(true);
     update(from);
     return animateNumber(
       from,
       target,
       (value) => {
         const done = Math.abs(value - target) < 0.01;
-        update(
-          done ? (expanded ? undefined : 0) : Math.max(0, Math.ceil(value)),
-        );
+        update(done ? undefined : Math.max(0, Math.ceil(value)));
+        if (done && !expanded) setRetainFull(false);
       },
       {
         durationMs:
@@ -62,17 +63,18 @@ function MotionReveal({expanded,children}:{expanded:boolean;children:React.React
       },
     );
   }, [expanded]);
-  const present = expanded || height === undefined || height > 0;
+  const showFull = expanded || retainFull;
+  const clip = height ?? (expanded && !retainFull ? preview?.rows ?? 0 : undefined);
   return (
     <Box
       flexDirection="column"
-      height={height}
+      {...(preview ? {maxHeight: clip ?? Infinity} : {height: clip})}
       overflow="hidden"
       flexShrink={0}
     >
-      {present ? (
+      {showFull || preview ? (
         <Box ref={inner} flexDirection="column" flexShrink={0}>
-          {children}
+          {props.preview ? props.children(showFull) : props.children}
         </Box>
       ) : null}
     </Box>

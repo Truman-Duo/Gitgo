@@ -56,6 +56,30 @@ class LocalFileAdapter(FileAdapter):
             rel = os.path.relpath(dirpath, self._root).replace("\\", "/")
             yield rel, dirnames, filenames
 
+    def walk_unlinked(self) -> Iterator[tuple[str, list[str], list[str]]]:
+        """Reuse scandir's link metadata for this listing, never for later reads."""
+        pending = [os.fspath(self._root)]
+        while pending:
+            directory = pending.pop()
+            dirs, files = [], []
+            try:
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        try:
+                            if not entry.is_symlink():
+                                (dirs if entry.is_dir() else files).append(entry.name)
+                        except OSError:
+                            continue
+            except OSError:
+                continue  # Same inaccessible-directory behavior as walk().
+            yield os.path.relpath(directory, self._root).replace("\\", "/"), dirs, files
+            # Respect caller pruning and recheck directories after yielding,
+            # just as os.walk(followlinks=False) does.
+            for name in reversed(dirs):
+                path = os.path.join(directory, name)
+                if not os.path.islink(path):
+                    pending.append(path)
+
     # ── 文件读写 ───────────────────────────────────────────────
 
     def read_bytes(self, path: str) -> bytes:

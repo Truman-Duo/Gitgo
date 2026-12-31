@@ -14,9 +14,9 @@ from .runtime_outcomes import _make_result
 
 
 class ToolOutcomeRuntime:
-    def __init__(self, process, session, delivery, emit, pause_blocked, capture_recovery):
+    def __init__(self, process, session, delivery, emit, pause_blocked):
         self.process, self.session, self.delivery = process, session, delivery
-        self.emit, self.pause_blocked, self.capture_recovery = emit, pause_blocked, capture_recovery
+        self.emit, self.pause_blocked = emit, pause_blocked
         self._maintenance_snapshot = {}
 
     def evaluate(self, results, content, duration_ms, window, signals):
@@ -79,7 +79,6 @@ class ToolOutcomeRuntime:
                    'source': 'complete_supervision', 'terminal_status': 'failed',
                    **({} if evaluation.allowed else {'reason': '; '.join(evaluation.reasons)})})
         if evaluation.allowed:
-            self.capture_recovery(process)
             transition(process, ProcessStatus.FAILED)
             return DeliveryBoundary(result=_make_result(process, session, report, duration_ms=duration_ms,
                 error_code='SUPERVISED_DELIVERY_FAILED', error_message=report, outcome_status=OutcomeStatus.FAILED,

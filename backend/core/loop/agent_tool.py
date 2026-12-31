@@ -156,6 +156,11 @@ class AgentTool:
     # Trusted presentation for an intended invocation. None requests the
     # current default help for explicit discovery.
     detail_description: Callable[[dict | None], str] | None = None
+    # Some operations have a complete first-call interface while others on
+    # the same tool need full help. These names only affect discovery.
+    immediate_operations: tuple[str, ...] = ()
+    # Trusted display facts for a fixed invocation. Never part of model input.
+    approval_preview: Callable[[dict], tuple[str, str, dict]] | None = None
 
     def __post_init__(self) -> None:
         self._bound_executor = self.execute
@@ -169,6 +174,12 @@ class AgentTool:
         if self.execution_contract is not None and not isinstance(self.execution_contract, ExecutionContract):
             raise ValueError("Execution authority must be a Host contract object")
         self.parameters = normalize_tool_parameters(self.parameters)
+        if self.immediate_operations:
+            operations = self.parameters.get("properties", {}).get("operation", {}).get("enum", ())
+            if not isinstance(self.immediate_operations, tuple) or any(
+                not isinstance(name, str) or name not in operations for name in self.immediate_operations
+            ):
+                raise ValueError("First-call operations must be declared by the registered tool")
         if self.advertised_parameters is not None:
             self.advertised_parameters = normalize_tool_parameters(self.advertised_parameters)
         # Backward-compatible normalization while ``read_only`` is migrated.

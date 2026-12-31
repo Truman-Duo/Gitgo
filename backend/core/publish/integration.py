@@ -34,7 +34,16 @@ class FormalMixin(PluginLifecycleMixin):
             raise PublishError("PUBLISH_PLUGIN_REQUIRES_SQUASH")
         target = target_git.target(target_ref)
         absent = target is None and target_role == "workspace"
-        if absent:
+        worktree = isinstance(source_ref, str) and source_ref.startswith("worktree:")
+        if worktree:
+            if (source_role != "workspace" or target_role != "workspace" or method != "squash"
+                    or contributions or selected_commits or not title or configuration["plugins"]):
+                raise PublishError("PUBLISH_INVALID_SELECTION")
+            if target and (not base_oid or target["oid"] != base_oid):
+                raise PublishError("PUBLISH_TARGET_CHANGED")
+            if absent:
+                target = {"oid": base_oid or None, "symbolic": ""}
+        elif absent:
             # The first local semantic commit creates its branch at execution,
             # never on graph selection/preparation. Its baseline is explicit.
             if not base_oid or not OID.fullmatch(base_oid):
@@ -58,12 +67,18 @@ class FormalMixin(PluginLifecycleMixin):
             item_id = self.operation_id
             item = {"id": item_id, "revision": 0, "created_at": now(), "evidence": [], "operations": []}
         self.effect_started = True  # Immutable object import/number reservation can leave gaps.
-        git.import_candidate({"repository": target_git.workspace, "oid": target["oid"],
-                              "tree_oid": target_git.oid(target["oid"], "tree")})
-        candidates = preview.pin(self, git, target["oid"],
-            {"source_role": source_role, "source_ref": source_ref, "base_oid": base_oid}, contributions or [])
-        candidate = candidates[0]
-        combined = preview.build(git, target["oid"], candidates, method, selected_commits=selected_commits, paths=paths)
+        selection = {}
+        if worktree:
+            from .workspace_selection import prepare
+            candidate, combined, selection = prepare(git, source_ref, base_oid, paths, configuration)
+            candidates = [candidate]
+        else:
+            git.import_candidate({"repository": target_git.workspace, "oid": target["oid"],
+                                  "tree_oid": target_git.oid(target["oid"], "tree")})
+            candidates = preview.pin(self, git, target["oid"],
+                {"source_role": source_role, "source_ref": source_ref, "base_oid": base_oid}, contributions or [])
+            candidate = candidates[0]
+            combined = preview.build(git, target["oid"], candidates, method, selected_commits=selected_commits, paths=paths)
         common = {"destination": "formal", "method": method, "repository": target_git.workspace,
                   "target_role": target_role, "target_absent": absent,
                   "target_ref": target_ref, "expected_target_oid": target["oid"],
@@ -98,15 +113,19 @@ class FormalMixin(PluginLifecycleMixin):
             ledger["items"][item_id] = item
             return self._save_item(ledger, item, ref)
         files = formal.tree_files(git, combined["tree_oid"])
-        original_blobs = {name: blob for name, _, blob, _ in files}
-        tree_oid, files, exclusions = formal.filtered_tree(git, files, configuration, "ff" if method == "merge" else method)
+        if worktree:
+            original_blobs = combined["original_blobs"]
+            tree_oid, exclusions = combined["tree_oid"], []
+        else:
+            original_blobs = {name: blob for name, _, blob, _ in files}
+            tree_oid, files, exclusions = formal.filtered_tree(git, files, configuration, "ff" if method == "merge" else method)
         from .environment import dependencies
         if any(check["target"].split("::", 1)[0] not in {row[0] for row in files} for check in checks):
             raise PublishError("PUBLISH_INVALID_TEST_TARGET")
-        if tree_oid == git.oid(target["oid"], "tree"):
+        if target["oid"] and tree_oid == git.oid(target["oid"], "tree"):
             raise PublishError("PUBLISH_NO_FORMAL_CHANGES")
         message, number = "", None
-        revisions = [target["oid"], *(c["oid"] for c in candidates)]
+        revisions = [oid for oid in (target["oid"], *(c["oid"] for c in candidates)) if oid]
         if method in {"ff", "merge"}:
             preview.audit_history(git, target["oid"], candidates, configuration)
         series = []
@@ -123,7 +142,7 @@ class FormalMixin(PluginLifecycleMixin):
             message, number = series[-1]["message"], series[-1]["number"]
         elif method != "ff":
             message, number = formal.commit_message(self.project, git, target["oid"], candidate["oid"],
-                configuration, self.workspace, selected=combined["selected_commits"], revisions=revisions, summary=title)
+                configuration, self.workspace, selected=[candidate["oid"]] if worktree else combined["selected_commits"], revisions=revisions, summary=title)
         plan = {**common, "tree_oid": tree_oid, "commit_series": series,
                 "parents": [target["oid"], *(c["oid"] for c in candidates)] if method == "merge" else [target["oid"]],
                 "dependencies": dependencies(files), "environment_policy": "native-content-v1",
@@ -133,6 +152,7 @@ class FormalMixin(PluginLifecycleMixin):
                 "commit_message": redact_for_persistence({"message": message})["message"],
                 "number": number, "excluded_path_fingerprints": exclusions,
                 "automatic_steps": [], "stop_after": "execute"}
+        plan.update(selection)
         if configuration["plugins"]:
             snapshots = plugins.capture(self.project)
             if plugins.identities(snapshots) != configuration["plugins"]:
@@ -147,7 +167,7 @@ class FormalMixin(PluginLifecycleMixin):
         item.update(redact_for_persistence({"title": title or source_ref + " → Formal " + target_branch,
                                           "owner": owner, "rework": rework}))
         item["binding"] = digest({"candidate": candidate, "plan": plan, "revision": item["revision"]})
-        checked = git.run(["diff", "--check", target["oid"], tree_oid, "--"])
+        checked = git.run(["diff", "--check", plan.get("preview_base", target["oid"]), tree_oid, "--"])
         if checked.returncode not in (0, 1, 2):
             raise PublishError("PUBLISH_CHECK_UNAVAILABLE")
         for check in [{"kind": "git_diff_check", "scope": "final_tree_whitespace",
@@ -166,6 +186,9 @@ class FormalMixin(PluginLifecycleMixin):
         if git.workspace != item["plan"]["repository"] or formal.policy_binding(self.project) != item["plan"]["policy_binding"]:
             raise PublishError("PUBLISH_PLAN_STALE")
         git.require_target(item["plan"]["target_ref"], None if item["plan"].get("target_absent") else item["plan"]["expected_target_oid"])
+        if item["plan"].get("worktree_selection"):
+            from .workspace_selection import revalidate
+            revalidate(git, item["plan"])
         return git
 
     def _verify(self, *, item_id, expected_revision):

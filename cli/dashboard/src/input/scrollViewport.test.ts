@@ -2,7 +2,7 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import type {ScrollBoxHandle} from "@anthropic/ink";
 import {scrollViewport} from "./scrollViewport.js";
-test("scroll remainder crosses a viewport edge without losing queued input",()=>{
+test("scroll clamps each viewport to its edges including queued input",()=>{
  let top=3,pending=0;
  const view={getScrollHeight:()=>30,getViewportHeight:()=>10,getScrollTop:()=>top,
   getPendingDelta:()=>pending,scrollBy:(delta:number)=>{pending+=delta;}} as ScrollBoxHandle;

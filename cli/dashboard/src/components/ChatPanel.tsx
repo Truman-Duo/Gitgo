@@ -4,11 +4,12 @@ import {scrollViewport} from "../input/scrollViewport.js";
 import React, { memo, useEffect, useRef } from "react";
 import { Box, Text } from "@anthropic/ink";
 import type { ScrollBoxHandle } from "@anthropic/ink";
-import type { ChatMessage, PendingDecision, StreamingRow, ChatScrollHandle } from "../types.js";
+import type { DecisionFocus, ChatMessage, PendingDecision, StreamingRow, ChatScrollHandle } from "../types.js";
 import { usePanelSize } from "../theme/index.js";
-import { useScrollInput } from "../input/runtime.js";
+import { InputSuspension, useScrollInput } from "../input/runtime.js";
 import type { BackendClient } from "../backend/client.js";
-import { VirtualConversation } from "./VirtualConversation.js";
+import { ConversationReadWarning } from "./ConversationReadWarning.js";
+import { DecisionScrollHint, VirtualConversation } from "./VirtualConversation.js";
 
 type Props = {
   messages: ChatMessage[];
@@ -20,10 +21,12 @@ type Props = {
   decisionSelection?: number;
   decisionComposing?: boolean;
   decisionSubmitting?: boolean;
+  decisionLead?: React.ReactNode;
   scrollChatRef: React.MutableRefObject<ChatScrollHandle | null>;
   verbose?: boolean;
   inputActive?: boolean;
   loading?:boolean;
+  historyUnavailable?:boolean;
 };
 
 export function visibleConversationMessages(messages: ChatMessage[]): ChatMessage[] {
@@ -46,23 +49,26 @@ export const ChatPanel = memo(function ChatPanel({
   decisionSelection = 0,
   decisionComposing = false,
   decisionSubmitting = false,
+  decisionLead,
   scrollChatRef,
   verbose = false,
   inputActive = true,
-  loading=false,
+  loading=false, historyUnavailable=false,
 }: Props) {
   const t=useCopy();
   const { w: terminalWidth } = usePanelSize({ minWidth: 30 });
   const width = Math.max(1, Math.min(terminalWidth, cols));
   const contentWidth = Math.max(1, width - 4);
   const scrollRef = useRef<ScrollBoxHandle>(null);
+  const decisionRef = useRef<DecisionFocus>(null);
   useScrollInput(scrollRef, inputActive);
 
   useEffect(() => {
     if (!inputActive) return;
     const handle = scrollRef.current;
     scrollChatRef.current = handle
-      ? { scrollBy: (dy: number) => scrollViewport(handle,dy), scrollToBottom: () => handle.scrollToBottom() }
+      ? { scrollBy: (dy: number) => scrollViewport(handle,dy), scrollToBottom: () => handle.scrollToBottom(),
+          decision: () => decisionRef.current }
       : null;
     return () => { scrollChatRef.current = null; };
   }, [scrollChatRef, inputActive]);
@@ -71,13 +77,16 @@ export const ChatPanel = memo(function ChatPanel({
 
   return (
     <Box flexDirection="column" width={width} paddingLeft={1} flexGrow={1}>
-      <Box flexShrink={0}>
-        <Text bold>{t({en:"Chat — ",zh:"对话 — "})}{project || t({en:"Main process",zh:"主进程"})}</Text>
+      <Box flexShrink={0} justifyContent="space-between">
+        <Text bold wrap={inputActive && pendingDecision ? "truncate-end" : undefined}>{t({en:"Chat — ",zh:"对话 — "})}{project || t({en:"Main process",zh:"主进程"})}</Text>
+        {inputActive && pendingDecision ? <DecisionScrollHint scrollRef={scrollRef}/> : null}
       </Box>
+      {historyUnavailable?<ConversationReadWarning hasHistory={messages.length>0}/>:null}
       {loading?<Box flexShrink={0}><Text dimColor>{t({en:"Loading conversation data…",zh:"正在读取会话数据…"})}</Text></Box>:null}
 
-      <VirtualConversation
+      <InputSuspension suspended={!inputActive}><VirtualConversation
         scrollRef={scrollRef}
+        decisionRef={decisionRef}
         messages={allMessages}
         streaming={streaming}
         contentWidth={contentWidth}
@@ -87,6 +96,7 @@ export const ChatPanel = memo(function ChatPanel({
         decisionSelection={decisionSelection}
         decisionComposing={decisionComposing}
         decisionSubmitting={decisionSubmitting}
+        decisionLead={decisionLead}
         verbose={verbose}
         includeDescendants
         empty={(
@@ -95,7 +105,7 @@ export const ChatPanel = memo(function ChatPanel({
 
           </Box>
         )}
-      />
+      /></InputSuspension>
     </Box>
   );
 });

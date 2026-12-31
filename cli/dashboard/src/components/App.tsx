@@ -1,36 +1,49 @@
+import {usePublishInbox} from "./PublishInbox.js";
 import {label,processDisplayStatus} from "../ui/runtimeLabels.js";
 import {isFooterDrawer} from "../ui/overlayLayout.js";
 import {FooterDrawer} from "./FooterDrawer.js";
+import {projectRuntimeDecision} from "../ui/decisionCopy.js";
 import {copy,type Copy} from "../ui/pageContract.js";
 import {LanguageContext} from "../ui/PageFrame.js";
 import type {PublishStateStore} from "../state/publishLocalState.js";
 import {DiffLayoutContext} from "../theme/diffLayoutContext.js";
 // src/components/App.tsx — Three-scene routing with createStore
-import React, { useCallback, useMemo, useState, useRef, useEffect } from "react";
-import { Box, Text, useApp, useTerminalSize } from "@anthropic/ink";
-import { useManagedInput as useInput } from "../input/runtime.js";
+import React, { useCallback, useMemo, useState, useRef, useEffect, useLayoutEffect } from "react";
+import { Box, Text, useApp, useTerminalSize, type ScrollBoxHandle } from "@anthropic/ink";
+import { useManagedInput as useInput,useScrollInput } from "../input/runtime.js";
 import {NativeHostClient, type BackendClient} from "../backend/client.js";
+import {llmRouteOptions, type CreatedProject, type RouteOptions} from "../backend/tools.js";
 import { colors, contextPct } from "../theme/index.js";
 import { useGitgoData } from "../hooks/useGitgoData.js";
 import { useLoopData, type ProcessInfo } from "../hooks/useLoopData.js";
+import { useExperiencePending } from "../hooks/useExperiencePending.js";
 import {useAdvancement} from "../hooks/useAdvancement.js";
+import {FormulaFeedback} from "./MarkdownReader.js";
 import {useFeedback} from "../hooks/useFeedback.js";
 import {isBindingAction} from "../input/router.js";
+import {matchChord} from "../input/bindings.js";
 import { useLLMConfig } from "../hooks/useLLMConfig.js";
 import { createReducerStore, reducer, useStore, initialAppState, type AppState, type AppAction, type OverlayType, type Scene } from "../state/store.js";
 import { getCommands, type CommandContext } from "../commands.js";
-import { resolveSceneKey, type InputContext, type InputAction, type TextBuffer, type TextOp } from "../input/keymap.js";
+import { ChatDecisionControls } from "./DecisionPanel.js";
+import { acceptCommandSuggestion, activateDecisionOption, resolveSceneKey, type InputContext, type InputAction, type TextBuffer, type TextOp } from "../input/keymap.js";
 import type { ChatScrollHandle, PendingDecision } from "../types.js";
+import type { ChatExecution, SubmitDelegation } from "../chat/sendChat.js";
+import {decisionInputOptions, decisionKey, unavailableApproval} from "../ui/decisionCopy.js";
 import {projectRound, answerRound, previousRound, moveRoundQuestion} from "../hooks/decisionRound.js";
-import { enterProjectEffect, runCommandEffect, stopProcessEffect, type RunCommandDeps, type StopProcessDeps } from "../effects/run.js";
+import { enterProjectEffect, isDelegationCommand, runCommandEffect, stopProcessEffect, type RunCommandDeps, type StopProcessDeps } from "../effects/run.js";
 import { noticeToActions } from "../notices.js";
 import { useTextInput, type UseTextInputReturn, applyTextOp as applyTextOpToBuf } from "../hooks/useTextInput.js";
 import { Overview } from "./Overview.js";
+import { LoadingStatus } from "./LoadingStatus.js";
 import { ProjectWorkspace } from "./ProjectWorkspace.js";
-import { ProcessList, visibleBProcesses } from "./ProcessList.js";
+import { ProcessList, visibleBProcesses, useProcessSelection } from "./ProcessList.js";
 import { AgentDetail, AgentDetailScene } from "./AgentDetail.js";
 import { CommandBar, type FooterConfig } from "./CommandBar.js";
+import { RunningBStrip } from "./RunningBStrip.js";
+import type { NotificationGroup } from "./NotificationDrawer.js";
 import { renderOverlay } from "./overlays.js";
+import { interruptible } from "./InterruptPanel.js";
 import { InputLayer, ScrollableInputLayer } from "../input/runtime.js";
 import { notifyGeneralConfigChanged, useGeneralConfig } from "../hooks/useGeneralConfig.js";
 import {useBindingSettings} from "../input/runtime.js";
@@ -62,6 +75,20 @@ type Props = {
   onUpdateExit?: () => Promise<void>;
 };
 
+// A new workspace has no storage ID until its first task starts. Keep the
+// live conversation when that ID arrives. A known ID changing or disappearing
+// still retires the controller, as does any change of project or workspace.
+function useConversationKey(project: string | null, workspace?: string, projectId?: string) {
+  const id = projectId || "";
+  const [owner, setOwner] = useState({project, workspace, id, key: 0});
+  const sameLocation = owner.project === project && owner.workspace === workspace;
+  if (sameLocation && owner.id === id) return owner.key;
+  const firstId = sameLocation && !!project && !!workspace && !owner.id && !!id;
+  const key = firstId ? owner.key : owner.key + 1;
+  setOwner({project, workspace, id, key});
+  return key;
+}
+
 export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalSetup = false,
   startupNotice = "", onTerminalSetupComplete, onUpdateExit, publishState }: Props) {
   const [appStore] = useState(() => createReducerStore<AppState, AppAction>(reducer, initialAppState()));
@@ -76,13 +103,19 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
 
   const scene = useStore(appStore, (s) => s.scene);
   const activeProject = useStore(appStore, (s) => s.activeProject);
-  const loopData = useLoopData(client, scene === "projects" ? null : activeProject, 2); // single runtime poll source for the active project
+  const activeProjectRecord = projects.find(project => project.name === activeProject);
+  const experiencePending = useExperiencePending(client, scene === "projects" ? null : activeProject,
+    activeProjectRecord?.project_id);
+  const experiencePendingCount = experiencePending?.items.length ?? 0;
+  const conversationKey = useConversationKey(activeProject, activeProjectRecord?.workspace, activeProjectRecord?.project_id);
+  const projectBinding=JSON.stringify([activeProject,activeProjectRecord?.project_id,activeProjectRecord?.workspace]);
+  const loopData = useLoopData(client, scene === "projects" ? null : activeProject, 2,projectBinding);
   const { providers, processes } = loopData;
   const activeAgentId = useStore(appStore, (s) => s.activeAgentId);
   const advancement = useAdvancement(client, scene === "workspace" || scene === "agent_detail" ? activeProject : null,
-    scene === "agent_detail" ? activeAgentId || "" : "", processes);
+    scene === "agent_detail" ? activeAgentId || "" : "", processes, projectBinding, loopData.daemonOnline);
   const processListSelIdx = useStore(appStore, (s) => s.processListSelIdx);
-  const runningBSelIdx = useStore(appStore, (s) => s.runningBSelIdx);
+  const statusBarSelection = useStore(appStore, (s) => s.statusBarSelection);
   const sel = useStore(appStore, (s) => s.sel);
   const mode = useStore(appStore, (s) => s.mode);
   const cmdResult = useStore(appStore, (s) => s.cmdResult);
@@ -96,7 +129,50 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
   const decisionSubmitting = useStore(appStore, (s) => s.decisionSubmitting);
 
   const dispatch = appStore.dispatch;
+  const [createdProject, setCreatedProject] = useState<CreatedProject | null>(null);
+  const previousProjects = useRef(projects);
+  useLayoutEffect(() => {
+    const prior = previousProjects.current;
+    previousProjects.current = projects;
+    if (prior === projects || scene !== "projects") return;
+    const selected = prior[sel];
+    const index = selected ? projects.findIndex(p => p.name === selected.name && p.workspace === selected.workspace) : -1;
+    const next = index >= 0 ? index : Math.max(0, Math.min(sel, projects.length - 1));
+    if (sel !== next) dispatch({type:"select_project", index:next});
+  }, [projects, sel, scene, dispatch]);
+  useEffect(() => {
+    if (!createdProject) return;
+    if (scene !== "projects") {setCreatedProject(null); return;}
+    const index = projects.findIndex(p => p.name === createdProject.name && p.workspace === createdProject.workspace);
+    if (index >= 0) {
+      dispatch({type:"select_project", index});
+      setCreatedProject(null);
+    }
+  }, [createdProject, projects, scene, dispatch]);
+  const [routeOptions, setRouteOptions] = useState<RouteOptions | null>(null);
+  const showRouteStatus = scene === "workspace";
+  useEffect(() => {
+    if (!showRouteStatus || client.supportsOperation?.("provider.route.options") === false) return;
+    let epoch = 0;
+    let active = true;
+    const read = () => {
+      const sequence = ++epoch;
+      void llmRouteOptions(client).then(value => {
+        if (active && sequence === epoch && Array.isArray(value?.providers)) setRouteOptions(value);
+      }).catch(() => {});
+    };
+    const unsubscribe = client.subscribeEvents?.(event => {
+      if (["provider_configuration_changed","provider_request_preferences_changed","provider_switched"].includes(String(event.event))) read();
+    });
+    read();
+    return () => {active = false; unsubscribe?.();};
+  }, [client, refreshKey, showRouteStatus]);
+  const routeProvider = routeOptions?.providers.find(provider => provider.provider_id === routeOptions.active_provider);
+  const routeModel = routeProvider?.models.find(model => model.model_id === routeProvider.model_id);
+  const effortShortcut = routeProvider && routeModel && (routeModel.levels.length > 0 || routeModel.effort)
+    ? {...routeModel, provider_id: routeProvider.provider_id, revision: routeProvider.revision} : undefined;
   const commandFeedback = useFeedback({kind: "page", id: JSON.stringify([scene, activeProject, activeAgentId])});
+  const readerFeedback = useFeedback({kind: "page", id: JSON.stringify([scene, activeProject, activeAgentId, overlayStack.length])});
   const showCommandFeedback = commandFeedback.show;
   const clearCommandFeedback = commandFeedback.clear;
   const inputRevision = useRef(0);
@@ -105,7 +181,11 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
   const draftScope = scene==="agent_detail"
     ? (activeProject||"")+":B:"+(processes[activeAgentId||""]?.session_id||activeAgentId||"")
     : scene==="workspace" ? (activeProject||"")+":A" : "navigation";
-  const textInput = useTextInput("",draftScope);
+  // Answering a live question must not consume the next message's draft.
+  const [rawDecision, setPendingDecision] = useState<PendingDecision | null>(null);
+  const draftInput = useTextInput("",draftScope);
+  const answerInput = useTextInput("");
+  const textInput = rawDecision ? answerInput : draftInput;
   const cmdInput = useTextInput("");
   const llmCmdInput = useTextInput("");
 
@@ -128,12 +208,13 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
     cmdInput.setValue("");
     dispatch({ type: "push_overlay", overlay: type, props });
   }, [dispatch, cmdInput]);
-
+  const [notificationSelection, setNotificationSelection] = useState("");
   const popOverlay = useCallback(() => {
+    if (appStore.getState().overlayStack.at(-1)?.type === "notificationDrawer") setNotificationSelection("");
     llmCmdInput.setValue("");
     setFooterOverride(null);
     dispatch({ type: "pop_overlay" });
-  }, [dispatch, llmCmdInput]);
+  }, [appStore, dispatch, llmCmdInput]);
 
   const [terminalSetupNeeded, setTerminalSetupNeeded] = useState(startupTerminalSetup);
   const terminalSetupShown = useRef(false);
@@ -141,7 +222,7 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
   useEffect(() => {
     if (terminalSetupNeeded && !terminalSetupShown.current) {
       terminalSetupShown.current = true;
-      pushOverlay("configPanel", {initialTab: "general", initialSetting: "terminal"});
+      pushOverlay("configPanel", {initialTab: "work", initialSetting: "terminal"});
     }
   }, [terminalSetupNeeded, pushOverlay]);
   const initialTerminalPanelOpen = overlayStack.some(overlay =>
@@ -168,26 +249,58 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
   }, [fetchGlobalLLM]);
 
   useEffect(() => {
-    if (!terminalSetupNeeded && overlayStack.length === 0 && !loading && globalLLMFetched && !firstLaunchChecked &&
+    if (!terminalSetupNeeded && overlayStack.length === 0 && !loading && !error && globalLLMFetched && !firstLaunchChecked &&
         projects.length === 0 && !activeProject && globalProviders.length === 0) {
       setFirstLaunchChecked(true);
       pushOverlay("configPanel", {initialTab: "providers"});
     }
-  }, [terminalSetupNeeded, overlayStack.length, loading, globalLLMFetched, firstLaunchChecked, projects.length, activeProject, globalProviders.length, pushOverlay]);
+  }, [terminalSetupNeeded, overlayStack.length, loading, error, globalLLMFetched, firstLaunchChecked, projects.length, activeProject, globalProviders.length, pushOverlay]);
 
   // ── Status text derivation ──────────────────────────────
   const [screenStatusText, setScreenStatusText] = useState(startupNotice);
   const [footerOverride, setFooterOverride] = useState<FooterConfig | null>(null);
-  const [rawDecision, setPendingDecision] = useState<PendingDecision | null>(null);
   const [roundDraft, setRoundDraft] = useState<{id: string; answers: Record<string, string>; nodeId?:string}>({id: "", answers: {}});
-  const roundAnswers = roundDraft.id === rawDecision?.decision_id ? roundDraft.answers : {};
-  const roundNodeId = roundDraft.id === rawDecision?.decision_id ? roundDraft.nodeId : undefined;
+  const roundAnswers = roundDraft.id === decisionKey(rawDecision) ? roundDraft.answers : {};
+  const roundNodeId = roundDraft.id === decisionKey(rawDecision) ? roundDraft.nodeId : undefined;
   const pendingDecision = projectRound(rawDecision, roundAnswers, roundNodeId);
+  const notificationGroups: NotificationGroup[] = [];
+  const inbox=usePublishInbox(client,activeProject||"",scene==="workspace"&&
+    (!overlayStack.length||overlayStack.at(-1)?.type==="notificationDrawer")&&!pendingDecision&&mode==="NORMAL",
+    termRows||24,generalConfig.language==="zh",watchId=>pushOverlay("publishPanel",{project:activeProject,watchId}),
+    statusBarFocused||!!overlayStack.length,()=>dispatch({type:"set_status_bar_focused",focused:false}));
+  if (inbox.count) notificationGroups.push({id:"publish",label:{en:"Collaboration pending",zh:"协作待办"},count:inbox.count,
+    onOpen:()=>{dispatch({type:"pop_overlay"});inbox.activate();}});
+  if (activeProject && experiencePendingCount > 0) {
+    notificationGroups.push({
+      id: "experience", label: { en: "Experience pending", zh: "经验待办" },
+      count: experiencePendingCount,
+      onOpen: () => pushOverlay("runtimeMenu", { project: activeProject, openExperiencePending: true }),
+    });
+  }
+  const notificationCount = notificationGroups.reduce((total, group) => total + group.count, 0);
+
+  // Only the conditions shortcut may bind an editable, translated prefix to
+  // a choice. Typing or pasting the same words in a free reply grants nothing.
+  const replyChoice = useRef<{question:string; index:number; original:string; prefix:string; wire:string} | null>(null);
+  const questionKey = JSON.stringify([draftScope, pendingDecision?.decision_id, pendingDecision?.active_question_id, pendingDecision?.round_position]);
+  const choiceStillMatches = (answer:string) => {
+    const bound = replyChoice.current;
+    return bound && decisionComposing && pendingDecision && decisionInputOptions(pendingDecision).decisionAllowFreeForm && bound.question === questionKey
+      && bound.original === pendingDecision.options[bound.index]?.label && answer.startsWith(bound.prefix) ? bound : null;
+  };
+  useLayoutEffect(() => {
+    if (!choiceStillMatches(answerInput.value)) replyChoice.current = null;
+  });
+  const materializeReply = (text: string) => {
+    const answer = textInput.materialize(text);
+    const bound = choiceStillMatches(answer);
+    return bound ? (bound.wire + answer.slice(bound.prefix.length)).trimEnd() : answer;
+  };
   const submitInput = (text: string) => {
     if (rawDecision?.questions?.length) {
       const result = answerRound(rawDecision, roundAnswers, text, roundNodeId);
       if (!result.instruction) {
-        setRoundDraft({id: rawDecision.decision_id, answers: result.answers});
+        setRoundDraft({id: decisionKey(rawDecision), answers: result.answers});
         dispatch({type: "set_decision_submitting", submitting: false});
         textInput.setValue("");
         return;
@@ -197,14 +310,16 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
     } else sendChatRef.current(text);
   };
   const [chatBusy, setChatBusy] = useState(false);
-  const [activeChatProcessId, setActiveChatProcessId] = useState("");
-  const [activeChatRequestId, setActiveChatRequestId] = useState("");
+  const [activeExecution, setActiveExecution] = useState<ChatExecution | null>(null);
+  const activeChatProcessId = activeExecution?.processId;
+  const activeChatRequestId = activeExecution?.requestId;
   const sendChatRef = useRef<(text: string) => void>(() => {});
   const sendChatReadyRef = useRef(false);
-  const manualCreateRef = useRef<(text: string) => boolean>(() => false);
+  const manualCreateRef = useRef<SubmitDelegation>(() => "rejected");
+  const delegationPending = useRef(false);
+  const projectsScroll=useRef<ScrollBoxHandle>(null);
+  useScrollInput(projectsScroll,overlayStack.length===0 && !cmdInput.value.startsWith("/"));
   const chatScrollRef = useRef<ChatScrollHandle | null>(null);
-  const processListIdsRef = useRef<string[]>([]);
-  const runningBIdsRef = useRef<string[]>([]);
   const processesRef = useRef(processes);
   const [cacheSamples, setCacheSamples] = useState<Record<string, number | null>>({});
 
@@ -273,10 +388,19 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
   // source of truth) — avoids the stale-callback indirection that left the footer
   // strip empty until a re-entry.
   const runningB = useMemo(() => runningWorkers(processes), [processes]);
-
+  const runningBIds = useMemo(() => runningB.map(process => process.process_id), [runningB]);
+  const notificationFocused = statusBarFocused && notificationCount > 0 && statusBarSelection === "notifications";
   useEffect(() => {
-    runningBIdsRef.current = runningB.map((p) => p.process_id);
-  }, [runningB]);
+    if (!statusBarFocused || scene !== "workspace") return;
+    const available = statusBarSelection === "notifications" ? notificationCount > 0
+      : statusBarSelection === "model" ? !!routeModel
+      : statusBarSelection === "effort" ? !!effortShortcut : statusBarSelection < runningB.length;
+    if (available) return;
+    if (runningB.length) dispatch({type:"select_status_bar",selection:0});
+    else if (routeModel) dispatch({type:"select_status_bar",selection:"model"});
+    else if (notificationCount) dispatch({type:"select_status_bar",selection:"notifications"});
+    else dispatch({type:"set_status_bar_focused",focused:false});
+  }, [dispatch, scene, statusBarSelection, statusBarFocused, notificationCount, runningB.length, routeModel, Boolean(effortShortcut)]);
 
   // Context utilization — leftmost in the bottom status bar, non-selectable.
   const mainAgentRuntimeStatus = useMemo(() => {
@@ -297,12 +421,11 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
     return contextPct(root?.estimated_tokens || 0, root?.context?.limit);
   }, [processes]);
 
-  const mainAgentCachePct = useMemo(() => {
-    const root = Object.values(processes)
+  const mainCacheProcess = useMemo(() =>
+    Object.values(processes)
       .filter((p) => p.parent_id === null)
-      .sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
-    return root ? cacheSamples[root.process_id] ?? null : null;
-  }, [processes, cacheSamples]);
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))[0]?.process_id, [processes]);
+  const mainAgentCachePct = mainCacheProcess ? cacheSamples[mainCacheProcess] ?? null : null;
 
   const activeAgentRuntimeStatus = useMemo(() => {
     const p = activeAgentId ? processes[activeAgentId] : null;
@@ -321,9 +444,12 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
     const provCount = providers.length;
     switch (scene) {
       case "projects": {
+        if (projects.some(project => project.summaryPending)) {
+          return t({en:`${total} project${total === 1 ? "" : "s"} · Reading runtime status`,zh:`${total} 个项目 · 正在读取运行状态`});
+        }
         return generalConfig.language === "zh"
           ? `${total} 个项目 · ${online} 个运行时在线`
-          : `${total} projects · ${online} active runtimes`;
+          : `${total} project${total === 1 ? "" : "s"} · ${online} active runtime${online === 1 ? "" : "s"}`;
       }
       case "workspace": {
         // Status text is rendered by RunningBStrip (single horizontal line).
@@ -347,15 +473,15 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
 
   const previousDecisionId = useRef("");
   useEffect(() => {
-    const nextId = `${pendingDecision?.decision_id || ""}:${pendingDecision?.active_question_id || pendingDecision?.round_position || ""}`;
+    const nextId = `${decisionKey(pendingDecision)}:${pendingDecision?.active_question_id || pendingDecision?.round_position || ""}`;
     if (nextId === previousDecisionId.current) return;
     previousDecisionId.current = nextId;
     const recommended = pendingDecision?.options.findIndex((option) => option.recommended) ?? -1;
     dispatch({ type: "set_decision_selection", index: recommended >= 0 ? recommended : 0 });
     dispatch({ type: "set_decision_composing", composing: false });
     dispatch({ type: "set_decision_submitting", submitting: false });
-    textInput.setValue("");
-  }, [pendingDecision, dispatch, textInput]);
+    answerInput.setValue("");
+  }, [pendingDecision, dispatch, answerInput]);
 
   const handleDecisionChange = useCallback((decision: PendingDecision | null) => {
     setPendingDecision(decision);
@@ -371,13 +497,22 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
     return getCommands(scene, cmdInput.value, generalConfig.language);
   }, [mode, cmdInput.value, scene, generalConfig.language]);
 
+  // The project list keeps command mode mounted between commands. An index
+  // from a previous query must not pick a different row in a fresh result set.
+  useLayoutEffect(() => {
+    if (appStore.getState().suggestionIdx !== 0) dispatch({type:"set_suggestion_idx", index:0});
+  }, [appStore, dispatch, scene, cmdInput.value]);
+
   // ── Command context (inject deps) ───────────────────────
   const visibleProcesses = useMemo(() => visibleBProcesses(processes), [processes]);
-  const selectedProcessIndex = Math.min(Math.max(0, processListSelIdx), Math.max(0, visibleProcesses.length - 1));
-  useEffect(() => {
-    if (selectedProcessIndex !== processListSelIdx) dispatch({type: "select_process", index: selectedProcessIndex});
+  const processListIds = useMemo(() => visibleProcesses.map(row => row.process_id), [visibleProcesses]);
+  const editingProcessCommand = scene === "process_list" && cmdInput.value.startsWith("/");
+  const selectedProcessIndex = useProcessSelection(activeProject, processListIds, processListSelIdx, editingProcessCommand);
+  useLayoutEffect(() => {
+    if (selectedProcessIndex >= 0 && selectedProcessIndex !== processListSelIdx) dispatch({type: "select_process", index: selectedProcessIndex});
   }, [selectedProcessIndex, processListSelIdx, dispatch]);
   const cmdCtx: CommandContext = useMemo(() => ({
+    language: generalConfig.language,
     client,
     projects,
     sel,
@@ -394,7 +529,7 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
       : Object.values(processes)
           .filter((p) => p.parent_id === null)
           .sort((a, b) => b.created_at.localeCompare(a.created_at))[0]?.process_id,
-  }), [client, projects, sel, activeProject, refresh, scene, activeAgentId, processes, visibleProcesses, selectedProcessIndex, loopData.refresh]);
+  }), [client, projects, sel, activeProject, refresh, scene, activeAgentId, processes, visibleProcesses, selectedProcessIndex, loopData.refresh, generalConfig.language]);
 
   // ── Unified scene navigation ──────────────────────────
   const navigate = useCallback(
@@ -442,8 +577,8 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
       attempts += 1;
       if (sendChatReadyRef.current) {
         if (startupSmokeTask.manualDelegation) {
-          const accepted = manualCreateRef.current(startupSmokeTask.message);
-          if (accepted) {
+          const submitted = manualCreateRef.current(startupSmokeTask.message);
+          if (typeof submitted !== "string") {
             startupSmokeSent.current = true;
             clearInterval(timer);
           }
@@ -468,13 +603,14 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
   useEffect(() => {
     if (!startupSmokeTask?.autoAllowOnce || !startupSmokeSent.current
       || !pendingDecision
-      || pendingDecision.kind !== "permission" || !sendChatReadyRef.current) return;
+      || pendingDecision.kind !== "permission" || unavailableApproval(pendingDecision, Date.now()) || !sendChatReadyRef.current) return;
     const decisionId = pendingDecision.decision_id;
     if (!decisionId || startupSmokeDecisionsAnswered.current.has(decisionId)) return;
     const optionIndex = pendingDecision.options.findIndex(option => option.action === "allow_once");
     if (optionIndex < 0) return;
     startupSmokeDecisionsAnswered.current.add(decisionId);
     const timer = setTimeout(() => {
+      if (unavailableApproval(pendingDecision, Date.now())) return;
       sendChatRef.current(`Choose option ${optionIndex + 1}: ${pendingDecision.options[optionIndex]!.label}`);
     }, 150);
     return () => clearTimeout(timer);
@@ -493,26 +629,23 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
   }, [appStore]);
   const runCommandDeps: RunCommandDeps = useMemo(() => ({
     dispatch,
-    clearCmd: () => cmdInput.setValue(""),
+    setCommandValue: value => cmdInput.setValue(value),
     cmdCtx,
     projectNames: projects.map((p: any) => p.name),
     sel,
     activeProject,
     capturePanelTarget,
-    showCommandFeedback: ({message, tone}) => showCommandFeedback(t(message), {tone}),
-  }), [dispatch, cmdCtx, projects, sel, activeProject, cmdInput, capturePanelTarget, showCommandFeedback, t]);
+    showCommandFeedback,
+  }), [dispatch, cmdCtx, projects, sel, activeProject, cmdInput, capturePanelTarget, showCommandFeedback]);
 
   const stopProcessDeps: StopProcessDeps = useMemo(() => ({
     dispatch,
     client,
-    activeProject,
-  }), [dispatch, client, activeProject]);
+    activeProject, language: generalConfig.language,
+  }), [dispatch, client, activeProject, generalConfig.language]);
 
   // ── Interrupt target resolution (feeds keymap context) ──
   const resolveInterruptTarget = useCallback((): { pid?: string; requestId?: string; running: boolean } => {
-    const interruptible = (status?: string) => [
-      "running", "waiting", "awaiting_user", "recovering", "cancelling",
-    ].includes(status || "");
     if (scene === "agent_detail") {
       const pid = activeAgentId ?? undefined;
       return { pid, running: pid ? interruptible(processes[pid]?.status) : false };
@@ -536,14 +669,31 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
   // ── Input action appliers ────────────────────────────────
   const applyTextOp = useCallback((buffer: TextBuffer, op: TextOp) => {
     const buf = buffer === "cmd" ? cmdInput : buffer === "llm" ? llmCmdInput : textInput;
+    if (buffer === "text" && op.op === "set_value") {
+      replyChoice.current = null;
+      if (op.reply && pendingDecision && decisionInputOptions(pendingDecision).decisionAllowFreeForm) {
+        const {index, kind} = op.reply;
+        const option = pendingDecision.options[index];
+        if (!option) return;
+        const name = projectRuntimeDecision(pendingDecision, t).options[index]?.label ?? option.label;
+        const prefix = t({en:op.text,zh:kind === "conditions"
+          ? `选择第 ${index + 1} 项「${name}」，条件是` : `讨论第 ${index + 1} 项「${name}」，我的顾虑是`});
+        if (kind === "conditions" && prefix !== op.text) replyChoice.current = {question:questionKey,index,original:option.label,prefix,wire:op.text};
+        buf.setValue(prefix);
+        return;
+      }
+    }
     applyTextOpToBuf(op, buf);
-  }, [cmdInput, llmCmdInput, textInput]);
+  }, [cmdInput, llmCmdInput, textInput, pendingDecision, t, questionKey]);
 
   const projectEntryGeneration = useRef(0);
   const applyInputActions = useCallback((acts: InputAction[]) => {
+    const delegation = acts.some(a =>
+      a.kind === "effect" && a.effect.type === "run_command" && isDelegationCommand(scene, a.effect.cmd));
+    if (delegation && delegationPending.current) return;
     if (acts.length) inputRevision.current++;
     const prepared = acts.map(a => a.kind === "effect" && a.effect.type === "send_chat"
-      ? {...a, effect: {...a.effect, text: textInput.materialize(a.effect.text)}} as InputAction
+      ? {...a, effect: {...a.effect, text: materializeReply(a.effect.text)}} as InputAction
       : a);
     for (const a of prepared) {
       if (a.kind === "state") {
@@ -552,28 +702,45 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
           if (name) {
             const generation = ++projectEntryGeneration.current;
             void enterProjectEffect(client, name, dispatch,
-              () => projectEntryGeneration.current === generation && appStore.getState().scene === "projects");
+              () => projectEntryGeneration.current === generation && appStore.getState().scene === "projects",generalConfig.language);
           }
         } else {
           projectEntryGeneration.current++;
           dispatch(a.action);
         }
       } else if (a.kind === "text") {
+        if (scene === "process_list" && a.buffer === "cmd") {
+          clearCommandFeedback();
+          if (appStore.getState().cmdResult) dispatch({type:"set_cmd_result", text:""});
+        }
         applyTextOp(a.buffer, a.op);
       } else {
         const e = a.effect;
         if (e.type === "run_command") {
           clearCommandFeedback();
-          void runCommandEffect(e.cmd, runCommandDeps);
+          if (delegation) delegationPending.current = true;
+          void runCommandEffect(e.cmd, runCommandDeps).finally(() => {
+            if (delegation) delegationPending.current = false;
+          });
         }
         else if (e.type === "stop_process") void stopProcessEffect(e.pid, stopProcessDeps);
-        else if (e.type === "send_chat") submitInput(e.text);
+        else if (e.type === "send_chat") {
+          if (e.decisionSubmission) chatScrollRef.current?.scrollToBottom();
+          submitInput(e.text);
+        }
         else if ((e.type === "previous_decision_question" || e.type === "next_decision_question") && rawDecision) {
           if(rawDecision.answer_mode==="incremental"){
-            setRoundDraft(current=>({id:rawDecision.decision_id,answers:{},nodeId:moveRoundQuestion(rawDecision,
-              current.id===rawDecision.decision_id?current.nodeId:undefined,e.type==="previous_decision_question"?-1:1)}));
+            setRoundDraft(current=>({id:decisionKey(rawDecision),answers:{},nodeId:moveRoundQuestion(rawDecision,
+              current.id===decisionKey(rawDecision)?current.nodeId:undefined,e.type==="previous_decision_question"?-1:1)}));
             dispatch({type:"set_decision_selection",index:0});
-          }else setRoundDraft({id: rawDecision.decision_id, answers: previousRound(rawDecision, roundAnswers)});
+          }else setRoundDraft({id: decisionKey(rawDecision), answers: previousRound(rawDecision, roundAnswers)});
+        }
+        else if (e.type === "focus_decision") {
+          const view = chatScrollRef.current;
+          const focus = view?.decision?.();
+          if (!focus || focus.key !== decisionKey(rawDecision)) view?.scrollToBottom();
+          else if (e.details !== undefined) focus.showDetails(e.details);
+          else focus.reveal();
         }
         else if (e.type === "scroll_chat") chatScrollRef.current?.scrollBy(e.delta);
         else if (e.type === "scroll_chat_bottom") chatScrollRef.current?.scrollToBottom();
@@ -584,13 +751,28 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
             setScreenStatusText(t({en:"Draft imported from external editor",zh:"已导入外部编辑器中的草稿"}));
           }).catch(error => setScreenStatusText(t({en:`Editor failed: ${String(error)}`,zh:`编辑器失败：${String(error)}`})));
         }
-        else if (e.type === "report_notice") for (const a of noticeToActions(e.code, e.params)) dispatch(a);
+        else if (e.type === "report_notice") for (const a of noticeToActions(e.code, e.params, generalConfig.language)) dispatch(a);
       }
     }
-  }, [dispatch, applyTextOp, runCommandDeps, stopProcessDeps, textInput, generalConfig.externalEditor, rawDecision, roundAnswers, submitInput, client, scene, t, clearCommandFeedback]);
+  }, [dispatch, applyTextOp, runCommandDeps, stopProcessDeps, textInput, generalConfig.externalEditor, generalConfig.language, rawDecision, roundAnswers, submitInput, materializeReply, client, scene, t, clearCommandFeedback]);
 
   const decisionKeysActive = Boolean(pendingDecision?.options.length && !decisionComposing
     && !chatInputFocused && !statusBarFocused && mode !== "COMMAND");
+  const decisionControls = pendingDecision && overlayStack.length===0 && mode !== "COMMAND" && !decisionComposing && !decisionSubmitting ? {
+    id: pendingDecision.decision_id, key:decisionKey(pendingDecision),
+    select: (index:number) => {
+      dispatch({type:"set_status_bar_focused",focused:false});
+      dispatch({type:"set_decision_selection",index});
+    },
+    activate: (index:number) => applyInputActions(activateDecisionOption({
+      ...decisionInputOptions(pendingDecision),
+      decisionSubmitting: appStore.getState().decisionSubmitting,
+    },index)),
+    selectQuestion: (nodeId:string) => {
+      if (rawDecision?.answer_mode==="incremental" && rawDecision.questions?.some(q=>q.node_id===nodeId))
+        setRoundDraft({id:decisionKey(rawDecision),answers:{},nodeId});
+    },
+  } : undefined;
   const commandTriggerActive = scene === "projects" || scene === "process_list"
     ? cmdInput.value === "" : textInput.value === "" && mode !== "COMMAND";
 
@@ -602,6 +784,12 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
   }, {isActive: overlayStack.length === 0 && (scene === "workspace" || scene === "agent_detail"),
     priority: 10, bindingContext: "task", clipboard: false});
   useInput((input: string, key: any) => {
+    if (scene === "projects" && error && !projects.length && !cmdInput.value && matchChord("enter",input,key)) {
+      void refresh();
+      return true;
+    }
+    const focus = chatScrollRef.current?.decision?.();
+    const current = focus && focus.key === decisionKey(pendingDecision) && focus.index === decisionSelection;
     const ctx: InputContext = {
       scene,
       agentReturnScene: appStore.getState().agentReturnScene,
@@ -616,15 +804,21 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
       projectNames: projects.map((p: any) => p.name),
       sel,
       activeProject,
-      processListIds: processListIdsRef.current,
-      processListSelIdx,
-      runningBIds: runningBIdsRef.current,
-      runningBSelIdx,
+      processListIds,
+      processListSelIdx: selectedProcessIndex,
+      runningBIds,
+      statusBarSelection,
       statusBarFocused,
-      decisionOptionLabels: pendingDecision?.options.map((option) => option.label) || [],
+      notificationsAvailable: notificationCount > 0,
+      modelShortcutAvailable: !!routeModel,
+      effortShortcut,
+      ...decisionInputOptions(pendingDecision),
+      decisionOffscreen: Boolean(pendingDecision && (!current || !focus.visible())),
+      decisionHasDetails: pendingDecision?.kind === "permission" || (pendingDecision?.kind === "manual_execution"
+        && pendingDecision.manual_unit?.tool_name === "configure_capability"),
+      decisionDetailsOpen: Boolean(current && focus.detailsOpen),
       decisionRoundCanGoBack: Boolean(rawDecision?.questions?.length && Object.keys(roundAnswers).length),
       decisionRoundCanSelectQuestion:rawDecision?.answer_mode==="incremental" && (rawDecision.questions?.length || 0)>1,
-      decisionAllowFreeForm: Boolean(pendingDecision?.allow_free_form),
       decisionSelection,
       decisionComposing,
       decisionSubmitting,
@@ -635,7 +829,10 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
       cmdHistoryIdx: appStore.getState().cmdHistoryIdx,
       interruptTarget: resolveInterruptTarget(),
     };
-    applyInputActions(resolveSceneKey(ctx, input, key));
+    const actions = resolveSceneKey(ctx, input, key);
+    if (!actions.length) return false;
+    applyInputActions(actions);
+    return true;
   }, { isActive: overlayStack.length === 0, bindingContext: decisionKeysActive ? "decision" : commandTriggerActive ? "scene" : "",inputTarget:`${scene}:${activeProject||""}:${draftScope}:${mode}:${rawDecision?.decision_id||""}:${pendingDecision?.active_question_id||pendingDecision?.round_position||""}:${decisionComposing}` });
 
   // ── Render ───────────────────────────────────────────────
@@ -662,6 +859,10 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
     client,
     scene,
     activeProject,
+    experiencePending,
+    notificationGroups,
+    notificationSelection,
+    setNotificationSelection,
     w,
     h,
     llmCmdInput,
@@ -669,15 +870,15 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
     dispatch,
     popOverlay,
     refresh,
+    onProjectCreated: setCreatedProject,
     navigate,
     setFooterOverride,
     setScreenStatusText,
     exit,
     projects,
-    runCommandEffect,
-    runCommandDeps,
     toolEvents: loopData.toolEvents,
     processes: loopData.processes,
+    activeExecution,
     sendChat: (text: string) => submitInput(text),
     verbose: generalConfig.verbose,
     language: generalConfig.language,
@@ -686,9 +887,51 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
     onUpdateExit,
   };
   const topOverlay = overlayStack[overlayStack.length - 1];
+  // A read warning belongs to its original page, never to the next command.
+  // Keep the last confirmed state independently of the warning's lifetime.
+  const statusFeedback = useFeedback({kind:"page", id:JSON.stringify([scene,projectBinding,activeAgentId,!!topOverlay])});
+  const issue = advancement.issue ?? (loopData.error ? (loopData.statusTimedOut ? "timeout" : "unavailable") : null);
+  const seenIssue = useRef<typeof issue>(null);
+  useEffect(() => {
+    if (seenIssue.current === issue) return;
+    seenIssue.current = issue;
+    if (!issue || topOverlay) {statusFeedback.clear(); return;}
+    let message: Copy;
+    if (typeof issue === "string") {
+      message = issue === "timeout"
+        ? {en:"Reading task status timed out. Gitgo will refresh it automatically.",zh:"读取运行状态超时，稍后将自动刷新。"}
+        : {en:"Task status is unavailable. Gitgo will refresh it automatically.",zh:"暂时无法读取运行状态，稍后将自动刷新。"};
+    } else if (issue.operation === "switch") {
+      message = issue.timedOut
+        ? {en:"The mode change timed out. Reopen the conversation to check which mode is active.",zh:"切换推进方式超时，请重新进入对话核对是否生效。"}
+        : {en:"The mode change is unconfirmed. Reopen the conversation to check.",zh:"推进方式切换未确认，请重新进入对话核对。"};
+    } else if (issue.refreshOnStart) {
+      message = {en:"Reading the advancement mode timed out. Gitgo will check again when the project service is ready.",
+        zh:"读取推进方式超时。项目服务就绪后会自动再查一次。"};
+    } else {
+      message = issue.timedOut
+        ? {en:"Reading the advancement mode timed out. Reopen the conversation to check.",zh:"读取推进方式超时，请重新进入对话核对。"}
+        : {en:"Advancement mode is unavailable. Reopen the conversation to check.",zh:"暂时无法读取推进方式，请重新进入对话核对。"};
+    }
+    statusFeedback.show(t(message), {tone:"warning"});
+  }, [issue, t, topOverlay, statusFeedback.show, statusFeedback.clear]);
+  const openNotifications = activeProject && !topOverlay && mode === "NORMAL"
+    ? () => pushOverlay("notificationDrawer")
+    : undefined;
+  const canUseStatusActions = !topOverlay && mode === "NORMAL";
+  const workerStrip = scene === "workspace" && runningB.length ? <RunningBStrip
+    runningB={runningB} processes={processes} width={Math.max(1, w - (pendingDecision ? 6 : 2))}
+    selIdx={typeof statusBarSelection === "number" ? statusBarSelection : 0}
+    focused={canUseStatusActions && statusBarFocused && typeof statusBarSelection === "number"}
+    onBrowse={canUseStatusActions ? index => dispatch({type:"select_status_bar",selection:index}) : undefined}
+    onOpen={canUseStatusActions ? processId => {
+      dispatch({type:"select_status_bar",selection:runningBIds.indexOf(processId)});
+      navigate("agent_detail", {activeAgentId:processId});
+    } : undefined}/> : null;
   const overlayBindingContext = ["createForm", "exportPanel"].includes(topOverlay?.type || "") ? "form" : "";
   const inlineOverlay = isFooterDrawer(topOverlay?.type);
-  const runtimeOwnsViewport = ["processDetail", "help", "configPanel", "runtimeMenu", "runtimeContext", "governancePanel", "lessonsPanel", "memoryPanel", "runtimeToolsPanel", "statsPanel", "statsOverview", "updatePanel", "publishPanel"].includes(topOverlay?.type || "");
+  const runtimeMenuActive = topOverlay?.type === "runtimeMenu";
+  const runtimeOwnsViewport = ["processDetail", "context", "help", "configPanel", "binPanel", "runtimeMenu", "runtimeContext", "governancePanel", "lessonsPanel", "memoryPanel", "runtimeToolsPanel", "statsPanel", "statsOverview", "updatePanel", "publishPanel"].includes(topOverlay?.type || "");
   const footerDrawer = inlineOverlay
     ? <FooterDrawer terminalRows={h} viewport={topOverlay?.type==="btwPanel"?"self":"shared"}>{renderOverlay(topOverlay, overlayCtx)}</FooterDrawer>
     : null;
@@ -700,20 +943,24 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
         <Box paddingLeft={1}><Text color={colors.danger}>{t({en:"Error: ",zh:"错误："})}{error}</Text></Box>
       ) : null}
 
-      <Box onClick={topOverlay?.type==='btwPanel'?selectParentReader:undefined} flexGrow={1} flexBasis={0} minHeight={0} overflow="hidden" display={scene === "workspace" && (!topOverlay || inlineOverlay) ? "none" : "flex"}>
+      <FormulaFeedback.Provider value={readerFeedback.show}>
+      <ChatDecisionControls.Provider value={decisionControls}>
+      <Box clickMode="text" onClick={topOverlay?.type==='btwPanel'?selectParentReader:undefined} flexGrow={1} flexBasis={0} minHeight={0} overflow="hidden" display={scene === "workspace" && (!topOverlay || inlineOverlay) ? "none" : "flex"}>
       {overlayStack.length > 0 && !inlineOverlay ? (
         runtimeOwnsViewport
           ? <InputLayer priority={100} bindingContext={overlayBindingContext}>{renderOverlay(topOverlay, overlayCtx)}</InputLayer>
           : <ScrollableInputLayer bindingContext={overlayBindingContext}>{renderOverlay(topOverlay, overlayCtx)}</ScrollableInputLayer>
       ) : loading ? (
-        <Box paddingLeft={1} paddingTop={1}><Text dimColor>{t({en:"Loading projects…",zh:"正在读取项目…"})}</Text></Box>
+        <LoadingStatus label={t({en:"Loading projects…",zh:"正在读取项目…"})}/>
       ) : scene === "process_list" && activeProject ? (
         <ProcessList
           project={activeProject}
           loopData={loopData}
           cols={w}
           selIdx={selectedProcessIndex}
-          idsRef={processListIdsRef}
+          onActivateProcess={!topOverlay && !editingProcessCommand ? id =>
+            dispatch({type: "navigate", scene: "agent_detail", patch: {activeAgentId: id}}) : undefined}
+          onSelectProcess={!topOverlay && !editingProcessCommand ? index => dispatch({type: "select_process", index}) : undefined}
           onStatusUpdate={setScreenStatusText}
         />
       ) : scene === "agent_detail" ? (
@@ -736,20 +983,24 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
           onContinueAgent={(processId) => navigate("agent_detail", {activeAgentId: processId})}
         />
       ) : scene === "workspace" && activeProject ? null : (
-        <Overview projects={projects} sel={sel} mode={mode} cols={w} listActive={!cmdInput.value.startsWith("/")} language={generalConfig.language} />
+        <Overview viewport={projectsScroll} projects={projects} sel={sel} mode={mode} cols={w} listActive={!cmdInput.value.startsWith("/")}
+          onSelectProject={index => dispatch({type: "select_project", index})}
+          onOpenProject={name => applyInputActions([{kind: "state",
+            action: {type: "navigate", scene: "workspace", patch: {activeProject: name, activeAgentId: null}}}])}
+          onRetry={error && !projects.length ? () => void refresh() : undefined} language={generalConfig.language} />
       )}
       </Box>
 
       {/* Keep the project conversation controller alive while inspecting B or a
           modal. Presentation changes must not discard an in-flight A stream. */}
-      {activeProject ? <Box onClick={topOverlay?.type==='btwPanel'?selectParentReader:undefined} flexGrow={1} flexBasis={0} minHeight={0} overflow="hidden" display={scene === "workspace" && (!topOverlay || inlineOverlay) ? "flex" : "none"}>
+      {activeProject ? <Box clickMode="text" onClick={topOverlay?.type==='btwPanel'?selectParentReader:undefined} flexGrow={1} flexBasis={0} minHeight={0} overflow="hidden" display={scene === "workspace" && (!topOverlay || inlineOverlay) ? "flex" : "none"}>
         <ProjectWorkspace
-          key={activeProject}
+          key={conversationKey}
           manualCreateRef={manualCreateRef}
           visible={scene === "workspace" && (!topOverlay || inlineOverlay)}
           project={activeProject}
-          projectId={projects.find((item) => item.name === activeProject)?.project_id}
-          workspace={projects.find((item) => item.name === activeProject)?.workspace}
+          projectId={activeProjectRecord?.project_id}
+          workspace={activeProjectRecord?.workspace}
           client={client}
           loopData={loopData}
           cols={w}
@@ -765,38 +1016,66 @@ export function App({ client, refreshSec = 5, startupSmokeTask, startupTerminalS
           decisionComposing={decisionComposing}
           decisionSubmitting={decisionSubmitting}
           decisionView={pendingDecision}
+          decisionLead={pendingDecision ? workerStrip : undefined}
           onDecisionChange={handleDecisionChange}
           onSendSettled={handleSendSettled}
           onBusyChange={setChatBusy}
-          onActiveProcessChange={setActiveChatProcessId}
-          onActiveRequestChange={setActiveChatRequestId}
+          onExecutionChange={setActiveExecution}
         />
       </Box> : null}
 
+      </ChatDecisionControls.Provider>
+      </FormulaFeedback.Provider>
+      {!topOverlay?inbox.card:null}
       <CommandBar
         width={w}
         mode={mode}
         advancement={advancement.value?.phase === "effective" ? advancement.value.mode : null}
         advancementPending={advancement.pending}
+        advancementUnavailable={advancement.issue?.operation === "read" || advancement.issue?.timedOut}
         textInput={textInput}
         cmdInput={cmdInput}
-        cmdResult={cmdResult || advancement.error || (advancement.value?.continuation_error
-          ? t({en:`Task continuation paused: ${advancement.value.continuation_error}`,zh:`任务恢复已暂停：${advancement.value.continuation_error}`})
-          : scene !== "projects" && !topOverlay && loopData.error ? t({en:`Runtime status unavailable: ${loopData.error}`,zh:`运行状态不可用：${loopData.error}`}) : "")}
+        cmdResult={cmdResult || (!topOverlay && advancement.value?.continuation_error
+          ? t(advancement.value.continuation_error === "CHILD_CONTINUATION_UNAVAILABLE"
+            ? {en:"The assistant could not resume. Check its status in /processlist.",zh:"助手暂时无法继续，请在 /processlist 查看状态。"}
+            : {en:"Task resumption paused. Check task status before continuing.",zh:"任务恢复已暂停，请先核对任务状态。"})
+          : "")}
         statusText={derivedStatus}
-        sceneFeedback={commandFeedback.message}
+        readerFeedback={!topOverlay ? readerFeedback.message : undefined}
+        sceneFeedback={commandFeedback.message ?? (!cmdResult && !topOverlay && !advancement.value?.continuation_error ? statusFeedback.message : undefined)}
         suggestions={suggestions}
         suggestionIdx={suggestionIdx}
+        onSuggestionSelect={!topOverlay ? index => dispatch({type: "set_suggestion_idx", index}) : undefined}
+        onSuggestionActivate={!topOverlay ? index => {
+          const choice = suggestions[index];
+          if (choice) applyInputActions([acceptCommandSuggestion(scene, cmdInput.value, choice)]);
+        } : undefined}
         scene={scene}
         footerOverride={effectiveFooterOverride}
-        runningB={scene === "workspace" ? runningB : undefined}
-        runningBSelIdx={runningBSelIdx}
-        statusBarFocused={scene === "workspace" ? statusBarFocused : false}
+        workerStrip={pendingDecision ? undefined : workerStrip}
+        statusModel={scene === "workspace" && routeModel ? {
+          label: routeModel.model_id, focused: canUseStatusActions && statusBarFocused && statusBarSelection === "model",
+          onOpen: canUseStatusActions ? () => pushOverlay("modelPicker") : undefined,
+        } : undefined}
+        statusEffort={scene === "workspace" && effortShortcut ? {
+          label: effortShortcut.effective_effort || t({en:"Default",zh:"默认"}),
+          focused: canUseStatusActions && statusBarFocused && statusBarSelection === "effort",
+          onOpen: canUseStatusActions ? () => pushOverlay("effortPicker", {options:effortShortcut}) : undefined,
+        } : undefined}
+        statusNotice={scene === "workspace" && !runtimeMenuActive && notificationCount > 0 ? {
+          count: notificationCount,
+          focused: notificationFocused && !topOverlay,
+          onOpen: openNotifications,
+        } : undefined}
         contextPct={scene === "workspace" ? mainAgentContextPct : scene === "agent_detail" ? activeAgentContextPct : ""}
         cachePct={scene === "workspace" ? mainAgentCachePct : scene === "agent_detail" ? activeAgentCachePct : null}
-        footerDrawer={footerDrawer}
-        editorHidden={topOverlay?.type==="btwPanel"}
-        editorFocused={!["effortPicker","interruptConfirm","undoPanel"].includes(topOverlay?.type || "")}
+        cacheScope={JSON.stringify([scene, activeProject, scene === "agent_detail" ? activeAgentId : mainCacheProcess])}
+        footerDrawer={footerDrawer??inbox.drawer}
+        editorHidden={topOverlay?.type==="btwPanel" || footerOverride?.hidden === true ||
+          (!topOverlay && Boolean(pendingDecision?.options.length) && !decisionComposing && mode !== "COMMAND") ||
+          (runtimeMenuActive && !footerOverride)}
+        editorFocused={!inbox.active&&!(!topOverlay && scene === "workspace" && statusBarFocused) &&
+          !["modelPicker","effortPicker","interruptConfirm","undoPanel","notificationDrawer"].includes(topOverlay?.type || "")}
         language={generalConfig.language}
       />
     </Box>

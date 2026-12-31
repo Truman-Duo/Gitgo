@@ -8,7 +8,7 @@ from backend.adapters import FileAdapter, LocalFileAdapter
 from backend.core.config import ProjectConfig
 
 from .models import FileEntry
-from .utils import _normalize_path, _is_excluded, _read_gitignore
+from .utils import _compile_excludes, _normalize_path, _read_gitignore
 
 
 def scan_workspace(
@@ -21,17 +21,21 @@ def scan_workspace(
     if file_adapter is None:
         file_adapter = LocalFileAdapter(Path(workspace).resolve())
     results: list[str] = []
-    for dirpath, dirnames, filenames in file_adapter.walk(""):
+    excluded = _compile_excludes(exclude_patterns or [])
+    # Subclasses and remote adapters own their own traversal and link policy.
+    local = type(file_adapter) is LocalFileAdapter
+    tree = file_adapter.walk_unlinked() if local else file_adapter.walk("")
+    for dirpath, dirnames, filenames in tree:
         if ".git" in dirnames:
             dirnames.remove(".git")
 
         for fn in filenames:
             rel_path = f"{dirpath}/{fn}" if dirpath else fn
             try:
-                if file_adapter.is_symlink(rel_path):
+                if not local and file_adapter.is_symlink(rel_path):
                     continue
                 rel = _normalize_path(rel_path)
-                if not _is_excluded(rel, exclude_patterns or []):
+                if not excluded(rel):
                     results.append(rel)
             except (ValueError, OSError):
                 continue
@@ -119,6 +123,7 @@ def compare_files(
     if total > 0 and progress_callback and detect_renames:
         progress_callback(0, total, "正在扫描备份仓库...")
     if detect_renames:
+        excluded = _compile_excludes(exclude_patterns or [])
         for dirpath, dirnames, filenames in bk_adapter.walk(""):
             if ".git" in dirnames:
                 dirnames.remove(".git")
@@ -128,9 +133,7 @@ def compare_files(
                     if bk_adapter.is_symlink(rel_path):
                         continue
                     rel = _normalize_path(rel_path)
-                    if not rel.startswith(".git/") and not _is_excluded(
-                        rel, exclude_patterns or [],
-                    ):
+                    if not rel.startswith(".git/") and not excluded(rel):
                         backup_by_hash.setdefault(
                             _hash(bk_adapter, rel_path), []
                         ).append(rel)
@@ -237,7 +240,7 @@ def get_file_diff(
     bk_adapter: FileAdapter | None = None,
 ) -> str:
     """返回 workspace vs backup 的统一差异格式文本。"""
-    import difflib
+    from backend.core.text_diff import unified_diff
 
     if entry.status == "same":
         return ""
@@ -263,7 +266,7 @@ def get_file_diff(
     elif entry.status == "renamed":
         return "（重命名文件，内容不变）"
     elif entry.status == "modified":
-        diff = difflib.unified_diff(
+        diff = unified_diff(
             bk_lines,
             ws_lines,
             fromfile=f"a/{entry.old_path or entry.rel_path}",

@@ -401,3 +401,43 @@ def test_pending_open_timeout_or_failure_never_mints_another_owner(pool, monkeyp
         assert len(errors) == 2 and all(isinstance(error, OSError) for error in errors)
         assert all(str(error) == "open failed" for error in errors)
         assert len(attempts) == 1 and not bindings._owned
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_same_cold_open_joins_even_when_the_first_caller_is_freeing_a_slot(pool, monkeypatch, failed):
+    from concurrent.futures import ThreadPoolExecutor
+    root, made = pool
+    oldest = bindings.get_storage(root / "oldest")
+    bindings.get_storage(root / "recent")
+    closing, release, second_attempt = threading.Event(), threading.Event(), threading.Event()
+
+    def stall():
+        closing.set()
+        assert release.wait(5)
+    oldest.hook = stall
+    if failed:
+        oldest.failures = [OSError("eviction interrupted")]
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(bindings.get_storage, root / "open")
+        try:
+            assert closing.wait(5)
+            event = bindings._owned[bindings._key(root / "oldest")].closer.ready
+            wait = event.wait
+            def observed(timeout):
+                second_attempt.set()
+                return wait(timeout)
+            monkeypatch.setattr(event, "wait", observed)
+            second = workers.submit(bindings.get_storage, root / "open")
+            assert second_attempt.wait(3)
+        finally:
+            release.set()
+        if failed:
+            for future in (first, second):
+                with pytest.raises(OSError, match="eviction interrupted"):
+                    future.result(timeout=4)
+            with pytest.raises(StorageBlocked, match="RETIRING"):
+                bindings.get_storage(root / "oldest")
+        else:
+            assert first.result(timeout=4) is second.result(timeout=4)
+    assert len(made) == (2 if failed else 3) and oldest.calls == 1
+    assert len(bindings._owned) == 2

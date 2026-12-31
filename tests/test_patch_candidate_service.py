@@ -1,6 +1,7 @@
 """Private projection and all-before-effects checks through the real file broker."""
 import difflib
 import hashlib
+import os
 from pathlib import Path
 
 import pytest
@@ -158,9 +159,12 @@ def test_project_git_configuration_and_inherited_git_overrides_are_not_used(tmp_
     args = fixture(ws)
     (ws / ".git").mkdir()
     (ws / ".git/config").write_text("[include]\n path = nonexistent-broken-config\n", encoding="utf-8")
-    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
-    monkeypatch.setenv("GIT_CONFIG_KEY_0", "invalid")
-    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "broken")
+    # Restoring an inherited empty value via os.environ drops it from the
+    # Windows child environment. Append the invalid entry in a fresh slot.
+    slot = int(os.environ.get("GIT_CONFIG_COUNT") or 0)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", str(slot + 1))
+    monkeypatch.setenv(f"GIT_CONFIG_KEY_{slot}", "invalid")
+    monkeypatch.setenv(f"GIT_CONFIG_VALUE_{slot}", "broken")
     monkeypatch.setenv("GIT_DIR", str(ws / ".git"))
     result = apply_patch(args)
     assert result["applied"]

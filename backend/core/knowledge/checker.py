@@ -52,6 +52,8 @@ def request_change(process, storage, workspace, args):
         f"{change['action']} the project file check for {change['lesson_id']}; rule: {change['rule']}; "
         f"definition: {change['check']}. This checks literal occurrence, not semantic correctness"),
         "tool_name":TOOL,"arguments":change}, {TOOL:tool},str(workspace))
+    if result.get("error"):
+        return result
     process.session.host_ledger.append({"event":"lesson_checker_change_requested",
         "decision_id":result["decision_id"],"task_id":process.active_task_id or process.process_id,
         "change":change})

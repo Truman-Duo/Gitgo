@@ -7,7 +7,7 @@ import time
 import math
 
 from .completion_gates import contract_digest
-from .permission_broker import arguments_digest, matching_grant, tool_contract_digest
+from .permission_broker import arguments_digest, needs_permission_card, tool_contract_digest
 
 
 def tool_fingerprint(tool):
@@ -101,9 +101,8 @@ def run(pipeline, tool, args, ctx, execution_id, call_index, key, *, runtime_met
         policy = decide_tool_operation(base, resolved, process=ctx.process)
         child_key = call_key({"id": step_id}, child_execution, index)
         resumed_child = state_for(ctx.process, child_key, base, resolved, catalog) if base.composite_spec else None
-        if policy.requires_user and (resumed_child is None or policy.task_approval) and matching_grant(
-                ctx.process, name, resolved, per_invocation=base.approval_per_invocation, tool=base,
-                task_approval=policy.task_approval) is None:
+        if (resumed_child is None or policy.task_approval) and needs_permission_card(
+                ctx.process, base, resolved, policy):
             ctx.artifacts["nested_permission"] = {"tool": base, "arguments": resolved}
             runtime_metadata["suspended"] = True
             return {"_suspended": True}

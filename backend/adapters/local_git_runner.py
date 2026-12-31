@@ -64,7 +64,7 @@ class LocalGitRunner(GitRunner):
                     raise
                 message = str(exc)
                 return CompletedProcess(self._build_cmd(*args), 126, "" if text else b"",
-                                        message if text else message.encode("utf8"))
+                                        message if text else message.encode("utf8"), boundary_code=exc.code)
         cmd = self._build_cmd(*args)
         try:
             kwargs = dict(

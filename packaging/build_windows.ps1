@@ -226,6 +226,10 @@ if ($env:GITGO_CLOC_BUNDLE) {
     & $Python -B (Join-Path $root "scripts\stage_workbench_cloc.py") --bundle $env:GITGO_CLOC_BUNDLE --destination (Split-Path -Parent $packagedHost)
     if ($LASTEXITCODE -ne 0) { throw "Workbench cloc bundle staging failed" }
 }
+if ($env:GITGO_DEBUGPY_BUNDLE) {
+    & $Python -B (Join-Path $root "scripts\stage_workbench_debug.py") --bundle $env:GITGO_DEBUGPY_BUNDLE --destination (Split-Path -Parent $packagedHost)
+    if ($LASTEXITCODE -ne 0) { throw "Workbench debug adapter staging failed" }
+}
 if ($UpdateEvidence) {
     & $Python -B (Join-Path $root "scripts\stage_update_contract.py") --stage $stage
     if ($LASTEXITCODE -ne 0) { throw "Frozen runtime data evidence failed" }

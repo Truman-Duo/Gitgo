@@ -31,11 +31,12 @@ def _source_digest(path, before=None):
 
 
 def _source_files(root):
-    """Use directory-entry metadata; never traverse a reparse point."""
-    pending = [root]
+    """Keep the relative POSIX name while walking; retain native Path order."""
+    pending = [(root, "")]
     result = []
     while pending:
-        with os.scandir(pending.pop()) as entries:
+        directory, prefix = pending.pop()
+        with os.scandir(directory) as entries:
             for entry in entries:
                 if entry.name == "__pycache__":
                     continue
@@ -43,13 +44,14 @@ def _source_files(root):
                 if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
                     raise RuntimeError("Installed backend contains a reparse point")
                 if stat.S_ISDIR(info.st_mode):
-                    pending.append(Path(entry.path))
+                    pending.append((entry.path, prefix + entry.name + "/"))
                 elif entry.name.endswith(".py"):
+                    path = Path(entry.path)
                     if not info.st_ino:
-                        info = Path(entry.path).stat()
+                        info = path.stat()
                     if info.st_nlink != 1:
                         raise RuntimeError("Installed backend source is multiply linked")
-                    result.append((Path(entry.path), info))
+                    result.append((path, info, prefix + entry.name))
     return sorted(result)
 
 
@@ -68,8 +70,8 @@ the actual import loader, not from a source-version label.
         files = _source_files(root)
         if not files:
             raise RuntimeError("Installed backend source is unavailable")
-        for path, info in files:
-            digest.update(path.relative_to(root).as_posix().encode())
+        for path, info, name in files:
+            digest.update(name.encode())
             digest.update(_source_digest(path, info).encode())
     else:
         if _frozen_digest is not None:
@@ -95,10 +97,12 @@ the actual import loader, not from a source-version label.
             else:
                 raise RuntimeError("Cannot identify installed execution module: " + name)
     if sys.platform in {'win32', 'linux', 'darwin'}:
+        from backend.core.native_diff import implementation_identity as diff_identity
         from backend.core.native_sandbox import implementation_identity
         import json
         digest.update(json.dumps(implementation_identity(), sort_keys=True,
                                  separators=(',', ':')).encode('utf8'))
+        digest.update(json.dumps(diff_identity(), sort_keys=True, separators=(',', ':')).encode('utf8'))
     value = digest.hexdigest()
     if getattr(sys, "frozen", False):
         _frozen_digest = value

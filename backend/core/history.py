@@ -51,6 +51,15 @@ class HistoryEntry:
     backup: str = ""
 
 
+def formal_commit_type(detail: dict) -> str:
+    """Read the recorded type, with title parsing for older history entries."""
+    kind = detail.get("commit_type")
+    if isinstance(kind, str) and kind:
+        return kind
+    from backend.core.operations.git import parse_commit_type_and_scope
+    return parse_commit_type_and_scope(detail.get("commit"))[0]
+
+
 class HistoryManager:
     """Manage the bounded audit stream through one project StorageRuntime."""
 
@@ -178,11 +187,17 @@ class HistoryManager:
     @staticmethod
     def load() -> list[HistoryEntry]:
         """Load the authoritative chronological SQLite projection."""
+        return [entry for _, entry in HistoryManager.load_with_event_ids()]
+
+    @staticmethod
+    def load_with_event_ids() -> list[tuple[str, HistoryEntry]]:
+        """Preserve row identity for paging, without adding it to the history payload."""
         HistoryManager._migrate_legacy()
-        entries: list[HistoryEntry] = []
-        for item in HistoryManager._storage().load_history_records():
+        entries = []
+        for item in HistoryManager._storage().load_history_records(include_event_id=True):
+            event_id = item.pop("event_id")
             try:
-                entries.append(HistoryEntry(**item))
+                entries.append((event_id, HistoryEntry(**item)))
             except TypeError:
                 continue
         return entries
@@ -266,7 +281,7 @@ class HistoryManager:
                    | "delete_formal" | "dissolve_formal"
         """
         entry = HistoryEntry(
-            timestamp=datetime.now().isoformat(),
+            timestamp=datetime.now().astimezone().isoformat(),
             project_name=project_name,
             operation=operation,
             status=status,
@@ -288,7 +303,7 @@ class HistoryManager:
         - ``human_decision``: 人最终执行时的参数
         """
         entry = HistoryEntry(
-            timestamp=datetime.now().isoformat(),
+            timestamp=datetime.now().astimezone().isoformat(),
             project_name=project_name,
             operation=f"suggest_{suggest_type}",
             status="recorded",

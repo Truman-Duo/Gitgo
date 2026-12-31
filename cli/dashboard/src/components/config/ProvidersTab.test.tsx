@@ -44,7 +44,7 @@ test("backups are gray when failover is off but remain selectable and editable w
  const root=renderSync(<Fixture/>,{...io,patchConsole:false,exitOnCtrlC:false}),ink:any=instances.get(io.stdout);
  const send=async(text:string)=>{io.stdin.write(text);await new Promise(r=>setTimeout(r,85));};
  const frame=()=>{const s=ink.frontFrame.screen;return Array.from({length:s.height},(_,y)=>Array.from({length:s.width},(_,x)=>cellAt(s,x,y)?.char||' ').join(''));};
- const backupCodes=()=>{const lines=frame(),y=lines.findIndex(line=>line.trim()==='Backup B'),x=lines[y]!.indexOf('Backup B');return ink.stylePool.get(cellAt(ink.frontFrame.screen,x,y)!.styleId).map((s:any)=>s.code).join('');};
+ const backupCodes=()=>{const lines=frame(),y=lines.findIndex(line=>line.trimStart().startsWith('Backup B')),x=lines[y]!.indexOf('Backup B');return ink.stylePool.get(cellAt(ink.frontFrame.screen,x,y)!.styleId).map((s:any)=>s.code).join('');};
  try{
   ink.setAltScreenActive(true);ink.onRender();await send('');expect(frame().some(line=>line.includes('Backup 1')||line.includes('Backup 2'))).toBe(false);
   expect(backupCodes()).toContain('38;2;168;168;168');
@@ -54,6 +54,67 @@ test("backups are gray when failover is off but remain selectable and editable w
   await send('\x1b[A');await send('\x1b[A');await send('\r');await send('\x1b[C');await send('\r');
   expect(enabled).toBe(true);expect(backupCodes()).not.toContain('38;2;168;168;168');
  }finally{root.unmount();root.cleanup();io.stdin.destroy();io.stdout.destroy();io.stderr.destroy();chalk.level=previous;}
+});
+
+test("a sparse draft follows the saved connection, clear moves up, and conflicts use the latest queue",async()=>{
+ const io=terminal(),writes:any[]=[];
+ let revision=0, queue:string[]=[], conflict=false, unreadable=false;
+ const client:BackendClient={ready:true,close(){},async callTool(op,args:any={}){
+  if(op==="provider.status" && unreadable)throw Error("private transport diagnostic");
+  if(op==="provider.status")return {providers:[{id:"a",name:"Alpha"},{id:"b",name:"Beta"},{id:"c",name:"Gamma"}],
+   active_provider:"b",failover_enabled:false,failover_routes:{a:[...queue]},failover_revision:"r"+revision};
+  if(op==="provider.failover.configure"){
+   writes.push(args);revision++;
+   if(conflict){queue=["b"];throw new Error("FAILOVER_CONFIG_CHANGED");}
+   queue=[...args.order];
+   return {failover_enabled:false,failover_routes:{a:queue},failover_revision:"r"+revision};
+  }
+  return {};
+ }};
+ function Fixture(){const cmd=useTextInput("");return <InputProvider><ProvidersTab client={client} project="fake" cmdInput={cmd}
+  onFooter={()=>{}} report={()=>{}} contentFocused shell={{back(){},goToTab(){},tabPrev(){},tabNext(){},leaveContent(){}}}/></InputProvider>;}
+ const root=renderSync(<Fixture/>,{...io,patchConsole:false,exitOnCtrlC:false});
+ const ink:any=instances.get(io.stdout);
+ const send=async(...keys:string[])=>{for(const key of keys){io.stdin.write(key);await new Promise(r=>setTimeout(r,80));}};
+ const frame=()=>{const s=ink.frontFrame.screen;return Array.from({length:s.height},(_,y)=>Array.from({length:s.width},(_,x)=>cellAt(s,x,y)?.char||" ").join("")).join("\n");};
+ const down="\x1b[B",up="\x1b[A",ok="\r",right="\x1b[C",left="\x1b[D";
+ try{
+  ink.setAltScreenActive(true);ink.onRender();
+  await send("",down,down,down,ok,right);
+  expect(frame()).toContain("Alpha · Empty slots are skipped · first backup · Auto failover off");
+  expect(writes).toHaveLength(0);
+  await send(ok);
+  expect(writes[0]).toEqual({enabled:false,provider_id:"a",order:["b"],expected_revision:"r0"});
+  expect(frame()).toContain("Alpha · First backup · Auto failover off");
+  await send(down,ok,right,ok);
+  expect(writes[1].order).toEqual(["b","c"]);
+  expect(frame()).toContain("Alpha · Second backup");
+  await send(up,ok,left,ok);
+  expect(writes[2].order).toEqual(["c"]);
+  expect(frame()).toContain("The next backup moved up");
+  conflict=true;
+  await send(down,ok,right,ok);
+  expect(frame()).toContain("Settings changed");
+  expect(frame()).toContain("Alpha · Second backup");
+  expect(frame()).not.toContain("configuration saved");
+  expect(frame()).not.toContain("FAILOVER_CONFIG_CHANGED");
+  conflict=false;
+  await send(ok,right,ok);
+  expect(writes[4]).toEqual({enabled:false,provider_id:"a",order:["b","c"],expected_revision:"r4"});
+  unreadable=true;
+  await send(up,ok,left,ok);
+  expect(writes[5].order).toEqual(["c"]);
+  expect(frame()).not.toContain("configuration saved");
+  expect(frame()).not.toContain("private transport diagnostic");
+  expect(frame()).toContain("Unverified");
+  expect(frame()).not.toContain("not configured");
+  unreadable=false;
+  await send(ok);
+  expect(writes).toHaveLength(6);
+  expect(frame()).not.toContain("Unverified");
+  expect(frame()).toContain("Alpha · First backup");
+  expect(frame()).toContain("Gamma");
+ }finally{root.unmount();root.cleanup();io.stdin.destroy();io.stdout.destroy();io.stderr.destroy();}
 });
 
 test("local provider opens the existing field form without asking for a fake key", async () => {
@@ -94,7 +155,7 @@ test("API switching is single-flight, keeps list positions and acknowledges real
   await send('\x1b[B');await send('\x1b[B');await send('\x1b[B');
   const y=frame().findIndex(line=>line.includes('API B'));emitted='';await send('\r');await send('\r');await send('\r');
   expect(writes).toEqual(['b']);expect(frame().findIndex(line=>line.includes('API B'))).toBe(y);expect(frame().some(line=>line.includes('Loading'))).toBe(false);
-  expect(footers.at(-1).statusText).toContain('Applying');expect(emitted).not.toMatch(/\x1b\[2J|\x1b\[\?1049[hl]|\x1bc/u);
+  expect(footers.at(-1).hidden).toBe(true);expect(frame().join('')).toContain('Applying');expect(emitted).not.toMatch(/\x1b\[2J|\x1b\[\?1049[hl]|\x1bc/u);
   finish();await send('');expect(frame().findIndex(line=>line.includes('API B'))).toBe(y);expect(frame().join('\n')).toContain('Switched to API B');
   await send('\r');expect(writes).toEqual(['b']);
  }finally{root.unmount();root.cleanup();io.stdin.destroy();io.stdout.destroy();io.stderr.destroy();}
@@ -130,10 +191,10 @@ test("editing a saved API discovers models automatically and retains the selecte
     if(operation==="provider.models")return {receipt_id:"model-list",models:[{id:"new-model",name:"New model",limits:{}}]};
     throw Error(operation);
   }};
-  function Fixture(){const input=useTextInput("/edit");return <InputProvider><ProvidersTab client={client} project="test" cmdInput={input} contentFocused onFooter={footer=>footers.push(footer)} report={()=>{}} shell={{back(){},goToTab(){},tabPrev(){},tabNext(){},leaveContent(){}}}/></InputProvider>;}
+  function Fixture(){const input=useTextInput("");return <InputProvider><ProvidersTab client={client} project="test" cmdInput={input} contentFocused onFooter={footer=>footers.push(footer)} report={()=>{}} shell={{back(){},goToTab(){},tabPrev(){},tabNext(){},leaveContent(){}}}/></InputProvider>;}
   const root=renderSync(<Fixture/>,{...io,patchConsole:false,exitOnCtrlC:false});
   try{
-    await new Promise(r=>setTimeout(r,80));io.stdin.write("\r");await new Promise(r=>setTimeout(r,700));
+    await new Promise(r=>setTimeout(r,80));io.stdin.write("\x1b[B");await new Promise(r=>setTimeout(r,80));io.stdin.write("/edit");await new Promise(r=>setTimeout(r,80));io.stdin.write("\r");await new Promise(r=>setTimeout(r,700));
     expect(footers.some(footer=>footer?.suggestions?.some((item:any)=>item.label==="/models"))).toBe(false);
     expect(io.output()).toContain("Edit API connection");expect(io.output()).toContain("old-model");
     expect(io.output()).not.toContain("unobserved");
@@ -175,6 +236,33 @@ test("provider /new chooses a preset then enters the staged NormalBar form", asy
   } finally {
     root.unmount(); root.cleanup(); stdin.destroy(); stdout.destroy(); stderr.destroy();
   }
+});
+
+test("only an API row can offer deletion and confirmation defaults to cancel",async()=>{
+ const io=terminal(),deleted:string[]=[];let footer:any;
+ const client:BackendClient={ready:true,close(){},async callTool(op,args:any={}){
+  if(op==="provider.status")return {providers:[{id:"a",name:"Alpha"},{id:"b",name:"Beta"}],
+    active_provider:"b",failover_enabled:true,failover_routes:{a:["b"]},failover_revision:"r1"};
+  if(op==="provider.delete")deleted.push(args.provider_id);
+  return {};
+ }};
+ function Fixture(){const cmd=useTextInput("");return <InputProvider><ProvidersTab client={client} project="test" cmdInput={cmd}
+  onFooter={value=>{footer=value;}} report={()=>{}} contentFocused shell={{back(){},goToTab(){},tabPrev(){},tabNext(){},leaveContent(){}}}/></InputProvider>;}
+ const root=renderSync(<Fixture/>,{...io,patchConsole:false,exitOnCtrlC:false});
+ const send=async(s:string)=>{io.stdin.write(s);await new Promise(r=>setTimeout(r,95));};
+ try {
+  await send("");
+  for(const row of ["toggle","api","bound slot","empty slot"]){
+   if(row!=="toggle")await send("\x1b[B");
+   await send("/d");
+   expect(footer.suggestions.map((s:any)=>s.label)).toEqual(row==="api"?["/delete"]:[]);
+   if(row==="api"){await send("\r");expect(io.output()).toContain("Delete connection Alpha?");await send("\r");}
+   else await send("\x1b");
+   expect(deleted).toHaveLength(0);
+  }
+  await send("\x1b[A");await send("\x1b[A");await send("/delete");await send("\r");await send("\x1b[D");await send("\r");
+  expect(deleted).toEqual(["a"]);
+ }finally{root.unmount();root.cleanup();io.stdin.destroy();io.stdout.destroy();io.stderr.destroy();}
 });
 
 test("provider partial command executes the highlighted fixed operation on one Enter", async () => {
@@ -226,19 +314,22 @@ test("provider edit cancellation clears the shared CommandBar buffer", async () 
   const root = renderSync(<Fixture/>, {stdin, stdout, stderr, patchConsole: false, exitOnCtrlC: false});
   try {
     await new Promise(resolve => setTimeout(resolve, 40));
-    stdin.write("\r");
-    await new Promise(resolve => setTimeout(resolve, 40));
-    stdin.write("draft provider");
-    await new Promise(resolve => setTimeout(resolve, 40));
-    stdin.write("\u001b");
-    // Ink distinguishes a lone Escape from the prefix of a CSI sequence after
-    // a short input timeout. Wait for that parse boundary and the following
-    // React effect that republishes the CommandBar footer.
-    await new Promise(resolve => setTimeout(resolve, 180));
-    const latest = footers.at(-1);
-    expect(latest.hidden).not.toBe(true);
-    expect(latest.kind).toBe("command");
-    expect(latest.cmdInput.value).toBe("");
+    const send = async (key:string) => {stdin.write(key); await new Promise(resolve => setTimeout(resolve, key==="\x1b" ? 160 : 60));};
+    expect(footers.at(-1)).toMatchObject({kind:"command",cmdInput:{value:"/new"}});
+    await send("\r");
+    expect(footers.at(-1).kind).toBe("normal");
+    await send("draft provider");await send("\x1b");
+    expect(footers.at(-1)).toEqual({hidden:true});
+    await send("\r"); await send("\x1b[C");
+    expect(footers.at(-1)).toEqual({hidden:true});
+    await send("\x1b");
+    expect(footers.at(-1)).toEqual({hidden:true});
+    await send("/");
+    expect(footers.at(-1)).toMatchObject({kind:"command",cmdInput:{value:"/"}});
+    await send("\x1b");
+    expect(footers.at(-1)).toEqual({hidden:true});
+    await send("/new");
+    expect(footers.at(-1).cmdInput.value).toBe("/new");
   } finally {
     root.unmount(); root.cleanup(); stdin.destroy(); stdout.destroy(); stderr.destroy();
   }
@@ -271,7 +362,7 @@ test("provider fields stage on Enter, undo one field and save once with visible 
     expect(saves[0]).toMatchObject({name:"local-test",model_id:"local-model",protocol:"openai_chat",kind:"local",auth_mode:"none"});
     await send("\x13");await send("\x13");expect(saves).toHaveLength(2);
     release({ok:true});await send("");expect(output()).toContain("API connection and models saved");
-    expect(footers.at(-1)?.hidden).not.toBe(true);
-    expect(footers.at(-1)?.kind).toBe("command");
+    expect(footers.at(-1)).toEqual({hidden:true});
+    await send("/");expect(footers.at(-1)).toMatchObject({kind:"command",cmdInput:{value:"/"}});
   }finally{root.unmount();root.cleanup();stdin.destroy();stdout.destroy();stderr.destroy();}
 });

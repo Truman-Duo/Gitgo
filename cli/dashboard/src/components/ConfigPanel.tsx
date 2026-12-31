@@ -1,9 +1,5 @@
 import {useLocalHelpCommand} from "../hooks/useLocalHelpCommand.js";
-// src/components/ConfigPanel.tsx — thin /config shell: tab bar + active tab module.
-// Each tab (providers/bin/publish) is a self-contained module in ./config/ that
-// owns its own state, key resolver, footer, and render. Adding a tab = one file
-// + one entry in config/registry.ts; nothing else changes.
-
+// Two command roots share the same tab shell, focus rules and persistence.
 import React, { memo, useState, useCallback, useMemo } from "react";
 import { Box, Text } from "@anthropic/ink";
 import { useManagedInput as useInput, ScrollableInputLayer } from "../input/runtime.js";
@@ -12,7 +8,7 @@ import type { UseTextInputReturn } from "../hooks/useTextInput.js";
 import type { FooterConfig } from "./CommandBar.js";
 import { colors, usePanelSize, separator } from "../theme/index.js";
 import { HorizontalHeaderStrip, clampHeaderIndex } from "./HorizontalHeaderStrip.js";
-import { CONFIG_TABS } from "./config/registry.js";
+import { settingsTabs, PREFERENCE_TABS } from "./config/registry.js";
 import type { ConfigTabId, ShellControls, TabReport } from "./config/types.js";
 import { matchChord } from "../input/bindings.js";
 import {useCopy} from "../ui/PageFrame.js";
@@ -33,56 +29,65 @@ type Props = {
 export const ConfigPanel = memo(function ConfigPanel({
   client, project, initialTab, cmdInput, onFooter, onBack, onStatusUpdate, onRefresh, initialSetting, onSettingSaved,
 }: Props) {
-  const requestedTab = initialTab === "bin" ? "general" : initialTab;
+  const requestedTab = initialSetting === "terminal" ? "work" : initialTab === "general" ? "display" : initialTab;
   const t = useCopy();
-  const [tab, setTab] = useState<ConfigTabId>((requestedTab as ConfigTabId) || "general");
+  const [tab, setTab] = useState<ConfigTabId>((requestedTab as ConfigTabId) || "providers");
+  const tabs = settingsTabs(tab);
+  const preferences = tabs === PREFERENCE_TABS;
   const [tabReport, setTabReport] = useState<TabReport>({ sub: false, fullscreen: false });
   const [contentFocused, setContentFocused] = useState(Boolean(initialSetting));
 
+  const [entry, setEntry] = useState(initialSetting);
   const goToTab = useCallback((id: ConfigTabId) => {
     setTabReport({ sub: false, fullscreen: false });
     setContentFocused(false);
     setTab(id);
+    setEntry(undefined);
   }, []);
   const tabPrev = useCallback(() => {
     setTabReport({ sub: false, fullscreen: false });
     setContentFocused(false);
     setTab((t) => {
-      const i = CONFIG_TABS.findIndex((x) => x.id === t);
-      return CONFIG_TABS[clampHeaderIndex(i, -1, CONFIG_TABS.length)].id;
+      const i = tabs.findIndex((x) => x.id === t);
+      return tabs[clampHeaderIndex(i, -1, tabs.length)].id;
     });
-  }, []);
+  }, [tabs]);
   const tabNext = useCallback(() => {
     setTabReport({ sub: false, fullscreen: false });
     setContentFocused(false);
     setTab((t) => {
-      const i = CONFIG_TABS.findIndex((x) => x.id === t);
-      return CONFIG_TABS[clampHeaderIndex(i, 1, CONFIG_TABS.length)].id;
+      const i = tabs.findIndex((x) => x.id === t);
+      return tabs[clampHeaderIndex(i, 1, tabs.length)].id;
     });
-  }, []);
+  }, [tabs]);
   const report = useCallback((r: TabReport) => setTabReport(r), []);
-  const leaveContent = useCallback(() => setContentFocused(false), []);
+  const leaveContent = useCallback(() => {
+    setEntry(undefined);
+    setContentFocused(false);
+  }, []);
+  const focusContent = useCallback(() => setContentFocused(true), []);
 
-  const menuHelp=useLocalHelpCommand("config",onFooter,!contentFocused&&!tabReport.fullscreen);
+  const menuHelp=useLocalHelpCommand(preferences ? "preferences" : "config",onFooter,!contentFocused&&!tabReport.fullscreen);
   useInput((input, key) => {
     if(menuHelp.handle(input,key))return;
     if (contentFocused || tabReport.fullscreen) return false;
     if (matchChord("left", input, key)) { tabPrev(); return; }
     if (matchChord("right", input, key)) { tabNext(); return; }
-    if (matchChord("enter", input, key)) { setContentFocused(true); return; }
+    if (matchChord("enter", input, key)) { focusContent(); return; }
     if (matchChord("escape", input, key)) onBack();
   },{clipboard:false});
 
   const shell: ShellControls = useMemo(
-    () => ({ back: onBack, goToTab, tabPrev, tabNext, leaveContent }),
-    [onBack, goToTab, tabPrev, tabNext, leaveContent],
+    () => ({ back: onBack, goToTab, tabPrev, tabNext, leaveContent, focusContent: menuHelp.active ? undefined : focusContent }),
+    [onBack, goToTab, tabPrev, tabNext, leaveContent, menuHelp.active, focusContent],
   );
 
-  const active = CONFIG_TABS.find((t) => t.id === tab) ?? CONFIG_TABS[0];
+  const active = tabs.find((t) => t.id === tab) ?? tabs[0];
   const Active = active.Component;
 
   const { w } = usePanelSize({ minWidth: 40, widthOffset: 4 });
-  const content = <Active
+  const content = <Active key={active.id}
+    section={active.id === "providers" || active.id === "keybindings" ? undefined : active.id}
     client={client}
     project={project}
     cmdInput={cmdInput}
@@ -92,7 +97,7 @@ export const ConfigPanel = memo(function ConfigPanel({
     report={report}
     shell={shell}
     contentFocused={contentFocused}
-    initialSetting={initialSetting}
+    initialSetting={entry}
     onSettingSaved={onSettingSaved}
   />;
 
@@ -101,10 +106,12 @@ export const ConfigPanel = memo(function ConfigPanel({
       {!tabReport.fullscreen && (
         <Box flexDirection="column" flexShrink={0}>
           <HorizontalHeaderStrip
-            items={CONFIG_TABS.map(item => ({id: item.id, label: t(item.label)}))}
-            selected={Math.max(0, CONFIG_TABS.findIndex(item => item.id === tab))}
+            items={tabs.map(item => ({id: item.id, label: t(item.label)}))}
+            selected={Math.max(0, tabs.findIndex(item => item.id === tab))}
             width={w}
             contentFocused={contentFocused}
+            onSelect={!tabReport.sub && !menuHelp.active ? index => goToTab(tabs[index]!.id) : undefined}
+            onActivate={focusContent}
           />
           <Text color={colors.divider.color}>{separator(w)}</Text>
         </Box>

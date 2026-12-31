@@ -17,8 +17,9 @@ function NoticeDetail({notice,readBody}: {notice:RuntimeNotice;readBody?:TraceBo
   return <TraceContent references={notice.trace_refs} read={readBody}>{events=><TraceContent detailRef={notice.detail_ref || ""} readDetail={readBody?.detail}>
     {(saved:unknown)=>{
       const original=saved && typeof saved === "object" && "legacy_record" in saved ? saved.legacy_record : events?.[0];
-      const full=original ? runtimeNoticeFromEvent(original as StreamEvent,true)?.detail : undefined;
-      return <Text dimColor>{full || notice.detail || t({en:"No saved detail",zh:"没有保存的详情"})}</Text>;
+      const full=original ? runtimeNoticeFromEvent(original as StreamEvent,true) : undefined;
+      const entry=full?.detail ? full : notice;
+      return <Text dimColor>{entry.detail_copy ? t(entry.detail_copy) : entry.detail || t({en:"No saved detail",zh:"没有保存的详情"})}</Text>;
     }}
   </TraceContent>}</TraceContent>;
 }
@@ -53,7 +54,7 @@ export function RuntimeNoticeRow({
   // Preserve failure detail, without introducing another disclosure or marker.
   if(notice.kind === "agent_complete" || notice.kind === "agent_terminal") return <Box flexDirection="column">
     <Text dimColor>{actor ? actor + " · " : ""}{label}</Text>
-    {notice.severity === "error" || notice.severity === "warning" ? <Box paddingLeft={geometry.record.indent}>
+    {(notice.severity === "error" || notice.severity === "warning") && notice.detail ? <Box paddingLeft={geometry.record.indent}>
       <NoticeDetail notice={notice} readBody={readBody}/>
     </Box> : null}
   </Box>;

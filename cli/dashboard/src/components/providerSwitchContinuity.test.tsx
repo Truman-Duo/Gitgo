@@ -27,8 +27,11 @@ test('API/model changes and full-screen config preserve the same project reader 
   if(op==='provider.status')return {providers,active_provider:active,failover_enabled:false};
   if(op==='runtime.status')return {daemon_online:true,processes:{},main_conversation:messages,agent_conversations:{},storage:{level:'ok'}};
   if(op==='provider.switch'){active=args.provider_id;model=active==='gpt'?'gpt-model':'deepseek-model';return {active_provider:active,runtime_reload:false};}
-  if(op==='provider.model.options')return {provider_id:active,revision:'revision',model_id:model,models:[{model_id:model},{model_id:'alternate'}]};
-  if(op==='provider.model.select'){model=args.model_id;return {status:'selected',runtime_reload:false};}
+  if(op==='provider.route.options')return {active_provider:active,providers:providers.map(p=>({
+   provider_id:p.id,provider_name:p.name,revision:'revision',model_id:p.id===active?model:p.model_id,
+   models:[{model_id:p.id===active?model:p.model_id,levels:[]},{model_id:'alternate',levels:[]}],
+  }))};
+  if(op==='provider.route.select'){model=args.model_id;return {status:'selected',runtime_reload:false,effective_from:'next_task'};}
   return {};
  }};
  const root=renderSync(<InputProvider><App client={client}/></InputProvider>,{stdin,stdout,stderr,patchConsole:false,exitOnCtrlC:false});
@@ -55,8 +58,8 @@ test('API/model changes and full-screen config preserve the same project reader 
   expect(frame()).toContain('Chat — saved');expect(scrollers(ink.rootNode)[0]).toBe(reader);
   expect(frame()).toContain('Saved prompt detail');
   expect(reader.scrollHeight).toBe(height);expect(Math.abs(reader.renderedScrollTop-before)).toBeLessThanOrEqual(1);
-  await key('/');await key('model');await key('\r');await key('\x1b[B');await key('\r');await wait();
-  expect(calls).toContain('provider.model.select');expect(frame()).toContain('Chat — saved');
+  await key('/');await key('model');await key('\r');await key('\r');await key('\x1b[C');await key('\r');await wait();
+  expect(calls).toContain('provider.route.select');expect(frame()).toContain('Chat — saved');
   expect(scrollers(ink.rootNode)[0]).toBe(reader);expect(Math.abs(reader.renderedScrollTop-before)).toBeLessThanOrEqual(1);
   expect(calls.filter(op=>op==='runtime.chat')).toHaveLength(0);
  }finally{root.unmount();root.cleanup();stdin.destroy();stdout.destroy();stderr.destroy();}

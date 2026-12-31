@@ -26,8 +26,12 @@ from backend.core.i18n import available_languages, load_language
 
 
 def main():
+    if sys.argv[1:2] == ["memory-domain"]:
+        from cli.memory_domains import main as memory_domains
+        return memory_domains(sys.argv[2:])
     parser = argparse.ArgumentParser(
-        description="工作区 -> 备份仓库同步工具"
+        description="工作区 -> 备份仓库同步工具",
+        epilog="项目记忆目录和模型文件权限：gitgo memory-domain --help",
     )
     parser.add_argument(
         "--mode",
@@ -90,6 +94,10 @@ def main():
     parser.add_argument(
         "--index", type=int, default=None,
         help="Trial incoming change 索引（--mode trial --trial-action accept/promote/discard 时使用）",
+    )
+    parser.add_argument(
+        "--expected-revision", default="",
+        help="formal / trial 写入时传回 --json 列表所选行的 revision。交互终端也可当场核对",
     )
     parser.add_argument(
         "--indices",
@@ -323,7 +331,7 @@ def main():
                 sys.exit(1)
             from cli import _cmd_trial
             _cmd_trial(cfg, args.project, args.trial_action,
-                        index=args.index, json_output=args.json)
+                        index=args.index, json_output=args.json, expected_revision=args.expected_revision)
         elif args.mode == "formalize":
             if not args.project:
                 print("错误: --mode formalize 需要 --project NAME 参数")
@@ -403,7 +411,7 @@ def main():
                        formal_index=args.formal_index,
                        message=args.message,
                        new_number=args.new_number,
-                       json_output=args.json)
+                       json_output=args.json, expected_revision=args.expected_revision)
         elif args.mode == "memory":
             if not args.project:
                 print("错误: --mode memory 需要 --project NAME 参数")

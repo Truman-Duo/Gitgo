@@ -68,6 +68,66 @@ def test_task_mechanism_application_routes_exact_task_and_revision(monkeypatch):
         host.close()
 
 
+def test_status_reacquires_canonical_writer_after_eviction_and_rename(tmp_path_factory, monkeypatch):
+    from backend.core.application.process_presentation import ProcessPresentation
+    from backend.core.loop.manager import AgentProcessManager, SessionStore
+    from backend.core.loop.models import RingLevel
+    from backend.core.loop.tools import ToolRegistry
+    from backend.core.storage import get_storage, bindings
+    monkeypatch.setattr(bindings, "_MAX_OWNED_RUNTIMES", 2)
+    ws = tmp_path_factory / "book"
+    ws.mkdir()
+    writer = get_storage(ws)
+    sessions = SessionStore(str(ws), storage=writer)
+    manager = AgentProcessManager()
+    root = manager.fork(None, "supervisor", ToolRegistry([]), 8, RingLevel.RING_0,
+                        actor_kind="supervisor", task_id="root-task")
+    root.session.append_user("check the shelf")
+    root.session.append_assistant("shelf checked")
+    sessions.save_process_checkpoint(root)
+    child = manager.fork(root.process_id, "worker", ToolRegistry([]), 8, RingLevel.RING_3,
+                         task_id="child-task")
+    sessions.save_process_checkpoint(child)
+    host = NativeHost(stdout=io.StringIO(), daemon_factory=FakeDaemon)
+    host.services = SimpleNamespace(
+        project_list=lambda: [{"name": "demo", "workspace": str(ws)}],
+        provider_status=lambda: {"providers": [], "active_provider": ""},
+    )
+
+    def ready():
+        for _ in range(100):
+            data = host._runtime_status("demo")
+            if (data.get("storage") or {}).get("level") != "initializing":
+                return data
+            time.sleep(0.01)
+        pytest.fail("projection never became readable")
+
+    try:
+        before = ready()
+        assert before["main_conversation"] and before["main_conversation"][0]["content"] == "check the shelf"
+        for name in ("a", "b"):
+            other = tmp_path_factory / name
+            other.mkdir()
+            get_storage(other)
+        assert writer._closed
+        current = get_storage(ws)
+        assert current is not writer
+        ProcessPresentation(current).rename(child.process_id, "Short shelf")
+        after = ready()
+        assert (after.get("storage") or {}).get("level") != "blocked"
+        assert after["main_conversation"] == before["main_conversation"]
+        assert after["processes"][child.process_id]["display_name"] == "Short shelf"
+        bindings.release_storage(ws)
+        assert ready()["main_conversation"] == before["main_conversation"]
+        # Directly closing an owned runtime also invalidates it, even if a
+        # binding entry is still present until the next acquisition.
+        get_storage(ws).close()
+        assert ready()["main_conversation"] == before["main_conversation"]
+        assert ready()["processes"][child.process_id]["display_name"] == "Short shelf"
+    finally:
+        host.close()
+
+
 def test_btw_adoption_error_does_not_report_transport_success(monkeypatch):
     host = NativeHost(stdout=io.StringIO())
     monkeypatch.setattr(host, "_get_daemon", lambda *a, **k: SimpleNamespace(
@@ -754,6 +814,34 @@ def test_decision_requires_full_task_process_and_decision_identity():
     host.close()
 
 
+def test_decision_rpc_does_not_replace_the_durable_turn_clock():
+    class ResumedDaemon(FakeDaemon):
+        def send_task(self, command, timeout=300, on_ack=None):
+            complete = super().send_task(command, timeout, on_ack)
+            complete["outcome"].update(duration_ms=153000.0, metadata={"timing": {
+                "request_started_at": "2025-01-10T12:00:00+00:00",
+                "agent_elapsed_ms": 95000.0,
+                "end_to_end_elapsed_ms": 153000.0,
+            }})
+            return complete
+
+    host = NativeHost(stdout=io.StringIO(), daemon_factory=ResumedDaemon)
+    try:
+        result = host._runtime_chat("decision", {
+            "project": "demo", "process_id": "process-1", "task_id": "task-1",
+            "decision_id": "decision-1", "message": "Allow once",
+        }, action="decision")
+        outcome = result["outcome"]
+        timing = outcome["metadata"]["timing"]
+        assert timing["request_started_at"] == "2025-01-10T12:00:00+00:00"
+        assert timing["host_request_started_at"] != timing["request_started_at"]
+        assert timing["agent_elapsed_ms"] == 95000.0
+        assert timing["host_elapsed_ms"] < timing["end_to_end_elapsed_ms"]
+        assert outcome["duration_ms"] == timing["end_to_end_elapsed_ms"] == 153000.0
+    finally:
+        host.close()
+
+
 def test_fresh_session_admission_does_not_reuse_durable_conversation_state():
     class RecordingDaemon(FakeDaemon):
         def send_task(self, command, timeout=300, on_ack=None):
@@ -1005,7 +1093,7 @@ def test_cancel_during_admission_is_remembered_until_process_identity_exists():
     host.close()
 
 
-def test_runtime_status_projects_all_durable_b_processes_while_daemon_is_offline():
+def test_runtime_status_projects_all_durable_b_processes_while_daemon_is_offline(monkeypatch):
     storage = SimpleNamespace(
         read_latest_conversations=lambda: {
             "main_conversation": [{"role": "assistant", "content": "latest"}],
@@ -1027,7 +1115,7 @@ def test_runtime_status_projects_all_durable_b_processes_while_daemon_is_offline
         project_list=lambda: [{"name": "demo", "workspace": "/workspace/demo"}],
         provider_status=lambda: {"providers": [], "active_provider": ""},
     )
-    host._storage_projections["demo"] = storage
+    monkeypatch.setattr("backend.core.storage.peek_storage", lambda *_, **kw: storage)
     result = host._runtime_status("demo")
 
     assert result["daemon_online"] is False
@@ -1037,7 +1125,7 @@ def test_runtime_status_projects_all_durable_b_processes_while_daemon_is_offline
     host.close()
 
 
-def test_runtime_status_degrades_instead_of_hiding_ui_on_storage_corruption():
+def test_runtime_status_degrades_instead_of_hiding_ui_on_storage_corruption(monkeypatch):
     class DamagedStorage:
         def damaged(self):
             raise RuntimeError("database disk image is malformed")
@@ -1052,7 +1140,7 @@ def test_runtime_status_degrades_instead_of_hiding_ui_on_storage_corruption():
         project_list=lambda: [{"name": "demo", "workspace": "/workspace/demo"}],
         provider_status=lambda: {"providers": [], "active_provider": ""},
     )
-    host._storage_projections["demo"] = DamagedStorage()
+    monkeypatch.setattr("backend.core.storage.peek_storage", lambda *_, **kw: DamagedStorage())
     result = host._runtime_status("demo")
 
     assert result["daemon_online"] is False
@@ -1066,10 +1154,15 @@ def test_runtime_status_degrades_instead_of_hiding_ui_on_storage_corruption():
 def test_runtime_status_returns_while_full_storage_projection_opens(monkeypatch):
     release = threading.Event()
     storage = SimpleNamespace()
+    opened = threading.Event()
 
     def slow_open(_workspace):
         release.wait(2)
+        opened.set()
         return storage
+
+    monkeypatch.setattr("backend.core.storage.peek_storage",
+                        lambda *_, **kw: storage if opened.is_set() else None)
 
     host = NativeHost(stdout=io.StringIO(), daemon_factory=FakeDaemon)
     host.services = SimpleNamespace(
@@ -1084,11 +1177,8 @@ def test_runtime_status_returns_while_full_storage_projection_opens(monkeypatch)
     assert result["storage"]["level"] == "initializing"
     assert result["processes"] == {}
     release.set()
-    for _ in range(50):
-        if host._storage_projections.get("demo") is storage:
-            break
-        time.sleep(0.01)
-    assert host._storage_projections.get("demo") is storage
+    assert opened.wait(1)
+    assert host._storage_projection("demo", "/workspace/demo") == (storage, "", False)
     host.close()
 
 

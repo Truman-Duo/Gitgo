@@ -215,7 +215,7 @@ class UpdatePreparationService:
             "rollback": store.rollback_selection(), "can_request_rollback": False,
             "apply_strategy": strategy(store), "pending_restart": pending_status(store)}
         result["can_request_rollback"] = result["rollback"] is not None and request_available(store)
-        blocker = store.rollback_blocker()
+        blocker = None if result["rollback"] else store.rollback_blocker()
         if blocker: result["blockers"].append(blocker)
         if not request_available(store): result["blockers"].append("UPDATE_HANDOFF_REQUIRED")
         if not platform_ready(store): result["blockers"].append("UPDATE_SCOPE_UNAVAILABLE")

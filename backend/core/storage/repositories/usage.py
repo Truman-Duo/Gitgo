@@ -2,7 +2,8 @@
 from __future__ import annotations
 from datetime import datetime, timezone, timedelta
 from .ports import UsagePort
-from ..support import _encode_page_cursor, _decode_page_cursor
+from ..models import StorageReferenceMissing
+from ..support import _encode_page_cursor, _decode_page_cursor, outcome_duration_fields
 
 def read_task_usage(self: UsagePort, *, limit: int = 100, cursor: str = "", day_offset_minutes: int = 0) -> dict:
     """Return authoritative root-task usage without reading verbose traces."""
@@ -25,7 +26,10 @@ def read_task_usage(self: UsagePort, *, limit: int = 100, cursor: str = "", day_
             """SELECT task_id, process_id, task_kind, status, provider_calls,
                       input_tokens, output_tokens, cache_read_tokens,
                       cache_write_tokens, duration_ms, tool_calls,
-                      created_at, updated_at
+                      created_at, updated_at,
+                      CASE WHEN duration_ms <= 0 THEN
+                          (SELECT outcome_ref FROM tasks WHERE tasks.task_id=task_usage.task_id)
+                      END AS _duration_source
                FROM task_usage WHERE parent_process_id=''
                ORDER BY updated_at DESC, task_id DESC""",
         ).fetchall()
@@ -65,7 +69,7 @@ def read_task_usage(self: UsagePort, *, limit: int = 100, cursor: str = "", day_
             "output_tokens": int(used.get("reported_output_tokens", 0) or 0),
             "cache_read_tokens": int(used.get("reported_cache_read_tokens", 0) or 0),
             "cache_write_tokens": int(used.get("reported_cache_write_tokens", 0) or 0),
-            "duration_ms": float(outcome.get("duration_ms", 0.0) or 0.0),
+            **outcome_duration_fields(outcome),
             "tool_calls": int(outcome.get("tool_calls_executed", 0) or 0),
             "created_at": str(row["created_at"] or ""),
             "updated_at": str(row["updated_at"] or ""),
@@ -73,7 +77,7 @@ def read_task_usage(self: UsagePort, *, limit: int = 100, cursor: str = "", day_
         legacy_tasks.append(item)
         summary["task_count"] += 1
         for key in keys[1:]:
-            summary[key] += item[key]
+            summary[key] += item.get(key, 0)
     input_tokens = summary["input_tokens"]
     summary["cache_hit_ratio"] = (
         round(summary["cache_read_tokens"] / input_tokens, 4)
@@ -105,6 +109,22 @@ def read_task_usage(self: UsagePort, *, limit: int = 100, cursor: str = "", day_
             str(item.get("updated_at") or ""), str(item.get("task_id") or ""),
         ) < page_after]
     page = task_rows[:bounded]
+    # The historical usage index is NOT NULL DEFAULT 0. Only ambiguous rows
+    # on the requested page need the original outcome, never the event trace.
+    for item in page:
+        if "_duration_source" not in item:
+            continue
+        source = item.pop("_duration_source")
+        if item["duration_ms"] > 0:
+            continue
+        item.pop("duration_ms")
+        if source:
+            try:
+                outcome = self._read_json_blob(str(source))
+            except StorageReferenceMissing:
+                continue
+            if isinstance(outcome, dict):
+                item.update(outcome_duration_fields(outcome))
     has_more = len(task_rows) > bounded
     next_cursor = (
         _encode_page_cursor(

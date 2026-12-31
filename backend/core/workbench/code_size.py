@@ -67,17 +67,8 @@ def _excluded(name, excluded):
 
 
 def _git_names(root, include_untracked):
-    from backend.core.loop.worktree import AgentWorktreeManager, WorktreeError
-    args = ("ls-files", "-z", "--cached")
-    if include_untracked:
-        args += ("--others", "--exclude-standard")
-    try:
-        raw = AgentWorktreeManager._git_bytes(root, *args, timeout_seconds=12)
-    except WorktreeError as exc:
-        raise ValueError("Protected Git inventory is unavailable: " + str(exc)) from exc
-    if len(raw) > 2_000_000:
-        raise ValueError("Git inventory exceeds the code-size scan budget")
-    return sorted({os.fsdecode(name) for name in raw.split(b"\0") if name})
+    from backend.core.loop.git_inventory import git_names
+    return sorted(set(git_names(root, others=include_untracked)))
 
 
 def _directory_names(root, directory, excluded, cancel):

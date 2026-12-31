@@ -267,58 +267,10 @@ def _cmd_daemon(cfg: Config, project_name: str, commit_message: str | None,
 
 
 def _cmd_trial(cfg: Config, project_name: str, action: str,
-               index: int | None = None, json_output: bool = False):
-    """--mode trial: 三叉决策操作"""
-    from backend.models import TrialAction
-
-    session = _init_session(cfg, project_name, json_output=json_output)
-
-    if action == "list":
-        if not session.incoming_changes:
-            if json_output:
-                print(json.dumps([]))
-            else:
-                print("无 Trial incoming changes")
-            return
-        if json_output:
-            result = []
-            for i, c in enumerate(session.incoming_changes):
-                result.append({
-                    "index": i,
-                    "hash": c.hash,
-                    "message": c.message,
-                    "author": c.author,
-                    "date": c.timestamp,
-                    "triage": c.triage.value,
-                })
-            print(json.dumps(result, indent=2, ensure_ascii=False))
-        else:
-            print(f"共 {len(session.incoming_changes)} 个 Trial incoming changes:\n")
-            for i, c in enumerate(session.incoming_changes):
-                tag = {"ACCEPTED": "[✓]", "PROMOTED": "[↑]", "DISCARDED": "[✗]"}
-                status = tag.get(c.triage.name, "[ ]")
-                print(f"  [{i}] {status} {c.hash[:12]}  {c.message.split(chr(10))[0][:60]}")
-                print(f"      author: {c.author}  date: {c.timestamp}")
-            print()
-
-    elif action in ("accept", "promote", "discard"):
-        if index is None:
-            msg = "错误: --index N 参数必填" if not json_output else \
-                  json.dumps({"error": "INDEX_REQUIRED", "message": "--index N required"})
-            print(msg)
-            sys.exit(1)
-        ok = session.step_triage_incoming(index, action)
-        if json_output:
-            print(json.dumps({"result": "ok" if ok else "fail", "action": action, "index": index}))
-        else:
-            action_cn = {"accept": "Accept", "promote": "Promote", "discard": "Discard"}
-            print(f"[{'OK' if ok else 'FAIL'}] {action_cn.get(action, action)} 完成")
-        if not ok:
-            sys.exit(1)
-    else:
-        print(f"错误: 未知 trial 操作: {action}" if not json_output else
-              json.dumps({"error": "UNKNOWN_ACTION", "action": action}))
-        sys.exit(1)
+               index: int | None = None, json_output: bool = False, *, expected_revision: str = ""):
+    from .legacy_changes import run_legacy
+    return run_legacy(cfg, project_name, "trial", action, index,
+                      json_output=json_output, expected_revision=expected_revision)
 
 
 def _cmd_formalize(cfg: Config, project_name: str, indices: str | None = None,
@@ -804,6 +756,7 @@ def _build_formalize_context(session: "SyncSession", indices_str: str = "") -> d
 def _build_triage_context(session: "SyncSession") -> dict:
     """收集 triage context：incoming changes + diff 统计 + release 上下文。"""
     from backend.core.operations.diff import get_diff_summary
+    from backend.core.publish.legacy import selection_revision
 
     incoming = []
     for i, ch in enumerate(session.incoming_changes):
@@ -817,6 +770,7 @@ def _build_triage_context(session: "SyncSession") -> dict:
         incoming.append({
             "index": i,
             "hash": ch.hash,
+            "revision": selection_revision(session, i, trial=True),
             "message": ch.message,
             "author": ch.author,
             "date": ch.timestamp,

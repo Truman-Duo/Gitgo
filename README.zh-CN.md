@@ -8,7 +8,7 @@
 <p align="center">Gitgo 在同一个终端环境中整合任务编排、版本和资产维护管理、项目记忆与工作台。你可以用自然语言交代工作，核对实际改动与验证结果，再沿着同一项目的记录继续推进。</p>
 
 <p align="center">
-  <a href="https://github.com/Truman-Duo/Gitgo/releases/tag/v1.0.0-alpha.3.2.1"><img src="./assets/brand/readme/preview.png" height="22" alt="预览版 Alpha 3.2.1"></a>
+  <a href="https://github.com/Truman-Duo/Gitgo/releases/tag/v1.0.0-alpha.3.3"><img src="./assets/brand/readme/preview.svg" height="22" alt="预览版 Alpha 3.3"></a>
   <a href="./LICENSE.md"><img src="./assets/brand/readme/license.png" height="22" alt="Apache-2.0 许可"></a>
   <br>
   <a href="#快速开始"><img src="./assets/brand/readme/windows.png" height="22" alt="Windows x64"></a>
@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Truman-Duo/Gitgo/releases/tag/v1.0.0-alpha.3.2.1">下载</a> ·
+  <a href="https://github.com/Truman-Duo/Gitgo/releases/tag/v1.0.0-alpha.3.3">下载</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#当前各部分的能力界限">能力界限</a> ·
   <a href="./docs/README.md">文档</a> ·
@@ -75,7 +75,7 @@ block-beta
 
 ## 当前各部分的能力界限
 
-以下以 [Alpha 3.2.1 公开预览](https://github.com/Truman-Duo/Gitgo/releases/tag/v1.0.0-alpha.3.2.1)为准。
+以下以 [Alpha 3.3 公开预览](https://github.com/Truman-Duo/Gitgo/releases/tag/v1.0.0-alpha.3.3)为准。
 
 | 部分 | 当前范围 |
 | --- | --- |
@@ -86,7 +86,7 @@ block-beta
 
 ## 快速开始
 
-1. 从 [Alpha 3.2.1 发布页](https://github.com/Truman-Duo/Gitgo/releases/tag/v1.0.0-alpha.3.2.1)下载适合的平台包。预览版提供 Windows x64、macOS 26 ARM64 和 Linux x86_64 / ARM64。[安装说明](./docs/INSTALL.md)
+1. 从 [Alpha 3.3 发布页](https://github.com/Truman-Duo/Gitgo/releases/tag/v1.0.0-alpha.3.3)下载适合的平台包。预览版提供 Windows x64、macOS 26 ARM64 和 Linux x86_64 / ARM64。[安装说明](./docs/INSTALL.md)
 2. 启动 Gitgo，在 `/config` 添加模型服务商和模型。[配置说明](./docs/CONFIGURATION.md)
 3. 打开项目目录，试着问「核对本轮的执行结果，整理一份说明，并列出还需核验的事项」。
 
@@ -98,7 +98,7 @@ block-beta
 .\run_dashboard_native.bat
 ```
 
-启动后可以在 `/config` 配置模型服务商和模型。
+启动后可以在 `/config` 配置模型服务商和模型。在 `/prefs work` 选择终端、编辑器和搜索服务。在项目列表页使用 `/version` 查看版本和更新选项。
 
 ## 文档与验证
 

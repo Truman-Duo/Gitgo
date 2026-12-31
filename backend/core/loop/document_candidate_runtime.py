@@ -16,7 +16,7 @@ from .file_candidate_runtime import FileCandidateRuntime
 
 class DocumentCandidateRuntime(FileCandidateRuntime):
     def render(self, specification, suffix):
-        from backend.core.sandbox_access import WorkspaceAccess, native_runtime_access
+        from backend.core.sandbox_access import WorkspaceAccess, native_document_runtime_access
         from .execution_contract import NativeInvocation
         from .read_approval import native_cleanup_pending, runtime_cleanup_report
         if native_cleanup_pending(self.ctx.process):
@@ -33,11 +33,12 @@ class DocumentCandidateRuntime(FileCandidateRuntime):
             from .candidate_workspace import prepare_candidate_home
             prepare_candidate_home(stage)
             if os.name == "nt":
-                runtimes, shallow = native_runtime_access()
+                runtimes, shallow = native_document_runtime_access(suffix)
                 record = self.storage.paths.project_root / "sandbox_access" / (stage.name + ".json")
                 record.parent.mkdir(parents=True, exist_ok=True)
                 access = WorkspaceAccess(stage, runtimes, record, shallow_runtimes=shallow,
-                    private_temp_roots=[stage / '.gitgo/sandbox/home/Temp'])
+                    private_temp_roots=[stage / '.gitgo/sandbox/home/Temp'],
+                    reuse_runtime_pins=True)
                 access.prepare()
             args = {**specification, "path": "candidate" + suffix, "_workspace": str(stage)}
             invocation = NativeInvocation.compile("document_render", args, 120,
@@ -73,6 +74,11 @@ class DocumentCandidateRuntime(FileCandidateRuntime):
                 cleanup_ok = self.last_render.get("cleanup", {}).get("complete") is True
                 self.last_render["access_retired"] = cleanup_ok
             finally:
+                if access is not None:
+                    # Unconfirmed cleanup retains the stage and journal, never
+                    # optional runtime handles (including a failed close).
+                    access.release_runtime_pins()
+                    self.last_render["sandbox_access"] = dict(access.timings)
                 if cleanup_ok and stage.resolve().parent == root and not stage.is_symlink():
                     shutil.rmtree(stage)
         return raw

@@ -10,6 +10,8 @@ from backend.core.prompt_templates import load_prompt
 from .provider_protocol import deterministic_hash
 
 COMPACT_CONTRACT_CHARS = 2048
+_CALL_SHAPE_KEYS = ("type", "required", "enum", "additionalProperties")
+_INPUT_LIMITS = ("minLength", "maxLength", "minimum", "maximum", "minItems", "maxItems")
 
 
 def tool_behavior(tool):
@@ -19,6 +21,8 @@ def tool_behavior(tool):
     }
     if tool.immediate_interface:
         behavior["immediate_interface"] = True
+    if operations := getattr(tool, "immediate_operations", ()):
+        behavior["immediate_operations"] = list(operations)
     return behavior
 
 
@@ -35,12 +39,12 @@ def tool_detail_definition(tool, args=None):
     return definition
 
 
-def _call_shape(schema):
-    shape = {key: schema[key] for key in ("type", "required", "enum", "additionalProperties") if key in schema}
+def _call_shape(schema, shape_keys):
+    shape = {key: schema[key] for key in shape_keys if key in schema}
     if "properties" in schema:
-        shape["properties"] = {name: _call_shape(item) for name, item in schema["properties"].items()}
+        shape["properties"] = {name: _call_shape(item, shape_keys) for name, item in schema["properties"].items()}
     if isinstance(schema.get("items"), dict):
-        shape["items"] = _call_shape(schema["items"])
+        shape["items"] = _call_shape(schema["items"], shape_keys)
     return shape
 
 
@@ -55,6 +59,11 @@ def contract_overview(definition):
     properties = schema.get("properties") or {}
     required = list(schema.get("required") or [])
     primary = list(dict.fromkeys(required + (["operation"] if "operation" in properties else [])))
+    # A direct policy proposal needs its payload as well as its operation.
+    # Do not advertise fields that belong only to other on-demand operations.
+    if ("propose_execution_policy" in behavior.get("immediate_operations", ())
+            and "execution_policy" in properties and "execution_policy" not in primary):
+        primary.append("execution_policy")
     basics = {}
     for name in primary:
         item = properties.get(name) or {}
@@ -63,16 +72,24 @@ def contract_overview(definition):
             basics[name]["enum"] = deepcopy(item["enum"])
     purpose = str(definition.get("description") or "").split("\n", 1)[0][:240]
     if immediate:
-        # Preserve the input shape. The exact limits and manual remain
-        # discoverable and the original pipeline still checks every argument.
-        compact = {**definition, "description": purpose, "parameters": _call_shape(schema)}
-        if len(json.dumps(compact, ensure_ascii=False, separators=(",", ":"))) <= COMPACT_CONTRACT_CHARS:
-            return compact
-    return {"name": definition["name"], "description": purpose,
-            "parameters": {"type": "object", "properties": basics, "required": required},
-            "optional_parameters": [name for name in properties if name not in primary],
-            "runtime_behavior": deepcopy(definition.get("runtime_behavior") or {}),
-            "detail_state": "on_demand", "contract_digest": deterministic_hash(definition)}
+        # Keep input limits when they fit. The complete input shape takes
+        # priority in tight budgets, and the full schema remains discoverable.
+        # For nested immediate interfaces prefer all names, types, enums
+        # and required fields to a list of bare optional parameter names.
+        # The complete schema remains authoritative at discovery/execution.
+        for keys in (_CALL_SHAPE_KEYS + _INPUT_LIMITS, _CALL_SHAPE_KEYS, ("type", "required", "enum")):
+            compact = {**definition, "description": purpose, "parameters": _call_shape(schema, keys)}
+            if len(json.dumps(compact, ensure_ascii=False, separators=(",", ":"))) <= COMPACT_CONTRACT_CHARS:
+                return compact
+    overview = {"name": definition["name"], "description": purpose,
+                "parameters": {"type": "object", "properties": basics, "required": required},
+                "runtime_behavior": deepcopy(behavior), "detail_state": "on_demand",
+                "contract_digest": deterministic_hash(definition)}
+    # A flat optional list mixes parameters of unrelated operations. For a
+    # direct operation show its example. Full details remain discoverable.
+    if not behavior.get("immediate_operations"):
+        overview["optional_parameters"] = [name for name in properties if name not in primary]
+    return overview
 
 
 def visible_tool_contracts(messages, session_id):
@@ -107,7 +124,14 @@ def required_tool_context(process, calls, tools):
         tool = tools.get(call["name"])
         if tool is None or tool.immediate_interface:
             continue  # Direct invocations use the ordinary Pipeline.
-        definition = tool_detail_definition(tool, call.get("args") or {})
+        args = call.get("args") or {}
+        direct = getattr(tool, "immediate_operations", ())
+        if isinstance(args, dict) and (args.get("operation") in direct
+                or ("propose_execution_policy" in direct and is_policy_proposal(call))):
+            # Send malformed proposals through validation too. A detail lookup
+            # alone cannot record that subsequent work must wait for correction.
+            continue
+        definition = tool_detail_definition(tool, args)
         if tool.detail_description is None:
             overview = contract_overview(definition)
             exposed = snapshot['runtime.tool_contracts'].get(tool.name)
@@ -126,11 +150,30 @@ def required_tool_context(process, calls, tools):
     return required
 
 
+def is_policy_proposal(call):
+    """A misplaced policy payload is an attempted change, never a status query."""
+    args = call.get("args")
+    return (call.get("name") == "task_mechanism" and isinstance(args, dict)
+            and (args.get("operation") == "propose_execution_policy" or args.get("execution_policy") is not None))
+
+
+def mixed_policy_proposal(calls):
+    """Identify an invalid proposal batch in the normalized tool protocol."""
+    return len(calls) > 1 and any(map(is_policy_proposal, calls))
+
+
+POLICY_PROPOSAL_RETRY = (
+    "These calls have not started. Submit one task_mechanism proposal alone "
+    "and wait for user acceptance before any dependent work."
+)
+
+
 def provide_tool_context(process, calls, required, emit=None):
     """Pair an unexecuted intent with details before requesting refinement."""
     session = process.session
     supplied = set()
-    instruction = load_prompt("runtime/tool_context_wait").strip()
+    instruction = (POLICY_PROPOSAL_RETRY if mixed_policy_proposal(calls)
+                   else load_prompt("runtime/tool_context_wait").strip())
     for index, call in enumerate(calls):
         name = call["name"]
         data = {"kind": "tool_contract_wait", "tool_name": name,

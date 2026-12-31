@@ -13,6 +13,13 @@ def current_tool_call_identity(process):
     return scope.get("call_identity") or (scope["execution_id"], scope["call_index"])
 
 
+def current_queued_approval(process):
+    scope = _SCOPE.get()
+    if scope is not None and scope["ctx"].process is process:
+        return scope["queued_approval"]
+    return None
+
+
 def current_native_records(ctx):
     scope = _SCOPE.get()
     return scope["records"] if scope is not None and scope["ctx"] is ctx else []
@@ -94,9 +101,15 @@ def check_native_recovery(ctx):
 
 
 @contextmanager
-def native_invocation_scope(ctx, execution_id, call_index, *, call_identity=None):
+def native_invocation_scope(ctx, execution_id, call_index, *, call_identity=None, approval_id=None):
+    # A composite's leaf runs in its caller's context. Keep the approval on
+    # that root call, even though the leaf has its own execution ID.
+    parent = _SCOPE.get()
+    approval = (execution_id, approval_id) if approval_id else None
+    if parent is not None and parent["ctx"] is ctx:
+        approval = parent["queued_approval"]
     scope = {"ctx": ctx, "execution_id": execution_id, "call_index": call_index, "records": [],
-             "blockers": [], "call_identity": call_identity}
+             "blockers": [], "call_identity": call_identity, "queued_approval": approval}
     token = _SCOPE.set(scope)
     try:
         yield scope

@@ -91,7 +91,7 @@ def image(files):
                                 for name, mode, _, raw in files), tuple(sorted(directories)))
 
 
-def filtered_tree(git, files, configuration, method):
+def filtered_tree(git, files, configuration, method, *, working_paths=None):
     outbound = configuration["outbound_policy"]
     fingerprints = {private_content_fingerprint(raw) for name, _, _, raw in files if is_ai_config_file(name)}
     selected, omitted = [], []
@@ -110,15 +110,25 @@ def filtered_tree(git, files, configuration, method):
                 if transformed != raw:
                     if method == "ff":
                         raise PublishError("PUBLISH_FF_REQUIRES_FILTERING")
-                    blob = git.binary(["hash-object", "-w", "--stdin"], transformed).decode().strip()
-                    if not OID.fullmatch(blob):
-                        raise PublishError("PUBLISH_TREE_UNAVAILABLE")
-                    row = (name, row[1], blob, transformed)
+                    row = (name, row[1], "", transformed)
             selected.append(row)
     if omitted and method == "ff":
         raise PublishError("PUBLISH_FF_REQUIRES_FILTERING")
+    if working_paths is not None:
+        # Worktree bytes are not yet Git objects. Do not persist material that
+        # failed the outbound policy or silently transform an unselected file.
+        if omitted or any(not blob and name not in working_paths for name, _, blob, _ in selected):
+            raise PublishError("PUBLISH_SELECTION_FILTERED")
+        if privacy(selected, configuration)["outcome"] != "passed":
+            raise PublishError("PUBLISH_PRIVACY_BLOCKED")
     if not selected:
         raise PublishError("PUBLISH_EMPTY_TREE")
+    for index, (name, mode, blob, raw) in enumerate(selected):
+        if not blob:
+            blob = git.binary(["hash-object", "-w", "--stdin"], raw).decode().strip()
+            if not OID.fullmatch(blob):
+                raise PublishError("PUBLISH_TREE_UNAVAILABLE")
+            selected[index] = (name, mode, blob, raw)
     return write_tree(git, selected), selected, omitted
 
 

@@ -27,15 +27,15 @@ export const ContractTab = memo(function ContractTab({ contract, width }: Props)
       </Box>
       <Text bold>{t({en:"Tech Stack",zh:"技术栈"})}</Text>
       <Text dimColor>{ts}</Text>
-      <Box marginTop={1}>
+      <Box marginTop={1} flexDirection="column">
         <Text bold>{t({en:"Features",zh:"功能"})} ({features.length})</Text>
-        {features.slice(0, 10).map((f: any, i: number) => (
-          <Text key={i} dimColor>{"  "}{f.name || f}</Text>
+        {features.map((f: any, i: number) => (
+          <Text key={i} dimColor>{"  "}{typeof f==="string" ? f : f?.name || f?.location || t({en:"Unnamed feature",zh:"未命名功能"})}</Text>
         ))}
       </Box>
-      <Box marginTop={1}>
+      <Box marginTop={1} flexDirection="column">
         <Text bold color={colors.danger}>{t({en:"Constraints",zh:"约束"})} ({constraints.length})</Text>
-        {constraints.slice(0, 10).map((c: any, i: number) => (
+        {constraints.map((c: any, i: number) => (
           <Text key={i} dimColor>{"  "}{c.name || c}</Text>
         ))}
       </Box>

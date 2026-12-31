@@ -87,6 +87,9 @@ export type UseTextInputReturn = {
 };
 
 type State = { value: string; cursor: number };
+// Opening prefilled text and replacing it follow the same insertion rule.
+// Existing scoped drafts restore their saved caret, including position zero.
+const atEnd = (value: string): State => ({value, cursor: value.length});
 
 /** Apply a TextOp (from input/keymap.ts) to a useTextInput buffer. */
 export function applyTextOp(op: TextOp, buf: UseTextInputReturn): void {
@@ -108,7 +111,7 @@ export function applyTextOp(op: TextOp, buf: UseTextInputReturn): void {
 }
 
 export function useTextInput(initialValue = "", scopeKey = "default"): UseTextInputReturn {
-  const [state, setState] = useState<State>({ value: initialValue, cursor: 0 });
+  const [state, setState] = useState<State>(() => atEnd(initialValue));
   const pastes = useRef(new PromptPasteStore());
   const scope = useRef(scopeKey), latest = useRef(state);
   latest.current=state;
@@ -118,7 +121,7 @@ export function useTextInput(initialValue = "", scopeKey = "default"): UseTextIn
     drafts.current.set(scope.current,{state:latest.current,pastes:pastes.current});
     const next=drafts.current.get(scopeKey);
     scope.current=scopeKey;pastes.current=next?.pastes??new PromptPasteStore();
-    setState(next?.state??{value:initialValue,cursor:initialValue.length});
+    setState(next?.state ?? atEnd(initialValue));
   },[scopeKey,initialValue]);
 
   const boundaries = useCallback((value: string): number[] => {
@@ -274,7 +277,7 @@ export function useTextInput(initialValue = "", scopeKey = "default"): UseTextIn
 
   const setValue = useCallback((text: string) => {
     if (!text) pastes.current.clear();
-    setState({ value: text, cursor: text.length });
+    setState(atEnd(text));
   }, []);
 
   const materialize = useCallback((displayValue = state.value) => pastes.current.materialize(displayValue), [state.value]);
@@ -286,7 +289,7 @@ export function useTextInput(initialValue = "", scopeKey = "default"): UseTextIn
     // and prevents the user from reviewing the draft in the bar.
     pastes.current.clear();
     const normalized = text.replace(/\r\n?/g, "\n");
-    setState({value: normalized, cursor: normalized.length});
+    setState(atEnd(normalized));
   }, []);
 
   const safeCursor = Math.max(0, Math.min(state.value.length, state.cursor));

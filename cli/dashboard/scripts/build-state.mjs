@@ -2,7 +2,7 @@ import {createHash} from 'node:crypto';
 import {existsSync, readdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 
-const directories = ['src', 'vendor/ink/src', 'scripts'];
+const directories = ['src', 'vendor/ink/src', 'vendor/gitgo-math', 'scripts'];
 const files = ['package.json', 'bun.lock', 'tsconfig.json', 'vendor/ink/package.json', '../../backend/resources/keyboard/actions.json'];
 
 /** Source-launch freshness only. Release executables do not run this launcher. */

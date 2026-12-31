@@ -104,3 +104,53 @@ def test_old_checkpoint_context_meter_is_reconstructed_from_session(tmp_path_fac
             for item in root["context"]["breakdown"]["sections"]
         ) == root["estimated_tokens"]
         assert root["cache_summary"]["eligible_hit_ratio"] == 0.9
+
+
+def test_prior_approval_stop_is_shown_only_for_its_original_answer_and_receipt(tmp_path_factory):
+    from copy import deepcopy
+    from backend.core.loop.decision_timeline import approved_stop
+
+    identity = {"task_id": "task", "decision_id": "asking", "process_id": "a", "kind": "permission"}
+    asked = {**request("asking", 1), **identity, "permission_request": {"tool_name": "read_file"}}
+    allowed = {**identity, "event": "user_decision_received", "answer": "Allow once",
+               "approval_grant_id": "grant", "selected_action": "allow_once"}
+    fact = {"task_id": "task", "tool_call_id": "first", "decision_id": "asking",
+            "execution_state": "not_started", "policy_revision": 2, "user_action": "allow_once"}
+    result = {"role": "tool", "message_type": "tool_result", "is_error": True,
+              "tool_call_id": "first", "_tool_name": "read_file", "content": "redacted",
+              "receipt": {"tool_name": "read_file", "succeeded": False, "execution_state": "not_started",
+                          "error_code": "TASK_EXECUTION_POLICY_DENIED", "approval_before_policy_denial": fact}}
+    before = deepcopy((asked, allowed, result))
+    workspace = tmp_path_factory / "approved-policy-stop"
+    workspace.mkdir()
+    snapshot = {
+        "process_id": "a", "session_id": "s", "task_id": "task", "parent_id": None,
+        "actor_kind": "supervisor", "task_kind": "answer", "status": "completed",
+        "messages": [{"role": "user", "content": "Read the files"}, result],
+        "session_metadata": {"host_ledger": [asked, allowed, request("different", 2)]},
+        "result": {"status": "completed", "response": "Done"},
+    }
+    with StorageRuntime(workspace) as storage:
+        storage.save_agent_checkpoint(snapshot)
+    with StorageRuntime(workspace) as reopened:
+        cards = [item for item in reopened.read_latest_conversations()["main_conversation"]
+                 if item.get("decision")]
+    assert len(cards) == 2 and "decision_stop" not in cards[1]
+    assert cards[0]["decision_stop"] == {**fact, "process_id": "a", "tool_name": "read_file"}
+    assert "grant" not in str(cards[0]) and "redacted" not in str(cards)
+    assert cards[0]["decision_answer"] == "Allow once"
+    assert "decision_stop" not in cards[0]["decision"]
+
+    assert approved_stop(result, "other") is None
+    for change in ({"tool_call_id": "other"}, {"is_error": False}, {"message_type": "text"},
+                   {"_tool_name": "other"}, {"receipt": None}):
+        assert approved_stop({**result, **change}, "task") is None
+    for change in ({"error_code": "TOOL_PERMISSION_DENIED"}, {"execution_state": "unknown"},
+                   {"succeeded": True}, {"native_invocations": [{"id": "a"}]}, {"launch_state": "started"},
+                   {"approval_before_policy_denial": "invalid"}, {"approval_before_policy_denial": {**fact, "policy_revision": True}}):
+        assert approved_stop({**result, "receipt": {**result["receipt"], **change}}, "task") is None
+    for change in ({"process_id": "other"}, {"task_id": "other"}, {"selected_action": "deny"},
+                   {"kind": "choice"}, {"approval_grant_id": ""}):
+        timeline = decision_timeline([asked, {**allowed, **change}], stopped={"asking": approved_stop(result, "task")})
+        assert "decision_stop" not in timeline[0]
+    assert (asked, allowed, result) == before

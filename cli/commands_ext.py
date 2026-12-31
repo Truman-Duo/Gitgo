@@ -360,80 +360,11 @@ def _cmd_formal(cfg: Config, project_name: str, action: str,
                 formal_index: int | None = None,
                 message: str | None = None,
                 new_number: int | None = None,
-                json_output: bool = False):
-    """--mode formal: 管理 formal commits（list/delete/edit/dissolve/clear-sources）"""
-    session = _init_session(cfg, project_name, json_output=json_output)
-
-    if action == "list":
-        if not session.formal_commits:
-            if json_output:
-                print(json.dumps([]))
-            else:
-                print("（无 formal commits）")
-            return
-        if json_output:
-            result = [
-                {
-                    "index": i,
-                    "prefix": fc.prefix,
-                    "number": fc.number,
-                    "message": fc.message,
-                    "synced": fc.synced,
-                    "pushed": fc.pushed,
-                    "is_incoming": fc.is_incoming,
-                    "sources_cleared": fc.sources_cleared,
-                    "source_indices": sorted(fc.source_indices),
-                    "created_at": fc.created_at,
-                }
-                for i, fc in enumerate(session.formal_commits)
-            ]
-            print(json.dumps(result, indent=2, ensure_ascii=False))
-        else:
-            for i, fc in enumerate(session.formal_commits):
-                status = []
-                if fc.synced:
-                    status.append("synced")
-                if fc.pushed:
-                    status.append("pushed")
-                if fc.is_incoming:
-                    status.append("incoming")
-                st = ",".join(status) if status else "draft"
-                print(f"  [{i}] [{fc.prefix}-{fc.number}] ({st})")
-                print(f"      {fc.message.split(chr(10))[0][:80]}")
-        return
-
-    # 写操作需要索引
-    if formal_index is None:
-        msg = f"错误: --formal-index 不能为空（action={action}）"
-        if json_output:
-            print(json.dumps({"result": "fail", "error": msg}))
-        else:
-            print(msg)
-        sys.exit(1)
-
-    ok = False
-    if action == "delete":
-        ok = session.step_delete_formal(formal_index)
-    elif action == "edit-message":
-        if not message:
-            print("错误: --message 不能为空（action=edit-message）")
-            sys.exit(1)
-        ok = session.step_edit_formal_message(formal_index, message)
-    elif action == "edit-number":
-        if new_number is None:
-            print("错误: --new-number 不能为空（action=edit-number）")
-            sys.exit(1)
-        ok = session.step_edit_formal_number(formal_index, new_number)
-    elif action == "dissolve":
-        ok = session.step_dissolve_formal(formal_index)
-    elif action == "clear-sources":
-        ok = session.step_clear_formal_sources(formal_index)
-
-    if json_output:
-        print(json.dumps({"result": "ok" if ok else "fail", "action": action,
-                          "index": formal_index}))
-    else:
-        print(f"[{'OK' if ok else 'FAIL'}] {action} formal[{formal_index}]")
+                json_output: bool = False, *, expected_revision: str = ""):
+    from .legacy_changes import run_legacy
+    return run_legacy(cfg, project_name, "formal", action, formal_index,
+                      json_output=json_output, expected_revision=expected_revision,
+                      message=message, new_number=new_number)
 
 
 # ── Memory 快照管理 ───────────────────────────────────────

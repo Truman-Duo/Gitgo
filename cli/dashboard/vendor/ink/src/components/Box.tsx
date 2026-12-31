@@ -28,8 +28,9 @@ export type Props = Except<Styles, 'textWrap'> & {
    * ancestors; call `event.stopImmediatePropagation()` to stop bubbling.
    */
   onClick?: (event: ClickEvent) => void;
-  /** Repeated action clicks stay clicks; ordinary text retains multi-click selection. */
-  clickMode?: 'action' | 'text';
+  /** Text actions keep selection while highlighting actionable text on hover. */
+  onActionAt?: (col: number, row: number) => number | undefined;
+  clickMode?: 'action' | 'text' | 'text-action';
   onFocus?: (event: FocusEvent) => void;
   onFocusCapture?: (event: FocusEvent) => void;
   onBlur?: (event: FocusEvent) => void;
@@ -64,6 +65,7 @@ function Box({
   tabIndex,
   autoFocus,
   onClick,
+  onActionAt,
   clickMode,
   onFocus,
   onFocusCapture,
@@ -103,7 +105,8 @@ function Box({
       tabIndex={tabIndex}
       autoFocus={autoFocus}
       onClick={onClick}
-      clickMode={clickMode}
+      onActionAt={onActionAt}
+      clickMode={clickMode ?? (onClick ? 'action' : undefined)}
       onFocus={onFocus as unknown as (event: React.FocusEvent<Element, Element>) => void}
       onFocusCapture={onFocusCapture as unknown as (event: React.FocusEvent<Element, Element>) => void}
       onBlur={onBlur as unknown as (event: React.FocusEvent<Element, Element>) => void}

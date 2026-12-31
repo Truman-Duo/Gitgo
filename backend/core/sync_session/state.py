@@ -63,6 +63,12 @@ def _validate(data):
     from .models import SessionStage
     if not isinstance(data.get("stage", "IDLE"), str) or data.get("stage", "IDLE") not in SessionStage.__members__:
         raise GovernanceStateUnavailable()
+    if "trial_review" in data:
+        review = data["trial_review"]
+        if (not isinstance(review, dict) or not isinstance(review.get("source"), str)
+                or not isinstance(review.get("processed"), list)
+                or not all(isinstance(oid, str) for oid in review["processed"])):
+            raise GovernanceStateUnavailable()
     for row in data.get("formal_commits", []):
         if (not isinstance(row, dict) or not isinstance(row.get("message"), str)
                 or not isinstance(row.get("prefix"), str)

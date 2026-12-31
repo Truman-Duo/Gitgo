@@ -4,7 +4,7 @@ from backend.core.loop.provider_identity import recorded_model_id
 from ..transactions import authoritative_transaction
 from ..models import StorageReferenceMissing
 from .ports import PresentationPort
-from ..support import _utc_now, _estimate_durable_session_tokens, _durable_context_breakdown, _durable_cache_summary
+from ..support import outcome_duration_fields, _utc_now, _estimate_durable_session_tokens, _durable_context_breakdown, _durable_cache_summary
 
 def _is_public_user_message(message: dict) -> bool:
     """Return whether a provider-visible user message belongs in the UI chat.
@@ -102,6 +102,8 @@ def _public_session_messages(self: PresentationPort, session_id: str, *, discuss
 
     messages_by_task: dict[str, list[dict]] = {}
     unscoped: list[dict] = []
+    from backend.core.loop.decision_timeline import approved_stop, decision_timeline
+    stopped: dict[str, dict | None] = {}
     for row in message_rows:
         try:
             loaded = self._read_json_blob(str(row["content_ref"]))
@@ -117,6 +119,12 @@ def _public_session_messages(self: PresentationPort, session_id: str, *, discuss
             continue
         if not isinstance(loaded, dict):
             continue
+        if loaded.get("message_type") == "tool_result" and loaded.get("is_error") is True:
+            stop = approved_stop(loaded, message_task(row))
+            if stop:
+                key = stop["decision_id"]
+                # Ambiguous evidence must not be attached to a summary.
+                stopped[key] = stop if key not in stopped or stopped[key] == stop else None
         public_user = self._is_public_user_message(loaded)
         assistant_prose = (discussion_source and loaded.get('role') == 'assistant'
                            and not loaded.get('host_authority') and loaded.get('provider_visible') is not False
@@ -154,12 +162,11 @@ def _public_session_messages(self: PresentationPort, session_id: str, *, discuss
                 except StorageReferenceMissing as exc:
                     unscoped.append(self._storage_projection_warning(exc))
                     ledger = []
-                from backend.core.loop.decision_timeline import decision_timeline
                 from backend.core.loop.public_progress import progress_timeline
                 ledger = ledger if isinstance(ledger, list) else []
                 # Both projections retain the ledger's order at an equal
                 # provider-message sequence; no timestamp guesses are needed.
-                cards = decision_timeline(ledger) + progress_timeline(ledger)
+                cards = decision_timeline(ledger, stopped=stopped) + progress_timeline(ledger)
                 positions = {}
                 for index, item in enumerate(ledger):
                     positions.setdefault((item.get("event"), item.get("task_id"), item.get("process_id"),
@@ -220,8 +227,14 @@ def _public_session_messages(self: PresentationPort, session_id: str, *, discuss
             previous = messages_by_task.get(task_id, [])
             if previous and previous[-1].get('role') == 'assistant' and previous[-1].get('content') == response:
                 continue
+        # The compact label belongs to public UI history, not model context.
+        metadata = loaded.get("metadata")
+        change = metadata.get("web_search_change") if isinstance(metadata, dict) else None
         public.append({
             "message_id": f"outcome:{task_id}",
+            **({"web_search_change": {key: change[key] for key in ("state", "mode", "reason")
+                                      if isinstance(change.get(key), str)}}
+               if not discussion_source and isinstance(change, dict) else {}),
             "turn_id": task_id,
             "role": "assistant",
             "content": response,
@@ -230,7 +243,7 @@ def _public_session_messages(self: PresentationPort, session_id: str, *, discuss
             "kind": "error" if failed else "outcome",
             "visibility": "public",
             "status": str(loaded.get("status") or ""),
-            "duration_ms": float(loaded.get("duration_ms", 0.0) or 0.0),
+            **outcome_duration_fields(loaded),
             "trace_id": str((loaded.get("metadata") or {}).get("trace_id") or task_id),
             "process_id": str(loaded.get("process_id") or ""),
             "public_progress_keys": [

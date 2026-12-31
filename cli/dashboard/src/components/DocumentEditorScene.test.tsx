@@ -15,8 +15,8 @@ test("full document editor reveals the cursor in a bounded viewport and retains 
  const root=renderSync(<InputProvider><Box width={38} height={14} flexDirection="column"><DocumentEditorScene title="JSON" initialValue={original} onFooter={f=>footers.push(f)} onCancel={()=>cancelled++} onSave={text=>{saved.push(text);throw Error('SYNTHETIC_VALIDATION');}}/></Box></InputProvider>,{stdin,stdout,stderr,patchConsole:false,exitOnCtrlC:false});
  const send=async(s:string)=>{stdin.write(s);await new Promise(r=>setTimeout(r,75));};
  try{
-  await send('');expect(output).toContain('line-0');expect(output).not.toContain('line-39');expect(footers.at(-1).hidden).toBe(true);
-  await send('\x1b[F');expect(output).toContain('line-39');await send('\r');await send('tail');await send('\x13');expect(saved[0]).toBe(original+'\ntail');expect(output).toContain('SYNTHETIC_VALIDATION');
+  await send('');expect(output).toContain('line-39');expect(footers.at(-1).hidden).toBe(true);
+  await send('\r');await send('tail');await send('\x13');expect(saved[0]).toBe(original+'\ntail');expect(output).toContain('SYNTHETIC_VALIDATION');
   await send('\x13');expect(saved[1]).toBe(saved[0]);await send('\x1b');expect(cancelled).toBe(1);
  }finally{root.unmount();root.cleanup();stdin.destroy();stdout.destroy();stderr.destroy();}
 });
@@ -30,7 +30,9 @@ test("mouse wheel browses independently, clamps at both edges, and keyboard moti
  const ink:any=instances.get(stdout),send=async(s:string)=>{stdin.write(s);await new Promise(r=>setTimeout(r,80));};
  const lines=()=>{const screen=ink.frontFrame.screen;return Array.from({length:screen.height},(_,y)=>Array.from({length:screen.width},(_,x)=>cellAt(screen,x,y)?.char || ' ').join(''));};
  try{
-  ink.setAltScreenActive(true);ink.onRender();await send('');expect(lines()[1]).toContain('row-00');
+  ink.setAltScreenActive(true);ink.onRender();await send('');expect(lines()[10]).toContain('row-39');expect(ink.cursorDeclaration.visible).toBe(true);
+  await send('\x1b[<64;5;5M');expect(lines()[1]).toContain('row-27');
+  await send('\x1b[H');expect(lines()[1]).toContain('row-00');
   await send('\x1b[<65;5;5M');expect(lines()[1]).toContain('row-03');expect(ink.cursorDeclaration.visible).toBe(false);
   await send('\x1b[<65;5;5M'.repeat(100));expect(lines()[10]).toContain('row-39');
   await send('\x1b[<65;5;5M');expect(lines()[10]).toContain('row-39');
@@ -51,6 +53,8 @@ test("left/right across wrapping and real newlines preserve whitespace, CJK, emo
  const ink:any=instances.get(stdout),send=async(s:string)=>{stdin.write(s);await new Promise(r=>setTimeout(r,65));};
  try{
   ink.setAltScreenActive(true);ink.onRender();await send('');
+  expect(ink.cursorDeclaration).toMatchObject({relativeX:9,relativeY:2});
+  await send('\x1b[H');
   for(let i=0;i<16;i++)await send('\x1b[C');
   expect(ink.cursorDeclaration).toMatchObject({relativeX:0,relativeY:1});
   await send('\x1b[D');expect(ink.cursorDeclaration).toMatchObject({relativeX:19,relativeY:0});

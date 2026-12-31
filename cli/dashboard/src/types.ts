@@ -27,7 +27,8 @@ export type FileDiff = {
 
 // ── Tool call lifecycle ─────────────────────────────────────
 
-export type ToolState = "pending" | "running" | "completed" | "error" | "unresolved";
+export type ToolState = "pending" | "running" | "completed" | "error" | "unresolved" | "cancelled" | "blocked";
+export type ToolDisplaySection = {kind: string; text: string};
 
 export type ToolCallCard = {
   tool_name: string;
@@ -41,11 +42,17 @@ export type ToolCallCard = {
   duration_ms: number;
   timestamp: string;
   blocked_reason?: string;
+  approval?: "approved" | "denied" | "blocked" | "approved_then_blocked";
+  recovery?: Record<string, unknown>;
   result_text?: string;
   source_text?: string;
+  display_preview?: ToolDisplaySection[];
+  /** The same snapshot caveat may also have a public progress row. */
+  workbenchRun?: string;
+  snapshotReported?: boolean;
   /** Runtime-provided interface information, not an executed business call. */
   context_only?: boolean;
-  /** Deterministic Host projection used when verbose output is folded. */
+  /** Deterministic Host projection available before the saved result is opened. */
   compact_summary?: string;
   is_running?: boolean;
   state?: ToolState;
@@ -68,6 +75,7 @@ export type RuntimeNotice = {
   label: string;
   label_copy?: Copy;
   detail?: string;
+  detail_copy?: Copy;
   severity: RuntimeNoticeSeverity;
   timestamp?: string;
   process_id?: string;
@@ -92,7 +100,7 @@ export type RequestInputEvent = {
 export type StreamActivity = (
   | { kind: "draft"; text: string; visibility: "public" | "verbose"; process_id?: string; actor_label?: string }
   | { kind: "reasoning"; text: string; process_id?: string; actor_label?: string }
-  | { kind: "progress"; text: string; visibility: "public" | "verbose"; process_id?: string; actor_label?: string; update_id?: string; turn_id?: string; progress_status?: string }
+  | { kind: "progress"; text: string; visibility: "public" | "verbose"; process_id?: string; actor_label?: string; update_id?: string; turn_id?: string; progress_status?: string; snapshotRun?: string }
   | { kind: "tool"; toolIndex: number; detail_ref?: string }
   | { kind: "notice"; noticeIndex: number; detail_ref?: string }
   | { kind: "context"; request: RequestInputEvent; process_id?: string; actor_label?: string }
@@ -132,6 +140,8 @@ export type PendingDecision = {
     api_details?: string;
     arguments_preview?: string;
     approval_scope?: string;
+    expires_at?: string;
+    task_approval?: string;
   };
   manual_unit?: {unit_id: string; revision: number; scope_id: string; tool_name: string; arguments: Record<string, unknown>};
   question: string;
@@ -152,8 +162,14 @@ export type PendingDecision = {
 };
 
 export type ChatMessage = {
+  instruction_headings?: {line: number; kind: "acceptance" | "effective_acceptance" | "retained"}[];
   decision?: PendingDecision;
   decision_answer?: string | null;
+  /** Display only. Projected from the saved call and its recorded approval. */
+  decision_stop?: {
+    decision_id: string; task_id: string; process_id: string; tool_call_id: string; tool_name: string;
+    user_action: "allow_once" | "allow_task"; execution_state: "not_started"; policy_revision: number;
+  };
   role: "system" | "user" | "assistant";
   content: string;
   timestamp: string;
@@ -168,8 +184,17 @@ export type ChatMessage = {
   /** Canonical terminal status of this submitted turn. */
   status?: "completed" | "awaiting_user" | "degraded" | "failed" |
     "cancelled" | "timed_out" | string;
+  /** One observed settings action in this task, independent of reply delivery. */
+  web_search_change?: {
+    mode: "auto" | "provider" | "searxng" | "disabled";
+    state: "saved" | "not_saved" | "declined" | "unconfirmed";
+    reason?: "search_source_required" | "endpoint_required" | "invalid_endpoint"
+      | "unsupported_engine" | "hosted_search_unavailable";
+  };
   /** End-to-end turn duration reported by the Host, not a UI stopwatch. */
   duration_ms?: number;
+  /** Distinguish an observed zero from the legacy placeholder on cancellation. */
+  duration_recorded?: boolean;
   /** Task trace identity used for lazy trajectory materialization. */
   trace_id?: string;
   /** Process identity used to exclude sibling-subprocess events from a task-tree trace. */
@@ -212,7 +237,18 @@ export type StreamingRow = {
 
 // Imperative scroll handle exposed by the chat ScrollBox, registered upward
 // (mirrors sendChatRef) so the keymap can drive scroll without React state.
+/** View-only controls for the active option in this conversation viewport. */
+export type DecisionFocus = {
+  key: string;
+  index: number;
+  visible: () => boolean;
+  reveal: () => void;
+  detailsOpen: boolean;
+  showDetails: (open: boolean) => void;
+};
+
 export type ChatScrollHandle = {
+  decision?: () => DecisionFocus | null;
   /** Return the unconsumed delta so an inline discussion can share scrolling. */
   scrollBy: (dy: number) => number;
   scrollToBottom: () => void;

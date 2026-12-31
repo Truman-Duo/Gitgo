@@ -20,7 +20,7 @@ export function isChatScene(scene: Scene): boolean {
   return scene === "workspace" || scene === "agent_detail";
 }
 
-export type OverlayType = "effortPicker" | "modelPicker" | "processDetail" | "interruptConfirm" | "help" | "context" | "runtimeContext" | "whichkey" | "dialogSelect" | "quitConfirm" | "createForm" | "configPanel" | "binPanel" | "publishPanel" | "exportPanel" | "statsOverview" | "statsPanel" | "btwPanel" | "compactPanel" | "undoPanel" | "lessonsPanel" | "governancePanel" | "memoryPanel" | "trialPanel" | "formalPanel" | "runtimeToolsPanel" | "runtimeMenu" | "updatePanel";
+export type OverlayType = "effortPicker" | "modelPicker" | "processDetail" | "interruptConfirm" | "help" | "context" | "runtimeContext" | "whichkey" | "dialogSelect" | "quitConfirm" | "createForm" | "configPanel" | "binPanel" | "publishPanel" | "exportPanel" | "statsOverview" | "statsPanel" | "btwPanel" | "compactPanel" | "undoPanel" | "lessonsPanel" | "governancePanel" | "memoryPanel" | "trialPanel" | "formalPanel" | "runtimeToolsPanel" | "runtimeMenu" | "updatePanel" | "notificationDrawer";
 
 export type OverlayEntry = {
   type: OverlayType;
@@ -28,6 +28,7 @@ export type OverlayEntry = {
 };
 
 export type Mode = "NORMAL" | "COMMAND";
+export type StatusBarSelection = number | "model" | "effort" | "notifications";
 
 export type AppState = {
   scene: Scene;
@@ -35,8 +36,8 @@ export type AppState = {
   activeAgentId: string | null; // B-level agent process_id for detail view
   agentReturnScene?: "workspace" | "process_list";
   processListSelIdx: number;   // process list selection index
-  runningBSelIdx: number;      // running B footer strip selection index
-  statusBarFocused: boolean;   // workspace-only: running-B strip is in selection mode
+  statusBarSelection: StatusBarSelection;
+  statusBarFocused: boolean;
 
   // Mode system — text buffers now managed by useTextInput hook
   mode: Mode;
@@ -67,7 +68,7 @@ export type AppAction =
   | { type: "navigate"; scene: Scene; patch?: NavigatePatch }
   | { type: "select_project"; index: number }
   | { type: "select_process"; index: number }
-  | { type: "select_running_b"; index: number }
+  | { type: "select_status_bar"; selection: StatusBarSelection }
   | { type: "push_overlay"; overlay: OverlayType; props?: Record<string, any> }
   | { type: "pop_overlay" }
   | { type: "enter_command" }
@@ -101,8 +102,8 @@ export function reducer(state: AppState, action: AppAction): AppState {
       return { ...state, sel: action.index };
     case "select_process":
       return { ...state, processListSelIdx: action.index };
-    case "select_running_b":
-      return { ...state, runningBSelIdx: action.index };
+    case "select_status_bar":
+      return { ...state, statusBarSelection: action.selection };
     case "push_overlay":
       return {
         ...state,
@@ -225,7 +226,7 @@ export function initialAppState(): AppState {
     activeProject: null,
     activeAgentId: null,
     processListSelIdx: 0,
-    runningBSelIdx: 0,
+    statusBarSelection: 0,
     statusBarFocused: false,
 
     mode: "COMMAND",

@@ -1350,8 +1350,28 @@ class AgentProcessManager:
     @staticmethod
     def _mark_cancelled(process: AgentProcess) -> None:
         transition(process, ProcessStatus.CANCELLED)
-        process.result = {"process_id": process.process_id, "task_id": process.active_task_id,
-                          "status": "cancelled", "error": process.cancellation_reason}
+        # A parked question owns a real usage checkpoint. Replacing it with
+        # the cancellation must not zero its charges or re-publish the question.
+        previous = process.result if isinstance(process.result, dict) else {}
+        if not process.active_task_id or previous.get("task_id") != process.active_task_id:
+            previous = {}
+        budget = process.task_budget.snapshot() if process.task_budget is not None else None
+        start = int(getattr(process, "_turn_tool_receipts_start", 0) or 0)
+        tools = len(process.tool_receipts[start:])
+        if previous.get("status") in {"awaiting_user", "cancelled"}:
+            tools = previous.get("tool_calls_executed", tools)
+        process.result = {
+            "process_id": process.process_id, "task_id": process.active_task_id,
+            "status": "cancelled", "error": process.cancellation_reason,
+            "tool_calls_executed": tools,
+            "metadata": {
+                "task_kind": process.task_kind, "task_tree_budget": budget,
+                "trace_id": (budget or {}).get("task_id") or process.active_task_id,
+            },
+        }
+        # A timer stopped at the earlier question does not time cancellation.
+        if previous.get("status") == "cancelled" and "duration_ms" in previous:
+            process.result["duration_ms"] = previous["duration_ms"]
 
     @staticmethod
     def _release_terminal_budget(process: AgentProcess) -> None:
@@ -1652,6 +1672,9 @@ class SessionStore:
             "session_metadata": self._session_metadata(session),
             "task_id": process.active_task_id,
             "task_description": process.task_description,
+            "instruction_headings": (process.instruction_headings[1]
+                if process.instruction_headings and process.instruction_headings[0] == process.active_task_id
+                else []),
             "task_kind": process.task_kind,
             "required_test_ids": list(process.required_test_ids),
             "role": process.role,

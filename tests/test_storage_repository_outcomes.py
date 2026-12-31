@@ -311,3 +311,45 @@ def test_state_quarantine_keeps_diagnostics_available(runtime):
     result = runtime.diagnostics()
     assert result['health']['level'] == 'blocked'
     assert result['state_pragmas'] == {} and result['observability_pragmas']
+
+
+def test_concurrent_metric_timestamp_keeps_first_sample(runtime, monkeypatch):
+    from backend.core.storage.repositories import observability
+
+    stamp = '2026-09-30T11:00:00+00:00'
+    monkeypatch.setattr(observability, "_utc_now", lambda: stamp)
+    assert runtime.record_storage_metric(force=True)
+    db = runtime._observability
+    db.execute("UPDATE storage_metrics SET state_bytes=7 WHERE sampled_at=?", (stamp,))
+    assert not runtime.record_storage_metric(force=True)
+    row = db.execute("SELECT state_bytes FROM storage_metrics WHERE sampled_at=?", (stamp,)).fetchall()
+    assert [r[0] for r in row] == [7]
+
+
+def test_health_snapshot_retries_only_a_bounded_sharing_conflict(runtime, monkeypatch):
+    from backend.core.storage.repositories import health
+
+    destination = runtime.paths.health_file
+    before = destination.read_bytes()
+    replace = health.os.replace
+    attempted = []
+
+    def contended(src, dst):
+        assert dst == destination
+        attempted.append(src)
+        if len(attempted) == 2:
+            return replace(src, dst)
+        error = PermissionError("simulated busy destination")
+        error.winerror = 5
+        raise error
+
+    with monkeypatch.context() as patch:
+        patch.setattr(health.os, "replace", contended)
+        runtime.check_health(force_publish=True)
+        assert len(attempted) == 2 and attempted[0] == attempted[1]
+        assert before and destination.is_file()
+        saved = destination.read_bytes()
+        with pytest.raises(PermissionError, match="busy destination"):
+            runtime.check_health(force_publish=True)
+        assert 2 < len(attempted) <= 10 and destination.read_bytes() == saved
+        assert all(not p.exists() for p in attempted)

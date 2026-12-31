@@ -27,7 +27,7 @@ function context(patch: Partial<InputContext> = {}): InputContext {
     processListIds: [],
     processListSelIdx: 0,
     runningBIds: [],
-    runningBSelIdx: 0,
+    statusBarSelection: 0,
     statusBarFocused: false,
     decisionOptionLabels: [],
     decisionAllowFreeForm: false,
@@ -98,6 +98,20 @@ describe("host-driven decision interaction", () => {
       },
     ]);
   });
+  test("the notifications entry keeps its focus as workers change", () => {
+    const ctx = context({activeProject: "demo", runningBIds: ["b"],
+      notificationsAvailable: true, statusBarFocused: true});
+    assert.deepStrictEqual(resolveSceneKey(ctx, "", {rightArrow: true}), [
+      {kind: "state", action: {type: "select_status_bar", selection: "notifications"}},
+    ]);
+    const focused = {...ctx, statusBarSelection: "notifications" as const, runningBIds: ["b", "c"]};
+    assert.deepStrictEqual(resolveSceneKey(focused, "", {return: true}), [
+      {kind: "state", action: {type: "push_overlay", overlay: "notificationDrawer"}},
+    ]);
+    assert.deepStrictEqual(resolveSceneKey({...focused, notificationsAvailable: false}, "", {return: true}), [
+      {kind: "state", action: {type: "set_status_bar_focused", focused: false}},
+    ]);
+  });
 
   test("the same decision controller answers a B question in agent detail", () => {
     const ctx = context({
@@ -142,7 +156,7 @@ describe("host-driven decision interaction", () => {
     assert.ok((amend).some(item => isDeepStrictEqual(item, {
       kind: "text",
       buffer: "text",
-      op: { op: "set_value", text: "Choose option 1: Keep API; conditions: " },
+      op: { op: "set_value", reply:{kind:"conditions", index:0}, text: "Choose option 1: Keep API; conditions: " },
     })));
 
     const strict = resolveSceneKey({ ...ctx, decisionAllowFreeForm: false }, "d", {});
@@ -187,6 +201,33 @@ describe("single in-flight chat", () => {
     ]);
   });
 
+  test("the reply editor, command bar and footer each release their own focus before interrupting a waiting task", () => {
+    const ctx = context({scene:"workspace",decisionOptionLabels:["Keep API"],decisionAllowFreeForm:true,
+      decisionComposing:true,chatInputFocused:true,interruptTarget:{running:true,pid:"waiting"}});
+    const escape = (c:InputContext)=>resolveSceneKey(c,"",{escape:true});
+    assert.deepStrictEqual(escape(ctx), [
+      {kind:"text",buffer:"text",op:{op:"set_value",text:""}},
+      {kind:"state",action:{type:"set_chat_input_focused",focused:false}},
+      {kind:"state",action:{type:"set_decision_composing",composing:false}},
+    ]);
+    const idle = {...ctx,decisionComposing:false,chatInputFocused:false};
+    assert.ok(escape({...idle,mode:"COMMAND",cmdValue:"/h"}).every(a=>a.kind!=="state" || a.action.type!=="push_overlay"));
+    assert.ok(escape({...idle,statusBarFocused:true,modelShortcutAvailable:true,statusBarSelection:"model"})
+      .some(a=>a.kind==="state" && a.action.type==="set_status_bar_focused" && !a.action.focused));
+    assert.ok(escape(idle).some(a=>a.kind==="state"&&a.action.type==="push_overlay" && a.action.overlay==="interruptConfirm"));
+  });
+  test("idle Escape points to the existing Back shortcut without navigating",()=>{
+    for(const scene of ["workspace","agent_detail"] as const){
+      const actions=resolveSceneKey(context({scene}),"",{escape:true});
+      expectIdle(actions);
+    }
+    function expectIdle(actions:ReturnType<typeof resolveSceneKey>){
+      assert.equal(actions.length,1);
+      const item=actions[0]!;
+      assert.ok(item.kind==="effect" && item.effect.type==="report_notice" && item.effect.code===2005 && item.effect.params?.back);
+    }
+  });
+
   test("Escape interrupts the acknowledged root before changing input focus", () => {
     const ctx = context({
       chatBusy: true,
@@ -228,6 +269,16 @@ describe("single in-flight chat", () => {
 });
 
 describe("parameterised command completion", () => {
+  test("browsing commands on a project cannot dispatch archive on the first Enter", () => {
+    for (const cmdValue of ["/","/a","/ar"]) {
+      const ctx=context({scene:"projects",mode:"COMMAND",cmdValue,cmdCursor:cmdValue.length,
+        suggestions:[{label:"/archive",description:"Archive project"}]});
+      assert.deepStrictEqual(resolveCommandInput(ctx,"",{return:true}),[
+        {kind:"text",buffer:"cmd",op:{op:"set_value",text:"/archive"}},
+      ]);
+    }
+  });
+
   test("Enter fills /btw for an argument instead of submitting an empty call", () => {
     const ctx = context({
       mode: "COMMAND",
@@ -331,4 +382,37 @@ test("every catalog default decodes in its declared context and scoped handlers 
  assert.deepEqual(registry.normalize({input:"",key:{leftArrow:true,shift:true}}),{input:"",key:{}});
  assert.equal(bindingFromEvent({input:"paste",key:{paste:true}}),null);
  assert.deepEqual(bindingFromEvent({input:"j",key:{ctrl:true,shift:true}}),{key:"j",ctrl:true,shift:true});
+});
+
+test("a lost approval cannot be submitted or renumbered into a refusal", () => {
+  const ctx = context({decisionOptionLabels:[null, null, "Deny"], decisionAllowFreeForm:false});
+  for (const decisionSelection of [0,1]) {
+    assert.deepStrictEqual(resolveSceneKey({...ctx, decisionSelection}, "", {return:true}), []);
+  }
+  assert.deepStrictEqual(resolveSceneKey({...ctx, decisionSelection:2}, "", {return:true}), [
+    {kind:"state", action:{type:"set_decision_submitting", submitting:true}},
+    {kind:"effect", effect:{type:"send_chat", text:"Choose option 3: Deny", decisionSubmission:true}},
+  ]);
+});
+
+
+test("browsing a pending decision never confirms an off-screen option", () => {
+  const ctx = context({decisionOptionLabels:["Allow once", "Deny"], decisionHasDetails:true});
+  const focus = [{kind:"effect", effect:{type:"focus_decision"}}];
+  assert.deepStrictEqual(resolveSceneKey({...ctx, decisionOffscreen:true}, "", {return:true}), focus);
+  assert.deepStrictEqual(resolveSceneKey(ctx, "", {end:true}), focus);
+  const away = {...ctx, decisionOffscreen:true};
+  const selectDeny = [{kind:"state",action:{type:"set_decision_selection",index:1}},...focus];
+  assert.deepStrictEqual(resolveSceneKey(away, "", {downArrow:true}), selectDeny);
+  assert.deepStrictEqual(resolveSceneKey(away, "2", {}), selectDeny);
+  assert.deepStrictEqual(resolveSceneKey(ctx, "", {rightArrow:true}),
+    [{kind:"effect",effect:{type:"focus_decision",details:true}}]);
+  assert.deepStrictEqual(resolveSceneKey({...ctx, decisionDetailsOpen:true}, "", {leftArrow:true}),
+    [{kind:"effect",effect:{type:"focus_decision",details:false}}]);
+  for (const scene of ["workspace","agent_detail"] as const) {
+    const back = resolveSceneKey({...ctx, scene, agentReturnScene:"process_list"}, "", {leftArrow:true});
+    assert.ok(back.some(item=>item.kind==="state" && item.action.type==="navigate"
+      && item.action.scene===(scene==="workspace" ? "projects" : "process_list")));
+    assert.ok(!back.some(item=>item.kind==="effect"));
+  }
 });

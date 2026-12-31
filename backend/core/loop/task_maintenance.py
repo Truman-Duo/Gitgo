@@ -11,7 +11,8 @@ from pathlib import Path
 import hashlib
 import json
 
-from .mechanism_catalog import CATALOG_VERSION, catalog, compile_definition, digest, enabled
+from . import experience_dependencies
+from .mechanism_catalog import CATALOG_VERSION, DEPENDENCY_KINDS, catalog, compile_definition, digest, enabled
 
 KEY = "task_maintenance"
 CONTROL_TOOLS = frozenset({"task_mechanism", "harness_mechanism", "declare_task_contract", "engineering_workflow", "request_user_decision",
@@ -128,8 +129,8 @@ def _plan(raw):
     if not isinstance(dependencies, list) or len(dependencies) > 64:
         raise ValueError("too many plan dependencies")
     for dep in dependencies:
-        if not isinstance(dep, dict) or set(dep) - {"kind", "id", "affected_tools"} or dep.get("kind") not in {"file", "tool", "lesson"} or not dep.get("id"):
-            raise ValueError("dependencies must identify actual file/tool/lesson sources")
+        if not isinstance(dep, dict) or set(dep) - {"kind", "id", "affected_tools"} or dep.get("kind") not in DEPENDENCY_KINDS or not dep.get("id"):
+            raise ValueError("dependencies must identify actual file/tool/lesson/experience sources")
         if (not isinstance(dep["id"], str) or len(dep["id"]) > 500
                 or not isinstance(dep.get("affected_tools", []), list)
                 or any(not isinstance(name, str) or not name or len(name) > 128 for name in dep.get("affected_tools", []))):
@@ -177,6 +178,7 @@ def prepare_contract_state(process, contract, proposal, workflow):
             process.runtime_preferences.get("task_maintenance_enabled") or update.get("plan")):
         return None
     state = before or _initial(process)
+    prior_plan = state["plan"]
     definition = contract.get("mechanism") or state.get("definition")
     if not definition and not state.get("detached") and process.runtime_preferences.get("task_maintenance_enabled"):
         refs = source_receipts(process)
@@ -226,6 +228,8 @@ def prepare_contract_state(process, contract, proposal, workflow):
         if epochs:
             state["plan"]["evidence_revisions"] = {step["id"]: epochs[step["id"]]
                 for step in state["plan"]["steps"] if step["id"] in epochs}
+    if update.get("plan") is not None or plan_review:
+        experience_dependencies.bind_reads(process, state)
     if update.get("related_review") is not None:
         review = _related(update["related_review"])
         previous_candidates = state.get("related", {}).get("candidates", {})
@@ -403,7 +407,7 @@ def prepare_contract_state(process, contract, proposal, workflow):
         fields = ("goal", "acceptance_criteria", "deliverables", "required_tool_calls", "required_workbench_claims")
         if any(obligation(previous_contract, key) != obligation(contract, key) for key in fields):
             renewed.update(linked_ids & plan_ids)
-        elif obligation(before.get("plan", {}), "dependencies") != obligation(state["plan"], "dependencies"):
+        elif obligation(prior_plan, "dependencies") != obligation(state["plan"], "dependencies"):
             renewed.update(linked_ids & plan_ids)
     if renewed:
         state["plan"].setdefault("evidence_revisions", {}).update(
@@ -556,6 +560,9 @@ def guard(process, tool_name=None, *, inherited=False):
         missing += [v["id"] for v in state.get("changes", {}).values() if v.get("status") == "pending"]
         return "TASK_MAINTENANCE_REQUIRED", ("Reconcile adopted requirements, related work and the plan with declare_task_contract before this action/delivery. "
             "Outstanding: " + ", ".join(missing[:16]) + ". Inspect task_mechanism status.")
+    if (tool_name is None or inherited) and experience_dependencies.changed(process, state, tool_name):
+        return "TASK_MAINTENANCE_REQUIRED", ("A declared experience changed or needs review. "
+            "Refresh the task and reconcile the affected plan before proceeding.")
     projection = getattr(process, "_mechanism_projection", {})
     # Parent obligations are shared, but a parent's local tools/prompt
     # acknowledgement cannot be a prerequisite for its child to finish:
@@ -587,12 +594,13 @@ def _inspect_current(process):
     from .task_contract import get_task_contract
     from .engineering_workflow import EngineeringWorkflow, work_item_links
     state = state_for(process)
+    state.pop("experience_reads", None)
     workflow = EngineeringWorkflow(process)._load()
     links = work_item_links(state.get("plan", {}), workflow.get("plan", {}).get("nodes", []))
     from .completion_protocol import _current_task_receipts
-    from .operation_policy import is_effectful_mutation
+    from .operation_policy import is_task_action
     receipts = [r for r in _current_task_receipts(process) if r.get("committed") is True and r.get("succeeded") is True
-                and r.get("tool_name") not in CONTROL_TOOLS and is_effectful_mutation(r.get("effect", "read"))]
+                and r.get("tool_name") not in CONTROL_TOOLS and is_task_action(r.get("tool_name", ""), r.get("effect", "read"))]
     completed = bool(getattr(process, "lifecycle_finalized", False)
                      and ((getattr(process, "result", None) or {}).get("outcome") or {}).get("status") == "completed")
     for candidate in state.get("related", {}).get("candidates", {}).values():
@@ -672,7 +680,7 @@ def dependency_snapshot(process, state, tools):
     from backend.core.knowledge.review import content_version
     root = Path(process.worktree_path).resolve()
     storage = getattr(process, "runtime_storage", None) or getattr(getattr(process, "_manager", None), "storage", None)
-    result = {}
+    result = experience_dependencies.revisions(process, state)
     tool_ids = {dep["id"] for dep in state.get("plan", {}).get("dependencies", []) if dep["kind"] == "tool"}
     tool_versions = tool_contract_digests({name: tools[name] for name in tool_ids if name in tools}) if tool_ids else {}
     for dep in state.get("plan", {}).get("dependencies", []):
@@ -684,7 +692,7 @@ def dependency_snapshot(process, state, tools):
                 result[key] = "unavailable:" + type(exc).__name__
         elif dep["kind"] == "tool":
             result[key] = tool_versions.get(dep["id"], "missing")
-        else:
+        elif dep["kind"] == "lesson":
             found = storage.get_lesson_record(dep["id"]) if storage is not None else None
             result[key] = content_version(found[1]) if found else "missing"
     for identifier in state.get("observed_lessons", {}):

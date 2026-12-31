@@ -12,7 +12,7 @@ from .context_window import ContextWindow
 from .lifecycle import transition
 from .budget_runtime import reserve_provider_call
 from .budget import TaskBudgetExceeded
-from .llm import StreamCancelledError, StreamInterruptedError
+from .llm import LLMProvider, StreamCancelledError, StreamInterruptedError
 from .llm_adapter import parse_tool_calls
 from .models import ProcessStatus
 from .outcome import OutcomeStatus
@@ -51,14 +51,23 @@ def _to_provider_tool_calls(tool_calls: list[dict]) -> list[dict]:
 
 class ProviderTurnRuntime:
     def __init__(self, process, session, provider, *, emit, frontend_emit,
-                 route_changed, route, envelope, compact):
+                 route_changed, route, envelope, compact, verify_recall_input=None):
         self.process, self.session, self.provider = process, session, provider
         self.emit, self.frontend_emit = emit, frontend_emit
         self.route_changed, self.route, self.envelope = route_changed, route, envelope
         self.compact = compact
+        self.verify_recall_input = verify_recall_input
+        self.direct_dispatch = isinstance(provider, LLMProvider)
         self.stream_recoveries = 0
 
     def before_attempt(self, _index, _client):
+        from backend.core.knowledge.experience_bindings import current_task_binding, require_current, require_model_route
+        binding = current_task_binding(self.process)
+        if binding is not None:
+            require_current(self.process.bound_storage, binding)
+            require_model_route(binding, str(getattr(_client, "provider_id", "")))
+        if self.verify_recall_input is not None:
+            self.verify_recall_input(_client)
         reserve_provider_call(self.process, self.emit)
         return _provider_idle_timeout(self.process)
 
@@ -101,8 +110,11 @@ class ProviderTurnRuntime:
 
     def prepare(self):
         self.session.request_tool_contracts = None
+        # Native clients can observe the actual wire input for every attempt,
+        # including retries. Only legacy providers need a prepared projection.
+        observes_at_dispatch = self.direct_dispatch or hasattr(self.provider, 'stream_session_events')
         budget_call_index = 0
-        if not hasattr(self.provider, 'stream_session_events'):
+        if not observes_at_dispatch:
             budget_call_index = reserve_provider_call(self.process, self.emit)
         self.budget_prefix = f'provider-{budget_call_index}:'
         self.idle_timeout = _provider_idle_timeout(self.process)
@@ -131,7 +143,7 @@ class ProviderTurnRuntime:
             'idle_timeout_seconds': self.idle_timeout,
             'cache_intent': self.cache_intent.to_dict(),
         }
-        if not hasattr(self.provider, 'stream_session_events'):
+        if not observes_at_dispatch:
             messages = self.session.to_provider_messages(
                 dynamic_envelope=self.envelope(), provider_route=self.route())
             self.observe_input(messages)
@@ -169,6 +181,7 @@ class ProviderTurnRuntime:
             timeout=self.idle_timeout,
             current_turn_envelope=(lambda: self.envelope()) if hasattr(self.provider, 'stream_session_events') else self.envelope(),
             max_tokens=self.output_limit, before_attempt=self.before_attempt,
+            before_direct_request=(lambda: self.before_attempt(0, self.provider)) if self.direct_dispatch else None,
         ):
             if event.type == ProviderEventType.ROUTING_NOTICE:
                 self.route_notice(dict(event.artifact or {}))
@@ -225,6 +238,14 @@ class ProviderTurnRuntime:
         )
 
     def failure(self, exc):
+        from backend.core.storage.models import ExperienceError
+        if isinstance(exc, ExperienceError):
+            self.emit({"event": "experience_materials_blocked", "code": exc.code})
+            transition(self.process, ProcessStatus.FAILED)
+            return ProviderTurnBoundary(result=_make_result(
+                self.process, self.session, "", error_code=exc.code, error_message=str(exc),
+                outcome_status=OutcomeStatus.FAILED,
+            ))
         from .mailbox import MailboxRecoveryRequired
         from .runtime_outcomes import _status_result
         if getattr(self, "collector", None) is not None:
@@ -342,34 +363,35 @@ class ProviderTurnRuntime:
             )
 
     def fallback(self):
+        from backend.core.storage.models import ExperienceError
         try:
             routed_chat = hasattr(self.provider, 'stream_session_events')
-            if not routed_chat:
+            if not routed_chat and not self.direct_dispatch:
                 reserve_provider_call(self.process, self.emit)
+            messages = (self.session.to_provider_messages(dynamic_envelope=self.envelope(), provider_route=self.route())
+                        if hasattr(self.provider, 'stream_events')
+                        else self.session.to_openai_messages(dynamic_envelope=self.envelope()))
+            timeout = _provider_idle_timeout(self.process)
+            options = {}
+            if routed_chat:
+                options = dict(session=self.session, current_turn_envelope=self.envelope,
+                               before_attempt=self.before_attempt, on_notice=self.route_notice)
+            elif self.direct_dispatch:
+                timeout = self.before_attempt(0, self.provider)
+
+                def observe(artifact):
+                    # The synchronous adapter publishes actual parameters at
+                    # dispatch. No router prepared a separate start for us.
+                    if artifact["event"] == "provider_request_parameters":
+                        artifact = {**artifact, "event": "provider_request_started",
+                                    "provider_id": getattr(self.provider, "provider_id", ""),
+                                    "idle_timeout_seconds": timeout}
+                    self.route_notice({**artifact, "phase": "sync_fallback"})
+
+                options = dict(on_notice=observe, before_generation_fallback=lambda: self.before_attempt(0, self.provider))
             response = self.provider.chat(
-                (
-                    self.session.to_provider_messages(
-                        dynamic_envelope=self.envelope(),
-                        provider_route=self.route(),
-                    )
-                    if hasattr(self.provider, 'stream_events')
-                    else self.session.to_openai_messages(dynamic_envelope=self.envelope())
-                ),
-                tools=self.tools,
-                preserve_provider_state=True,
-                cancel_event=self.process.cancellation_event,
-                timeout=_provider_idle_timeout(self.process),
-                max_retries=0,
-                **(
-                    {
-                        'session': self.session,
-                        'current_turn_envelope': lambda: self.envelope(),
-                        'before_attempt': self.before_attempt,
-                        'on_notice': self.route_notice,
-                    }
-                    if routed_chat
-                    else {}
-                ),
+                messages, tools=self.tools, preserve_provider_state=True,
+                cancel_event=self.process.cancellation_event, timeout=timeout, max_retries=0, **options,
             )
             self.duration_ms = (time.time() - self.started) * 1000
             if isinstance(response, dict):
@@ -411,13 +433,20 @@ class ProviderTurnRuntime:
                 )
             self.process.steps_used += 1
             self.stream_recoveries = 0
+            self.emit({"event": "provider_response_completed", "phase": "sync_fallback",
+                       "completed_step": self.process.steps_used, "text_chars": len(self.content),
+                       "tool_call_count": len(self.response.tool_calls)})
+        except ExperienceError as blocked:
+            # Authorization changed before the fallback could dispatch.
+            return self.failure(blocked)
         except Exception as chat_exc:
             from .mailbox import MailboxRecoveryRequired
             from .runtime_outcomes import _status_result
             if isinstance(chat_exc, MailboxRecoveryRequired):
                 return ProviderTurnBoundary(result=_status_result(self.process, self.session))
-            if isinstance(chat_exc, ProviderResponseIncomplete) and chat_exc.usage:
-                self.record_sync_usage(chat_exc.usage)
+            if isinstance(chat_exc, ProviderResponseIncomplete):
+                if chat_exc.usage:
+                    self.record_sync_usage(chat_exc.usage)
                 self.emit({'event': 'provider_response_incomplete', 'phase': 'sync_fallback',
                            'reason': chat_exc.reason})
             if not isinstance(chat_exc, (TaskBudgetExceeded, StreamCancelledError)) and not self.process.cancel_requested:

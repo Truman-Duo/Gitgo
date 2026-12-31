@@ -65,7 +65,8 @@ def block_uncertain_checkpoint(process):
             process.status = ProcessStatus.RECOVERY_REVIEW_REQUIRED
         process.pending_decision = None
         process.pending_tool_batch = None
-        process.approval_grants = []
+        from .permission_broker import discard_uncertain_grants
+        discard_uncertain_grants(process)
         process.recovery = {**(process.recovery or {}),
             "state": "recovery_review_required", "resume_forbidden": True,
             "requires_manual_verification": True,

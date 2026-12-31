@@ -13,8 +13,8 @@ test("model selection uses only the current API snapshot and forwards its revisi
  const root=renderSync(<InputProvider><ModelPicker client={client} onFooter={()=>{}} onDismiss={()=>dismissed++}/></InputProvider>,{stdin,stdout,stderr,patchConsole:false,exitOnCtrlC:false});
  const send=async(text:string)=>{stdin.write(text);await new Promise(r=>setTimeout(r,75));};
  try{
-  await send("");expect(output).toContain("API A");expect(output).toContain("one");expect(output).not.toContain("other-api");expect(output).not.toContain("1/2");
-  await send("\x1b[B");await send("\r");
+  await send("");expect(output).toContain("Switch model");expect(output).toContain("one");expect(output).not.toContain("other-api");expect(output).not.toContain("1/2");
+  await send("\x1b[C");await send("\r");
   expect(calls.map(c=>c[0])).toEqual(["provider.model.options","provider.model.select"]);
   expect(calls[1][1]).toEqual({provider_id:"api-a",model_id:"two",expected_revision:"version-a"});expect(dismissed).toBe(1);
  }finally{root.unmount();root.cleanup();stdin.destroy();stdout.destroy();stderr.destroy();}

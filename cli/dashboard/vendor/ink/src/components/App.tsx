@@ -1,5 +1,7 @@
 import React, { PureComponent, type ReactNode } from 'react';
 import { StringDecoder } from 'node:string_decoder';
+import type { CapturedAction } from '../core/hit-test.js';
+import { MULTI_CLICK_TIMEOUT_MS } from '../core/events/click-event.js';
 // Business-layer callbacks — replaced with inline defaults so this package
 // has zero dependencies on business code. The business layer can inject
 // implementations via AppCallbacks when needed.
@@ -94,7 +96,7 @@ type Props = {
   // gates on altScreenActive).
   readonly onClickAt: (col: number, row: number) => boolean;
   readonly isActionAt?: (col: number, row: number) => boolean;
-  readonly captureActionAt?: (col: number, row: number) => ((col: number, row: number) => boolean) | undefined;
+  readonly captureActionAt?: (col: number, row: number) => CapturedAction | undefined;
   readonly captureMouseAt?: (col: number, row: number, button: number) =>
     ((type: 'mousedrag' | 'mouseup', col: number, row: number, button: number) => void) | undefined;
   // Dispatch hover (onMouseEnter/onMouseLeave) as the pointer moves over
@@ -133,7 +135,6 @@ type Props = {
 
 // Multi-click detection thresholds. 500ms is the macOS default; a small
 // position tolerance allows for trackpad jitter between clicks.
-const MULTI_CLICK_TIMEOUT_MS = 500;
 const MULTI_CLICK_DISTANCE = 1;
 
 type ErrorInfo = {
@@ -165,6 +166,8 @@ export default class App extends PureComponent<Props, State> {
 
   internal_eventEmitter = new EventEmitter();
   keyParseState = INITIAL_STATE;
+  private pendingInput?: {keys: ParsedInput[]; offset: number};
+  private resumeInput?: ReturnType<typeof setImmediate>;
   // Bun's Windows ReadStream#setEncoding path has produced split surrogate
   // code units for IME/non-BMP input in compiled executables. Keep stdin as
   // bytes and own one incremental UTF-8 decoder across readable chunks.
@@ -186,7 +189,8 @@ export default class App extends PureComponent<Props, State> {
   lastClickCol = -1;
   lastClickRow = -1;
   clickCount = 0;
-  actionPress: {col: number; row: number; dispatch: (col: number, row: number) => boolean; cancelled: boolean} | undefined;
+  actionPress: {col: number; row: number; action: CapturedAction; cancelled: boolean} | undefined;
+  lastActionClick: {col: number; row: number; time: number; owner: CapturedAction['owner']; index?: number} | undefined;
   mouseCapture: {col: number; row: number; dispatch: (type: 'mousedrag' | 'mouseup', col: number, row: number, button: number) => void} | undefined;
   // Deferred hyperlink-open timer — cancelled if a second click arrives
   // within MULTI_CLICK_TIMEOUT_MS (so double-clicking a hyperlink selects
@@ -255,6 +259,8 @@ export default class App extends PureComponent<Props, State> {
   }
 
   override componentWillUnmount() {
+    if (this.resumeInput !== undefined) clearImmediate(this.resumeInput);
+    this.pendingInput = undefined;
     if (this.props.stdout.isTTY) {
       this.props.stdout.write(SHOW_CURSOR);
     }
@@ -419,19 +425,51 @@ export default class App extends PureComponent<Props, State> {
     this.processInput(null);
   };
 
+  // A long key repeat must let React finish lower priority effects between
+  // groups of discrete updates. Keep later reads behind older input, even
+  // when the confirming key arrives in a different stream chunk.
+  private drainInput = (): void => {
+    this.resumeInput = undefined;
+    if (!this.pendingInput) return;
+    const {keys, offset} = this.pendingInput;
+    // Leave headroom for layout and effect updates within each React turn.
+    let remaining = 16;
+    let end = offset;
+    while (end < keys.length && remaining > 0) {
+      if (isDiscreteInput(keys[end++]!)) remaining--;
+    }
+    const batch = offset === 0 && end === keys.length ? keys : keys.slice(offset, end);
+    if (end === keys.length) this.pendingInput = undefined;
+    else this.pendingInput.offset = end;
+    try {
+      reconciler.discreteUpdates(processKeysInBatch, this, batch, undefined, undefined);
+      if (!this.pendingInput) return;
+      // Commit the last key too, so React queues its effect work before
+      // the next slice. No timeout or guessing which key means confirm.
+      reconciler.flushSyncWork();
+      queueMicrotask(() => {
+        if (this.pendingInput) this.resumeInput = setImmediate(this.drainInput);
+      });
+    } catch (error) {
+      // Never confirm against a partially applied sequence.
+      this.pendingInput = undefined;
+      defaultCallbacks.logError(error);
+    }
+  };
+
   // Process input through the parser and handle the results
   processInput = (input: string | Buffer | null): void => {
     // Parse input using our state machine
     const [keys, newState] = parseMultipleKeypresses(this.keyParseState, input);
     this.keyParseState = newState;
 
-    // Process ALL keys in a SINGLE discreteUpdates call to prevent
-    // "Maximum update depth exceeded" error when many keys arrive at once
-    // (e.g., from paste operations or holding keys rapidly).
-    // This batches all state updates from handleInput and all useInput
-    // listeners together within one high-priority update context.
     if (keys.length > 0) {
-      reconciler.discreteUpdates(processKeysInBatch, this, keys, undefined, undefined);
+      if (this.pendingInput) {
+        for (const key of keys) this.pendingInput.keys.push(key);
+      } else {
+        this.pendingInput = {keys, offset: 0};
+        this.drainInput();
+      }
     }
 
     // If we have incomplete escape sequences, set a timer to flush them
@@ -564,6 +602,12 @@ export default class App extends PureComponent<Props, State> {
   };
 }
 
+function isDiscreteInput(item: ParsedInput): boolean {
+  if (item.kind === 'response') return false;
+  if (item.kind === 'mouse') return (item.button & 0x20) === 0;
+  return item.name !== 'wheelup' && item.name !== 'wheeldown';
+}
+
 // Helper to process all keys within a single discrete update context.
 // discreteUpdates expects (fn, a, b, c, d) -> fn(a, b, c, d)
 function processKeysInBatch(app: App, items: ParsedInput[], _unused1: undefined, _unused2: undefined): void {
@@ -587,6 +631,12 @@ function processKeysInBatch(app: App, items: ParsedInput[], _unused1: undefined,
       continue;
     }
 
+    // A terminal read can contain multiple actions. The previous action's
+    // selection, focus and input owner must be committed before dispatching
+    // the next one (including remapped keys and clicks). Keep motion and
+    // wheel bursts batched. A bracketed paste is already one parsed item.
+    if (isDiscreteInput(item)) reconciler.flushSyncWork();
+
     // Mouse click/drag events update selection state (fullscreen only).
     // Terminal sends 1-indexed col/row; convert to 0-indexed for the
     // screen buffer. Button bit 0x20 = drag (motion while button held).
@@ -596,6 +646,7 @@ function processKeysInBatch(app: App, items: ParsedInput[], _unused1: undefined,
     }
 
     const sequence = item.sequence;
+    app.lastActionClick = undefined;
 
     // Handle terminal focus events (DECSET 1004)
     if (sequence === FOCUS_IN) {
@@ -691,6 +742,7 @@ export function handleMouseEvent(app: App, m: ParsedMouse): void {
       // Non-left press breaks the multi-click chain.
       app.clickCount = 0;
       app.actionPress = undefined;
+      app.lastActionClick = undefined;
       releaseMouseCapture(app, col, row, m.button);
       return;
     }
@@ -724,6 +776,7 @@ export function handleMouseEvent(app: App, m: ParsedMouse): void {
     const captured = app.props.captureMouseAt?.(col, row, m.button);
     if (captured) {
       clearSelection(sel); app.clickCount = 0;
+      app.lastActionClick = undefined;
       app.mouseCapture = {col, row, dispatch: captured};
       app.props.onSelectionChange();
       return;
@@ -732,10 +785,11 @@ export function handleMouseEvent(app: App, m: ParsedMouse): void {
     if (action) {
       clearSelection(sel);
       app.clickCount = 0;
-      app.actionPress = {col, row, dispatch: action, cancelled: false};
+      app.actionPress = {col, row, action, cancelled: false};
       app.props.onSelectionChange();
       return;
     }
+    app.lastActionClick = undefined;
     // Fresh left press. Detect multi-click HERE (not on release) so the
     // word/line highlight appears immediately and a subsequent drag can
     // extend by word/line like native macOS. Previously detected on
@@ -778,17 +832,29 @@ export function handleMouseEvent(app: App, m: ParsedMouse): void {
   // isDragging=true and leave drag-to-scroll's timer running until the
   // scroll boundary. Only act on non-left releases when we ARE dragging
   // (so an unrelated middle/right click-release doesn't touch selection).
+  if (col !== app.lastHoverCol || row !== app.lastHoverRow) {
+    app.lastHoverCol = col;
+    app.lastHoverRow = row;
+    app.props.onHoverAt(col, row);
+  }
   if (app.mouseCapture) {
     releaseMouseCapture(app, col, row, m.button);
-    app.props.onHoverAt(col, row);
     return;
   }
   if (app.actionPress) {
     const press = app.actionPress;
     app.actionPress = undefined;
+    const previous = app.lastActionClick;
+    app.lastActionClick = undefined;
     if ((baseButton === 0 || baseButton === 3) && !press.cancelled
-        && Math.abs(col - press.col) <= 1 && Math.abs(row - press.row) <= 1)
-      press.dispatch(col, row);
+        && Math.abs(col - press.col) <= 1 && Math.abs(row - press.row) <= 1) {
+      const now = Date.now();
+      const repeat = previous?.owner === press.action.owner && previous.index === press.action.index
+        && now - previous.time < MULTI_CLICK_TIMEOUT_MS
+        && Math.abs(col - previous.col) <= MULTI_CLICK_DISTANCE && Math.abs(row - previous.row) <= MULTI_CLICK_DISTANCE;
+      if (press.action.dispatch(col, row, repeat ? 2 : 1) && !repeat)
+        app.lastActionClick = {col, row, time: now, owner: press.action.owner, index: press.action.index};
+    }
     app.props.onSelectionChange();
     return;
   }

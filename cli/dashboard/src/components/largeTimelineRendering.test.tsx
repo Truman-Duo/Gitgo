@@ -39,16 +39,19 @@ test("all ten thousand diff lines remain reachable while only a viewport of cell
   const io=mount(<TurnTimeline activity={[{kind:"tool",toolIndex:0}]} tools={[tool]} notices={[]} verbose width={96}/>);
   try {
     await wait(); expect(io.frame()).not.toContain("FINAL_DIFF_LINE"); expect(io.nodeCount()).toBeLessThan(2000);
-    const lines=io.frame().split("\n"),row=lines.findIndex(line=>line.includes("edit_file")),col=lines[row]!.indexOf("▸");
+    const lines=io.frame().split("\n"),row=lines.findIndex(line=>line.includes("before0")),col=lines[row]!.indexOf("before0");
     io.stdin.write("\x1b[<0;"+(col+1)+";"+(row+1)+"M\x1b[<0;"+(col+1)+";"+(row+1)+"m");
-    await new Promise(resolve=>setTimeout(resolve,250));
+    // The paired layout has 5,000 rows. Wait for the animated clip to lift
+    // and the virtual extent to commit before navigating to the end.
+    const deadline=performance.now()+2000;
+    while(io.scroll.current!.getScrollHeight()<5000 && performance.now()<deadline) await wait();
+    expect(io.scroll.current!.getScrollHeight()).toBeGreaterThanOrEqual(5000);
     const nodes=(node:any):any[]=>[node,...(node.childNodes||[]).flatMap(nodes)];
-    const inner=nodes(io.tree()).find(node=>node.style?.overflowY==="scroll"&&node.scrollViewportHeight<=8&&node.scrollHeight>100);
-    expect(inner).toBeDefined();const rect=getElementRect(inner)!;
-    io.stdin.write("\x1b[<35;"+(Math.floor(rect.x)+2)+";"+(Math.floor(rect.y)+2)+"M");
-    await wait();io.stdin.write("\x1b[F");await wait();
+    const windows=nodes(io.tree()).filter(node=>node.style?.overflowY==="scroll");
+    expect(windows).toHaveLength(1);
+    io.scroll.current!.scrollToBottom();await wait();
     expect(io.frame()).toContain("FINAL_DIFF_LINE"); expect(io.nodeCount()).toBeLessThan(2000);
-    io.stdin.write("\x1b[H");await wait();
+    io.scroll.current!.scrollTo(0);await wait();
     expect(io.frame()).toContain("before0");expect(io.frame()).not.toContain("FINAL_DIFF_LINE");
   }finally{io.close();}
 });

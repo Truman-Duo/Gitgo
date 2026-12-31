@@ -1,11 +1,20 @@
 // src/hooks/useChat.ts — Chat message state + send to agent.
 // Keeps only state (messages + transient streaming row) and re-seeding; the
 // actual transport selection + stream parsing lives in src/chat/sendChat.ts.
-import { useState, useCallback, useEffect, useRef } from "react";
+import { useState, useCallback, useEffect, useMemo, useRef } from "react";
 import type { BackendClient } from "../backend/client.js";
 import type { ChatMessage, PendingDecision, StreamingRow } from "../types.js";
-import { sendChat } from "../chat/sendChat.js";
+import { sendChat, type ChatExecution, type DelegationAdmission, type SubmitDelegation } from "../chat/sendChat.js";
+import { useCopy } from "../ui/PageFrame.js";
 import { lessonHarvestList } from "../backend/tools.js";
+
+// Status and transcript polls can arrive before the live request releases
+// its task ID. A routed child still needs an answer while the parent runs.
+function awaitsHandoff(request: ChatExecution | null, card?: PendingDecision | null): boolean {
+  return Boolean(request?.taskId && request.processId && card
+    && card.task_id === request.taskId && card.process_id === request.processId
+    && (!card.source_process_id || card.source_process_id === request.processId));
+}
 
 function stableMessageKey(message: ChatMessage): string {
   return message.message_id || message.id ||
@@ -90,6 +99,7 @@ export function reconcileChatMessages(
 export function knowledgeHarvestMessage(
   project: string,
   event: Record<string, any>,
+  t: ReturnType<typeof useCopy> = copy => copy.en,
 ): ChatMessage {
   const count = Math.max(0, Number(event.count || 0));
   const identity = String(event.harvest_id || event.time || `${Date.now()}`);
@@ -99,18 +109,19 @@ export function knowledgeHarvestMessage(
     role: "system",
     kind: "knowledge_notice",
     content: count > 0
-      ? `Knowledge harvested · ${count} pending lesson${count === 1 ? "" : "s"}. Review in /runtime lesson.`
-      : "Knowledge review complete · no new lesson added.",
+      ? t({en:`Knowledge harvested · ${count} pending lesson${count === 1 ? "" : "s"}. Open /runtime lesson → Legacy lessons.`,zh:`旧经验有 ${count} 条待审，请在 /runtime lesson → 旧经验 中查看。`})
+      : t({en:"Knowledge review complete · no new lesson added.",zh:"旧经验审阅完成，没有新增记录。"}),
     timestamp: String(event.time || new Date().toISOString()),
     final: true,
   };
 }
 
-export function knowledgeProposalMessage(project: string, proposal: any): ChatMessage {
+export function knowledgeProposalMessage(project: string, proposal: any, t:ReturnType<typeof useCopy> = copy => copy.en): ChatMessage {
   const id = String(proposal.proposal_id);
   return {message_id: `knowledge-proposal:${project}:${id}`, turn_id: id,
     role: "system", kind: "knowledge_notice", final: true,
-    content: `Knowledge proposal ready · ${proposal.candidates?.length || 0} candidate(s) awaiting your review. Open /runtime lesson and press P. Nothing has been saved as knowledge.`,
+    content: t({en:`Legacy proposal · ${proposal.candidates?.length || 0} candidate(s) awaiting review. Open /runtime lesson → Legacy lessons → Legacy proposals. Nothing has been saved.`,
+      zh:`旧提案有 ${proposal.candidates?.length || 0} 条待审，尚未保存。请打开 /runtime lesson → 旧经验 → 旧提案。`}),
     timestamp: String(proposal.created_at || new Date().toISOString())};
 }
 
@@ -125,11 +136,17 @@ export function useChat(
   seed?: ChatMessage[] | null,
   recoveredDecision?: PendingDecision | null,
 ) {
+  const t=useCopy();
   const [messages, setMessages] = useState<ChatMessage[]>(seed ?? []);
   const [streaming, setStreaming] = useState<StreamingRow | null>(null);
-  const [pendingDecision, setPendingDecision] = useState<PendingDecision | null>(null);
-  const [activeProcessId, setActiveProcessId] = useState("");
-  const [activeRequestId, setActiveRequestId] = useState("");
+  const [reportedDecision, setPendingDecision] = useState<PendingDecision | null>(null);
+  const [activeExecution, setActiveExecution] = useState<ChatExecution | null>(null);
+  const handingOff = awaitsHandoff(activeExecution, reportedDecision);
+  const pendingDecision = handingOff ? null : reportedDecision;
+  const visibleMessages = useMemo(() => activeExecution?.taskId
+    ? messages.filter(row => row.status !== "awaiting_user" || row.decision_answer
+        || !awaitsHandoff(activeExecution, row.decision))
+    : messages, [messages, activeExecution]);
   const inFlightRef = useRef(false);
   const decisionInFlightRef = useRef(false);
   const answeredDecisions = useRef(new Set<string>());
@@ -146,7 +163,7 @@ export function useChat(
     const resolved = new Set<string>();
     const addProposal = (proposal: any) => {
       if (!active || !proposal?.proposal_id || resolved.has(proposal.proposal_id)) return;
-      const notice = knowledgeProposalMessage(project, proposal);
+      const notice = knowledgeProposalMessage(project, proposal,t);
       setMessages(current => current.some(row => row.message_id === notice.message_id) ? current : [...current, notice]);
     };
     const unsubscribe = client.subscribeEvents?.((event) => {
@@ -156,7 +173,7 @@ export function useChat(
         resolved.add(String(event.proposal_id));
         setMessages(current => current.filter(row => row.message_id !== `knowledge-proposal:${project}:${event.proposal_id}`));
       } else if (event.event === "lessons_harvested") {
-        const notice = knowledgeHarvestMessage(project, event);
+        const notice = knowledgeHarvestMessage(project, event,t);
         setMessages(current => current.some(row => row.message_id === notice.message_id) ? current : [...current, notice]);
       }
     });
@@ -168,12 +185,12 @@ export function useChat(
       const id = "knowledge-review-unavailable:" + project;
       setMessages(current => current.some(row => row.message_id === id) ? current : [...current, {
         message_id: id, role: "system", kind: "knowledge_notice", final: true,
-        content: "Knowledge review list unavailable. Retry in /runtime lesson.",
+        content: t({en:"Legacy review list could not be loaded. Retry in /runtime lesson → Legacy lessons.",zh:"未能读取旧经验待审列表。请在 /runtime lesson → 旧经验 中重试。"}),
         timestamp: new Date().toISOString(),
       }]);
     });
     return () => { active = false; unsubscribe?.(); };
-  }, [client, project]);
+  }, [client, project,t]);
 
   // A decision is daemon-owned state, not a transient Dashboard prompt.  When
   // the Dashboard reconnects, restore the full routing identity so the next
@@ -205,10 +222,10 @@ export function useChat(
     });
   }, [recoveredDecision]);
 
-  const send = useCallback(async (text: string, options: {manualDelegation?: boolean} = {}) => {
+  const send = useCallback(async (text: string, onAdmission?: (result: DelegationAdmission) => void) => {
     const isDecisionSubmission = Boolean(pendingDecision);
     if (
-      !text.trim()
+      handingOff || !text.trim()
       || (isDecisionSubmission ? decisionInFlightRef.current : inFlightRef.current)
     ) return;
     const routedChildDecision = Boolean(
@@ -229,14 +246,42 @@ export function useChat(
       setStreaming({ text: "", reasoning: "", tools: [], notices: [], timestamp: startTime });
     }
 
+    // The request can finish much later than admission. Resolve the command
+    // once, and keep subsequent task events in the main conversation.
+    let awaitingAdmission = onAdmission;
+    const settle = (state: DelegationAdmission) => {
+      if (!awaitingAdmission) return;
+      if (state !== "admitted") {
+        setMessages(prev => prev.filter(row => row.turn_id !== optimisticTurn));
+        setActiveExecution(null);
+        setStreaming(null);
+      }
+      awaitingAdmission(state);
+      awaitingAdmission = undefined;
+    };
     try {
       await sendChat(client, project, text, startTime, pendingDecision, {
         onAcknowledged: (ack) => {
+          if (ack.stage === "admitted") {
+            settle("admitted");
+            // Group this local prompt with the Host's pending card even if
+            // the durable conversation has not caught up with admission yet.
+            if (!pendingDecision && ack.taskId) {
+              setMessages(rows => rows.map(row => row.message_id === `${optimisticTurn}:user`
+                ? {...row, turn_id: ack.taskId} : row));
+            }
+          }
           // A child decision resumes inside the already-live root request. Do
           // not replace A's interrupt/correlation identity with the child.
           if (!routedChildDecision) {
-            if (ack.requestId) setActiveRequestId(ack.requestId);
-            if (ack.processId) setActiveProcessId(ack.processId);
+            setActiveExecution(previous => {
+              const prior = ack.requestId && previous?.requestId !== ack.requestId ? null : previous;
+              return {
+                requestId: ack.requestId || prior?.requestId || "",
+                processId: ack.processId || prior?.processId || "",
+                taskId: ack.taskId || prior?.taskId || "",
+              };
+            });
           }
           if (pendingDecision && ack.stage === "admitted") {
             answeredDecisions.current.add(pendingDecision.decision_id);
@@ -251,6 +296,8 @@ export function useChat(
         },
         onStream: routedChildDecision ? () => undefined : setStreaming,
         onDone: (content, tools, notices, nextDecision, round) => {
+          if (awaitingAdmission && !round?.task_id) return settle("unconfirmed");
+          settle("admitted");
           if (pendingDecision) answeredDecisions.current.add(pendingDecision.decision_id);
           if (nextDecision) {
             setMessages(prev => [...prev.map(row => row.decision?.decision_id === pendingDecision?.decision_id
@@ -261,7 +308,7 @@ export function useChat(
                 decision: nextDecision, status: "awaiting_user", final: true,
                 awaiting_persistence: true, timestamp: nextDecision.created_at || new Date().toISOString(),
               }]);
-            setPendingDecision(nextDecision); setActiveProcessId(""); setActiveRequestId(""); setStreaming(null);
+            setPendingDecision(nextDecision); setActiveExecution(null); setStreaming(null);
             return;
           }
           if (pendingDecision) setMessages(prev => prev.map(row => row.decision?.decision_id === pendingDecision.decision_id
@@ -287,23 +334,31 @@ export function useChat(
               Math.max(0, Date.now() - Date.parse(startTime)),
             ),
             status: round?.status || "completed",
+            web_search_change: round?.web_search_change,
             trace_id: round?.trace_id,
             process_id: round?.process_id,
             kind: round?.status === "degraded" ? "error" : "outcome",
             final: true,
           }]);
           setPendingDecision(nextDecision ?? null);
-          setActiveProcessId("");
-          setActiveRequestId("");
+          setActiveExecution(null);
           setStreaming(null);
         },
-        onError: (message, round) => {
+        onError: (message, round, code) => {
+          if (awaitingAdmission && !round?.task_id) {
+            if (code === "SUPERVISOR_BUSY") return settle("busy");
+            if (code === "DELEGATION_UNAVAILABLE" || code === "REQUEST_CANCELLED" || code === "PROJECT_IDENTITY_MISMATCH")
+              return settle("rejected");
+            return settle("unconfirmed");
+          }
+          if (round?.task_id) settle("admitted");
           if (routedChildDecision) {
             setMessages(prev => [...prev, {
               message_id: `child-decision-error:${pendingDecision?.decision_id}:${startTime}`,
               turn_id: pendingDecision?.task_id || optimisticTurn,
               kind: "error", role: "assistant",
-              content: `[Error: B question could not resume: ${message}]`,
+              status: round?.status,
+              content: round?.status === "cancelled" ? message : `[Error: B question could not resume: ${message}]`,
               timestamp: new Date().toISOString(), final: true,
             }]);
             return;
@@ -325,6 +380,7 @@ export function useChat(
               Math.max(0, Date.now() - Date.parse(startTime)),
             ),
             status: round?.status || "failed",
+            web_search_change: round?.web_search_change,
             trace_id: round?.trace_id,
             process_id: round?.process_id,
             reasoning: round?.reasoning,
@@ -332,21 +388,24 @@ export function useChat(
             provider_usage: round?.provider_usage,
             final: true,
           }]);
-          setActiveProcessId("");
-          setActiveRequestId("");
+          setActiveExecution(null);
           setStreaming(null);
         },
-      }, {...options, projectId: projectIdentity?.projectId, workspace: projectIdentity?.workspace});
+      }, {manualDelegation: Boolean(onAdmission), projectId: projectIdentity?.projectId, workspace: projectIdentity?.workspace});
     } finally {
+      settle("unconfirmed");
       if (isDecisionSubmission) decisionInFlightRef.current = false;
       else inFlightRef.current = false;
     }
-  }, [client, project, projectIdentity?.projectId, projectIdentity?.workspace, pendingDecision]);
+  }, [client, project, projectIdentity?.projectId, projectIdentity?.workspace, handingOff, pendingDecision]);
 
-  const submitManual = useCallback((text: string): boolean => {
-    if (!text.trim() || inFlightRef.current || pendingDecision) return false;
-    void send(text, {manualDelegation: true});
-    return true;
-  }, [send, pendingDecision]);
-  return { messages, streaming, pendingDecision, activeProcessId, activeRequestId, send, submitManual };
+  const submitManual = useCallback<SubmitDelegation>((text) => {
+    if (!text.trim()) return "rejected";
+    if (pendingDecision || recoveredDecision) return "waiting";
+    if (inFlightRef.current) return "busy";
+    return new Promise<DelegationAdmission>(resolve => {
+      void send(text, resolve).catch(() => resolve("unconfirmed"));
+    });
+  }, [send, pendingDecision, recoveredDecision]);
+  return { messages: visibleMessages, streaming, pendingDecision, activeExecution, send, submitManual };
 }

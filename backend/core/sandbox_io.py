@@ -41,6 +41,16 @@ class BoundedCommunication:
             except (BrokenPipeError, OSError, ValueError):
                 pass
 
+    def drain_stderr(self):
+        """Drain an interactive adapter's diagnostics without consuming its protocol."""
+        if self.started:
+            raise RuntimeError("Transport already active")
+        self.started = True
+        thread = threading.Thread(target=self._read, args=(self.proc.stderr, 1), daemon=True)
+        thread.start()
+        self.threads.append(thread)
+        return thread
+
     def stderr_snapshot(self) -> str:
         """Best-effort bounded capture, without claiming pipes/cleanup finished."""
         return bytes(self.output[1]).decode("utf-8", errors="replace")

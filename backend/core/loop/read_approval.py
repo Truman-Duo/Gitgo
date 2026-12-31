@@ -7,6 +7,7 @@ No file contents are opened by the Host and no handles cross the child protocol.
 from contextlib import ExitStack
 from datetime import datetime, timezone
 import json
+import sys
 from pathlib import Path
 import threading
 import time
@@ -71,7 +72,18 @@ class ReadApprovalPin:
             raise ReadBoundaryError('Invalid read approval lifetime')
         self.deadline = time.monotonic() + seconds
         try:
-            workspace, _, root, relative = _read_target(args)
+            workspace, target, root, relative = _read_target(args)
+            # Windows can reject an atomic replacement while our metadata
+            # handle is open. Use the existing cooperating file lock first,
+            # so a writer can report a known conflict before attempting it.
+            # Only a Host-owned state directory is eligible. A read prompt
+            # must never create a lock inside an arbitrary input workspace.
+            storage = getattr(getattr(process, "_manager", None), "storage", None)
+            if sys.platform == "win32" and storage is not None:
+                from backend.core.tools.file_mutation import mutation_lease
+                self._owners.enter_context(mutation_lease(
+                    storage.paths.state_home / "mutation-locks", target, exclusive=False
+                ))
             held_workspace = self._owners.enter_context(ReadRoot(workspace))
             held_root = self._owners.enter_context(ReadRoot(root))
             held_file = self._owners.enter_context(held_root.pin(relative))
@@ -144,6 +156,7 @@ class AdmissionResources(ExitStack):
         super().__init__()
         self.read_binding = None
         self.native_read = None
+        self.selected_grants = ()
 
     def retain(self, process, execution_id, call_index):
         """Unknown tree lifetime cannot release the active metadata pins."""
@@ -227,7 +240,7 @@ def current_pin(process, record):
 
 def bind_read_grant(process, grant):
     with _LOCK:
-        # grant_id is assigned only once, by the existing decision handler.
+        # Only one grant can bind a request. A failed prepare may roll back.
         request = {k: v for k, v in grant.items() if k != 'grant_id'}
         pin = current_pin(process, request)
         if pin is None or pin.grant_id is not None:
@@ -235,6 +248,15 @@ def bind_read_grant(process, grant):
         pin.grant_id = grant['grant_id']
         pin.grant_scope = grant['scope']
         return True
+
+
+def rollback_read_grant(process, grant):
+    """Undo a failed preparation on its original live pin without extending it."""
+    with _LOCK:
+        pin = current_pin(process, grant)
+        if pin is not None:
+            pin.grant_id = None
+            pin.grant_scope = None
 
 
 def revoke_read_request(process, request_id):
@@ -268,10 +290,21 @@ def publish_read_request(process, decision_args, args, publish):
                                     else 'exact_read_object_and_arguments')
         for option in decision_args['options']:
             if option.get('action') == 'allow_task':
-                option['principle'] = 'Repeat this exact file read with the same arguments until this task ends or 30 minutes elapse.'
+                option['principle'] = (
+                    'Repeat this exact file read with the same arguments until the earlier of task end '
+                    f"and the original request deadline ({record['expires_at']})."
+                )
                 option['immediate_effect'] = 'The same file object may be read again; replacement requires a new approval.'
                 option['risks'] = 'Normal edits to the same file can change the contents returned by later reads.'
-        pin = ReadApprovalPin(process, record, args)
+        from backend.core.storage.maintenance import StorageMaintenanceActive
+        try:
+            pin = ReadApprovalPin(process, record, args)
+        except StorageMaintenanceActive:
+            from backend.core.errors import error_payload
+            return {**error_payload("FILE_MUTATION_BUSY",
+                message="Could not reserve this path for reading. No permission was issued. "
+                        "Wait for the operation to finish and check the current target before asking again."),
+                "authority_granted": False, "execution_state": "not_started", "effect_state": "not_committed"}
         pins[record['request_id']] = pin
         try:
             return publish(process, decision_args)

@@ -13,7 +13,7 @@ from the installed backend package, independently of the working directory.
 | `alignment` | Semantic requirement and delivery assessment |
 | `context` | Compaction, coordination and current evidence explanations |
 | `recovery` | Stream, incomplete output, malformed calls and checkpoint recovery |
-| `knowledge` | Lesson harvesting and retrieved-lesson synthesis |
+| `knowledge` | Experience capture, source selection and historical Lesson reuse |
 | `tools` | Protocol and workspace tool usage; parameter schemas stay in code |
 | `guidance/*.md` | On-demand handling procedures with Markdown sections and selective boundary examples |
 | `legacy` | Compatibility prompt entry points |
@@ -37,9 +37,14 @@ or resource replacements.
 Keep opening guidance focused on the current goal, source authority and the next
 decision. Write discovery text as a complete first line describing when a tool
 helps and, where useful, a nearby alternative. Put operation-specific instructions
-and failure handling at the corresponding boundary. Use numbered conditions only
-where they help distinguish actions. Base recovery on actual execution/effect
-state and keep business examples independent of acceptance fixtures.
+and failure handling at the corresponding boundary. Use short headings to separate
+decisions, evidence and output when a prompt has multiple parts. Number steps when
+their order matters. Base recovery on actual execution and effect state.
+
+When a nearby case calls for a different decision, pair a short positive example
+with a negative example and name the evidence that changes the action. Label both
+as illustrations. Keep examples separate from supplied evidence and acceptance
+fixtures. Use a valid example object for a fixed output format.
 
 Prompt changes are versioned through Git and the existing compiler content
 hashes. Already-sent prefixes retain their original bytes; the compiler projects

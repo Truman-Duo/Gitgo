@@ -7,10 +7,24 @@ import {resolvePythonRuntime} from "./pythonRuntime.js";
 
 import {EventEmitter} from "node:events";
 import {
-  buildNativeTaskCall, nativeHostCommand, NativeHostClient, stringifyProtocolJson,
+  buildNativeTaskCall, nativeHostCommand, NativeHostClient, NativeRequestTimeout, stringifyProtocolJson,
 } from "./client.js";
 
 describe("native task routing", () => {
+  test("a local timeout keeps diagnostics and does not imply a failed write or a retry", async () => {
+    const client:any = new NativeHostClient("unused","unused");
+    const sent:any[] = [];
+    client._ready = true;
+    client.proc = {exitCode:null, stdin:{write:(line:string)=>sent.push(JSON.parse(line))}};
+    const response = client.callTool("runtime.advancement", {project:"only",mode:"manual"}, 0.01);
+    try {
+      const error = await response.catch((caught:unknown)=>caught);
+      expect(error).toBeInstanceOf(NativeRequestTimeout);
+      expect(error.message).toContain("runtime.advancement");
+      expect(sent.map(p=>p.operation)).toEqual(["runtime.advancement","host.cancel"]);
+      expect(sent[1].arguments.request_id).toBe(sent[0].request_id);
+    } finally {client.failAll(new Error("fixture closed"));}
+  });
   test("native failure retains recovery details and the visible saved-adoption message", async () => {
     const client: any = new NativeHostClient("unused", "unused");
     let sent: any;

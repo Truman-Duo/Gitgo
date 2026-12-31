@@ -10,6 +10,7 @@ import { ToolCallDisplay } from "./ToolCallDisplay.js";
 import {actorLabelCopy} from "../daemon/agentLabels.js";
 import {useCopy} from "../ui/PageFrame.js";
 import type {Copy} from "../ui/pageContract.js";
+import {toolSectionPrefix} from "../chat/toolResult.js";
 import {timelineRows} from "../chat/timelineRows.js";
 import {Disclosure} from "./Disclosure.js";
 import {TraceContent} from "./TraceContent.js";
@@ -48,7 +49,8 @@ function webFamily(tool: ToolCallCard | undefined, t: (copy: Copy) => string): {
 
 function aggregateTool(first: ToolCallCard, rest: ToolCallCard[], t: (copy: Copy) => string): ToolCallCard {
   const all = [first, ...rest];
-  const running = all.some(tool => tool.state === "running" || tool.state === "pending" || tool.is_running);
+  const running = all.some(tool => tool.state === "running" || tool.is_running);
+  const pending = all.some(tool => tool.state === "pending");
   const succeeded = all.some(tool => tool.state === "completed" && tool.allowed !== false);
   const failed = all.every(tool => tool.state === "error" || tool.allowed === false);
   return {
@@ -57,11 +59,14 @@ function aggregateTool(first: ToolCallCard, rest: ToolCallCard[], t: (copy: Copy
     arguments: undefined,
     argument_preview: undefined,
     result_text: undefined,
+    display_preview: undefined,
     compact_summary: undefined,
+    approval: undefined,
+    recovery: undefined,
     blocked_reason: failed ? t({en:"All parallel requests failed",zh:"所有并行请求均失败"}) : undefined,
     duration_ms: Math.max(...all.map(tool => Number(tool.duration_ms || 0))),
     is_running: running,
-    state: running ? "running" : failed ? "error" : succeeded ? "completed" : first.state,
+    state: running ? "running" : pending ? "pending" : failed ? "error" : succeeded ? "completed" : first.state,
     allowed: !failed,
   };
 }
@@ -118,11 +123,15 @@ function Timeline({
     if(!verbose&&scope)scope.store.clearPrefix(scope.scope+'/context:');
   },[verbose,scope]);
   const stageId=stage?.id||'current';
-  const [stageExpanded,changeStage]=useDisclosureState(true,'stage:'+stageId);
+  const [stageExpanded,changeStage]=useDisclosureState(false,'stage:'+stageId);
   const rows = useMemo(() => timelineRows(activity, tools).filter(({activity: item}) =>
     item.kind === "reasoning" ? false : item.kind === "context" || item.kind === "draft" ? verbose
       : item.kind === "progress" ? item.visibility === "public" || verbose : true),
     [activity, tools, verbose]);
+  // Preserve the public notice even if the archived tool body cannot be
+  // loaded. Hide its duplicate only in that exact invocation's projection.
+  const reported = useMemo(() => new Set(rows.flatMap(({activity: item}) =>
+    item.kind === "progress" && item.snapshotRun ? [item.snapshotRun] : [])), [rows]);
   const keys = useMemo(() => rows.map(row => row.id), [rows]);
   const lastActivity = activity.at(-1);
   const thinkingActive = active && (thinking ?? lastActivity?.kind === "reasoning");
@@ -157,13 +166,16 @@ function Timeline({
             expanded={stageExpanded} onExpandedChange={changeStage}
             detail={stageReport?.id===id?stage?.reasoning:undefined}>
             {item.actor_label ? <Text dimColor>{t(actorLabelCopy(item.actor_label))}</Text> : null}
-            <RecordText text={item.text} width={Math.max(1,bodyWidth-(verbose&&stageReport?.id===id&&stage?.reasoning?geometry.record.indent:0))} dimColor
-              references={item.trace_refs} read={readBody}/>
+            {item.snapshotRun ? <Text dimColor>{toolSectionPrefix("snapshot_only", false, t)}</Text>
+              : <RecordText text={item.text} width={bodyWidth} dimColor
+                  references={item.trace_refs} read={readBody}/>}
             {item.progress_status === "interrupted" ? <Text dimColor>{t({en:"Interrupted",zh:"已中断"})}</Text> : null}
           </StageReport>;
         }
       } else if (item.kind === "tool") {
-        const tool = tools[item.toolIndex];
+        const original = tools[item.toolIndex];
+        const tool = original?.workbenchRun && reported.has(original.workbenchRun)
+          ? {...original, snapshotReported:true} : original;
         const family = webFamily(tool, t);
         if (tool && family && (toolIndices?.length ?? 0) > 1) {
           const siblings = toolIndices!.slice(1).map(index => tools[index]!);
@@ -193,9 +205,8 @@ function Timeline({
     }}</VirtualContent>
     {thinkingActive && !stageReport ? <StageReport identity={stage?.id||'current'} verbose={verbose} width={bodyWidth}
       expanded={stageExpanded} onExpandedChange={changeStage}
-      detail={stage?.reasoning||currentThought}>
-      <Box><Spinner frames={colors.spinner.thinkingFrames} intervalMs={colors.spinner.thinkingIntervalMs} color={colors.warning}/>
-        <Text dimColor>{t({en:" Thinking…",zh:" 思考中…"})}{verbose ? " "+formatDuration(elapsedMs)+usage : ""}</Text>
-      </Box></StageReport> : null}
+      detail={stage?.reasoning||currentThought}
+      label={<><Spinner frames={colors.spinner.thinkingFrames} intervalMs={colors.spinner.thinkingIntervalMs} color={colors.warning}/>
+        {t({en:" Thinking…",zh:" 思考中…"})}{verbose ? " "+formatDuration(elapsedMs)+usage : ""}</>}/> : null}
   </Box>;
 }

@@ -13,7 +13,7 @@ from ..checkpoint_work import CheckpointPublication
 from ..checkpoint_limits import CheckpointLimits, capture_footprint
 from ..lifecycle import require_revision, check_transition
 from .ports import CheckpointsPort
-from ..support import _utc_now
+from ..support import _utc_now, outcome_duration_fields
 from ..transactions import authoritative_transaction
 
 def plan_agent_checkpoint(
@@ -142,6 +142,11 @@ def plan_agent_checkpoint(
         if original is not None:
             inputs.append({**original, 'message_id': str(original.get('message_id') or f'archived-input:{task_id}'),
                            'turn_id': task_id, 'timestamp': str(original.get('timestamp') or now)})
+    # Only the exact, initial delegated message carries generated labels.
+    # This list belongs to the public task input, outside the Provider journal.
+    if (inputs and snapshot.get("parent_id") and snapshot.get("instruction_headings")
+            and inputs[0].get("content") == snapshot.get("task_description")):
+        inputs[0] = {**inputs[0], "instruction_headings": snapshot["instruction_headings"]}
     contract_object = None
     outcome_object = None
     if task_id:
@@ -169,7 +174,7 @@ def plan_agent_checkpoint(
             "output_tokens": int(used.get("reported_output_tokens", 0) or 0),
             "cache_read_tokens": int(used.get("reported_cache_read_tokens", 0) or 0),
             "cache_write_tokens": int(used.get("reported_cache_write_tokens", 0) or 0),
-            "duration_ms": float(raw_outcome.get("duration_ms", 0.0) or 0.0),
+            "duration_ms": outcome_duration_fields(raw_outcome, for_checkpoint=True).get("duration_ms", 0.0),
             "tool_calls": int(raw_outcome.get("tool_calls_executed", 0) or 0),
         }
 

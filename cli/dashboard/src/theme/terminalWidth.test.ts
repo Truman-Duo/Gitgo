@@ -3,6 +3,7 @@ import {configureTerminalWidths} from "../../vendor/ink/src/core/terminalWidth.j
 import {stringWidth} from "../../vendor/ink/src/core/stringWidth.js";
 import {lineWidth} from "../../vendor/ink/src/core/line-width-cache.js";
 import {displayWidth, truncate} from "./typography.js";
+import {configureTerminalMarkers, userMessageMarker} from "./terminalMarkers.js";
 import wrapText from "../../vendor/ink/src/core/wrap-text.js";
 import stripAnsi from "strip-ansi";
 
@@ -37,4 +38,23 @@ test("terminal metrics cannot redefine ASCII, controls, or inject invalid widths
     configureTerminalWidths({65: 2, 10: 2, 183: 99, "8594suffix": 2});
     expect(stringWidth("A·→")).toBe(3);
   } finally { configureTerminalWidths(undefined); }
+});
+
+test("the user marker uses an available single-column glyph", () => {
+  try {
+    configureTerminalWidths(undefined);
+    configureTerminalMarkers();
+    expect(userMessageMarker()).toBe("❯");
+
+    configureTerminalMarkers(["❯"]);
+    expect(userMessageMarker()).toBe("›");
+
+    configureTerminalWidths({8250: 2});
+    configureTerminalMarkers(["❯"]);
+    expect(userMessageMarker()).toBe(">");
+    expect(displayWidth(userMessageMarker())).toBe(1);
+  } finally {
+    configureTerminalWidths(undefined);
+    configureTerminalMarkers();
+  }
 });

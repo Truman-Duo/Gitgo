@@ -2,7 +2,7 @@ import React, {useEffect, useMemo, useRef, useState} from "react";
 import {Box, ScrollBox, Text, type ScrollBoxHandle} from "@anthropic/ink";
 import type {BackendClient} from "../backend/client.js";
 import type {FooterConfig} from "./CommandBar.js";
-import {useManagedInput} from "../input/runtime.js";
+import {useManagedInput,useScrollInput} from "../input/runtime.js";
 import {useLocalHelpCommand} from "../hooks/useLocalHelpCommand.js";
 import {matchChord} from "../input/bindings.js";
 import {useCopy} from "../ui/PageFrame.js";
@@ -23,6 +23,7 @@ export function PublishPreviewPanel({client, project, itemId, binding, onFooter,
     return () => {active = false; onFooter(null);};
   }, [client, project, itemId, binding, onFooter]);
   const files = useMemo(() => parseUnifiedDiff((result?.text ?? "").replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, " ")), [result]);
+  useScrollInput(scroll,!help.active);
   useManagedInput((text, key) => {
     if(help.handle(text,key))return;
     if (matchChord("escape", text, key)) onDismiss();

@@ -1,5 +1,6 @@
 import React,{createRef} from 'react';
 import {expect,test} from 'bun:test';
+import chalk from 'chalk';
 import {PassThrough} from 'node:stream';
 import {Box,Text,ScrollBox,renderSync,useTerminalSize,type ScrollBoxHandle} from '@anthropic/ink';
 import instances from '../../vendor/ink/src/core/instances.js';
@@ -63,6 +64,47 @@ test('scrollbar uses the painted position when a virtual clamp lags a seek targe
   const geometry=scrollbarGeometry(20,ui.scroll.current!.getScrollHeight(),ui.scroll.current!.getViewportHeight());
   expect(ui.bar().indexOf('┃')).toBe(ui.scroll.current!.getViewportTop()+geometry.start);
  }finally{ui.close();}
+});
+
+test('scrolling retained rows moves their click and hover targets with their pixels',async()=>{
+ const previousColor=chalk.level;chalk.level=3;
+ const stdin:any=new PassThrough();Object.assign(stdin,{isTTY:true,setRawMode(){},ref(){},unref(){}});
+ const stdout:any=new PassThrough();Object.assign(stdout,{isTTY:true,columns:60,rows:12});stdout.on('data',()=>{});
+ const stderr:any=new PassThrough();stderr.on('data',()=>{});
+ const scroll=createRef<ScrollBoxHandle>(),clicked:number[]=[];
+ const root=renderSync(<InputProvider><Box width={60} height={12}>
+  <ScrollBox ref={scroll} flexGrow={1} flexDirection='column'>
+   {Array.from({length:32},(_,i)=><Box key={i} clickMode='action' flexShrink={0} onClick={()=>clicked.push(i)}><Text>{`ROW ${i}`}</Text></Box>)}
+  </ScrollBox>
+ </Box></InputProvider>,{stdin,stdout,stderr,patchConsole:false,exitOnCtrlC:false});
+ const ink:any=instances.get(stdout);ink.setAltScreenActive(true);ink.onRender();
+ const line=(y:number)=>Array.from({length:6},(_,x)=>cellAt(ink.frontFrame.screen,x,y)?.char || ' ').join('');
+ const styleAt=(y:number)=>cellAt(ink.frontFrame.screen,1,y)!.styleId;
+ try{
+  await pause();
+  expect(line(6)).toContain('ROW 6');
+  const normalStyle=styleAt(6);
+  stdin.write('\x1b[<35;2;7M');
+  await pause();
+  expect(styleAt(6)).not.toBe(normalStyle);
+  scroll.current!.scrollBy(3);
+  await pause();
+  expect(line(3)).toContain('ROW 6');
+  expect(styleAt(3)).toBe(normalStyle);
+  expect(line(6)).toContain('ROW 9');
+  expect(styleAt(6)).not.toBe(normalStyle);
+  stdin.write('\x1b[<0;2;4M\x1b[<0;2;4m');
+  await pause();
+  expect(clicked).toEqual([6]);
+  stdin.write('\x1b[<0;2;4M');
+  await pause();
+  scroll.current!.scrollBy(3);
+  await pause();
+  expect(line(3)).toContain('ROW 9');
+  stdin.write('\x1b[<0;2;4m');
+  await pause();
+  expect(clicked).toEqual([6]);
+ }finally{root.unmount();root.cleanup();stdin.destroy();stdout.destroy();stderr.destroy();chalk.level=previousColor;}
 });
 
 test('only the right gutter reveals the scrollbar; returning to the body hides after three seconds without reflow',async()=>{

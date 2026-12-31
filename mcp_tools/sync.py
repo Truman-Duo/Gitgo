@@ -56,30 +56,36 @@ def register(mcp):
             for fc in session.formal_commits
         ]}
 
-    @mcp.tool(description="列出 Trial 仓库的所有 incoming changes（外部提交），含 triage 状态。")
-    def gitgo_trial_list(project: str) -> list[dict]:
-        cfg, proj = get_project(project)
-        if proj is None:
-            return [{"error": "PROJECT_NOT_FOUND", "project": project}]
-        from backend.core.sync_session import SyncSession
-        session = SyncSession(proj, cfg)
-        session.step_check_trial()
-        return [{"index": i, "hash": c.hash, "message": c.message,
-                 "author": c.author, "date": c.date, "triage": c.triage.value}
-                for i, c in enumerate(session.incoming_changes)]
+    # These compatibility tools operate on the same records as /runtime.
+    # A list response, never a fresh lookup by position, supplies the revision.
+    from backend.core.application import ApplicationServices, OperationError
 
-    @mcp.tool(description="对 Trial incoming change 执行三叉决策：accept（接受入备份）/ promote（提升到工作区）/ discard（丢弃）")
-    def gitgo_trial_triage(project: str, index: int, action: str) -> dict:
+    def legacy_list(method, project):
+        try:
+            return method(ApplicationServices(), project)
+        except OperationError as exc:
+            return [{"error": exc.code, "project": project}]
+
+    def legacy_write(method, project, index, *args, expected_revision):
+        try:
+            result = method(ApplicationServices(), project, index, *args, expected_revision=expected_revision)
+        except OperationError as exc:
+            return {"error": exc.code, "project": project}
+        if result.get("stale"):
+            result["error"] = "LEGACY_SELECTION_STALE" if expected_revision else "LEGACY_SELECTION_REQUIRED"
+            result["next"] = "gitgo_trial_list" if "triaged" in result else "gitgo_formal_list"
+        return result
+
+    @mcp.tool(description="列出 Trial 传入变更。确认目标后，将所选行的 revision 作为 expected_revision 原样传回。")
+    def gitgo_trial_list(project: str) -> list[dict]:
+        return legacy_list(ApplicationServices.compatible_trial_list, project)
+
+    @mcp.tool(description="接受、提升或忽略传入变更。使用 gitgo_trial_list 中已核对行的 index 和 revision。列表变化时重新核对。")
+    def gitgo_trial_triage(project: str, index: int, action: str, expected_revision: str = "") -> dict:
         if action not in ("accept", "promote", "discard"):
             return {"error": "INVALID_ACTION", "action": action, "valid": ["accept", "promote", "discard"]}
-        cfg, proj = get_project(project)
-        if proj is None:
-            return {"error": "PROJECT_NOT_FOUND", "project": project}
-        from backend.core.sync_session import SyncSession
-        session = SyncSession(proj, cfg)
-        session.step_check_trial()
-        ok = session.step_triage_incoming(index, action)
-        return {"triaged": ok, "action": action, "index": index}
+        return legacy_write(ApplicationServices.trial_triage, project, index, action,
+                            expected_revision=expected_revision)
 
     @mcp.tool(description="运行完整的一键同步工作流：scan → formalize → sync → push。适用于 CI/自动化场景。")
     def gitgo_run_workflow(project: str, message: str | None = None, template: str | None = None, skip_push: bool = False) -> dict:
@@ -97,7 +103,7 @@ def register(mcp):
     def gitgo_suggest_formalize(project: str) -> dict:
         return build_suggest_result(project, "formalize")
 
-    @mcp.tool(description="获取 trial triage 建议的 context。包含 incoming changes 列表、diff 统计、release 仓库上下文。Agent 分析后建议 accept/promote/discard，含 confidence 和 reason，人确认后通过 gitgo_trial_triage 逐项执行。")
+    @mcp.tool(description="获取试验变更、差异统计和发布仓库上下文。给出 accept/promote/discard 的理由与信心。用户确认后，调用 gitgo_trial_triage 时传回对应行的 revision 作为 expected_revision。列表变化时重新核对。")
     def gitgo_suggest_triage(project: str) -> dict:
         return build_suggest_result(project, "triage")
 
@@ -107,80 +113,35 @@ def register(mcp):
 
     # ── Formal Management Tools ──
 
-    @mcp.tool(description="列出项目的所有 formal commits（含索引、状态、来源）。")
+    @mcp.tool(description="列出正式记录及来源。确认目标后，将所选行的 revision 作为 expected_revision 原样传回。")
     def gitgo_formal_list(project: str) -> list[dict]:
-        cfg, proj = get_project(project)
-        if proj is None:
-            return [{"error": "PROJECT_NOT_FOUND", "project": project}]
-        from backend.core.sync_session import SyncSession
-        session = SyncSession(proj, cfg)
-        session.step_scan()
-        session.step_load_commits()
-        return [{"index": i, "prefix": fc.prefix, "number": fc.number,
-                 "message": fc.message, "synced": fc.synced, "pushed": fc.pushed,
-                 "is_incoming": fc.is_incoming, "sources_cleared": fc.sources_cleared,
-                 "source_indices": sorted(fc.source_indices), "created_at": fc.created_at}
-                for i, fc in enumerate(session.formal_commits)]
+        return legacy_list(ApplicationServices.formal_list, project)
 
-    @mcp.tool(description="删除指定索引的 formal commit。")
-    def gitgo_formal_delete(project: str, index: int) -> dict:
-        cfg, proj = get_project(project)
-        if proj is None:
-            return {"error": "PROJECT_NOT_FOUND", "project": project}
-        from backend.core.sync_session import SyncSession
-        session = SyncSession(proj, cfg)
-        session.step_scan()
-        session.step_load_commits()
-        ok = session.step_delete_formal(index)
-        return {"deleted": ok, "index": index}
+    @mcp.tool(description="删除 gitgo_formal_list 中已核对的记录。需传回该行的 revision。")
+    def gitgo_formal_delete(project: str, index: int, expected_revision: str = "") -> dict:
+        return legacy_write(ApplicationServices.formal_delete, project, index,
+                            expected_revision=expected_revision)
 
-    @mcp.tool(description="编辑 formal commit 的 message 文本。")
-    def gitgo_formal_edit_message(project: str, index: int, message: str) -> dict:
-        cfg, proj = get_project(project)
-        if proj is None:
-            return {"error": "PROJECT_NOT_FOUND", "project": project}
-        from backend.core.sync_session import SyncSession
-        session = SyncSession(proj, cfg)
-        session.step_scan()
-        session.step_load_commits()
-        ok = session.step_edit_formal_message(index, message)
-        return {"updated": ok, "index": index}
+    @mcp.tool(description="修改正式记录说明。需传回 gitgo_formal_list 所选行的 revision。")
+    def gitgo_formal_edit_message(project: str, index: int, message: str, expected_revision: str = "") -> dict:
+        return legacy_write(ApplicationServices.formal_edit_message, project, index, message,
+                            expected_revision=expected_revision)
 
-    @mcp.tool(description="重新编号 formal commit。更新 message 中的 [PREFIX-N] 标签。")
-    def gitgo_formal_edit_number(project: str, index: int, new_number: int) -> dict:
-        cfg, proj = get_project(project)
-        if proj is None:
-            return {"error": "PROJECT_NOT_FOUND", "project": project}
-        from backend.core.sync_session import SyncSession
-        session = SyncSession(proj, cfg)
-        session.step_scan()
-        session.step_load_commits()
-        ok = session.step_edit_formal_number(index, new_number)
-        return {"updated": ok, "index": index, "new_number": new_number}
+    @mcp.tool(description="重新编号并更新正式记录标签。需传回 gitgo_formal_list 所选行的 revision。")
+    def gitgo_formal_edit_number(project: str, index: int, new_number: int, expected_revision: str = "") -> dict:
+        result = legacy_write(ApplicationServices.formal_edit_number, project, index, new_number,
+                              expected_revision=expected_revision)
+        return {**result, "new_number": new_number}
 
-    @mcp.tool(description="Dissolve formal commit — 删除 formal commit 并恢复 workspace commit 可选状态。")
-    def gitgo_formal_dissolve(project: str, index: int) -> dict:
-        cfg, proj = get_project(project)
-        if proj is None:
-            return {"error": "PROJECT_NOT_FOUND", "project": project}
-        from backend.core.sync_session import SyncSession
-        session = SyncSession(proj, cfg)
-        session.step_scan()
-        session.step_load_commits()
-        ok = session.step_dissolve_formal(index)
-        return {"dissolved": ok, "index": index}
+    @mcp.tool(description="解除正式记录并恢复工作区提交的可选状态。需传回 gitgo_formal_list 所选行的 revision。")
+    def gitgo_formal_dissolve(project: str, index: int, expected_revision: str = "") -> dict:
+        return legacy_write(ApplicationServices.formal_dissolve, project, index,
+                            expected_revision=expected_revision)
 
-    @mcp.tool(description="清除 formal commit 的 workspace 来源引用（解除 source_indices 关联）。")
-    def gitgo_formal_clear_sources(project: str, index: int) -> dict:
-        cfg, proj = get_project(project)
-        if proj is None:
-            return {"error": "PROJECT_NOT_FOUND", "project": project}
-        from backend.core.sync_session import SyncSession
-        session = SyncSession(proj, cfg)
-        session.step_scan()
-        session.step_load_commits()
-        ok = session.step_clear_formal_sources(index)
-        return {"sources_cleared": ok, "index": index}
+    @mcp.tool(description="清除正式记录的来源引用。需传回 gitgo_formal_list 所选行的 revision。")
+    def gitgo_formal_clear_sources(project: str, index: int, expected_revision: str = "") -> dict:
+        return legacy_write(ApplicationServices.formal_clear_sources, project, index,
+                            expected_revision=expected_revision)
 
     # ── Gate Tool ──
 

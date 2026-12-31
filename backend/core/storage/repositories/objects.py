@@ -391,6 +391,7 @@ def read_tool_result(
     json_pointer: str = "",
     query: str = "",
     owner_process_id: str = "",
+    owner_tool_name: str = "",
 ) -> dict:
     """Read a bounded page from an addressable tool result.
 
@@ -400,6 +401,8 @@ def read_tool_result(
     self._ensure_open()
     if not str(locator).startswith("tool-result:sha256:"):
         raise ValueError("locator must be tool-result:sha256:<digest>")
+    if owner_tool_name and not owner_process_id:
+        raise ValueError("tool result provenance requires a process owner")
     with self._state_lock:
         row = self._state.execute(
             """SELECT content_ref, media_type, byte_length, char_length
@@ -408,9 +411,12 @@ def read_tool_result(
         ).fetchone()
     if owner_process_id:
         with self._state_lock:
-            owned = self._state.execute(
-                "SELECT 1 FROM tool_result_owners WHERE locator=? AND process_id=? LIMIT 1",
-                (str(locator), str(owner_process_id))).fetchone()
+            owner_sql = "SELECT 1 FROM tool_result_owners WHERE locator=? AND process_id=?"
+            owner_args = (str(locator), str(owner_process_id))
+            if owner_tool_name:
+                owner_sql += " AND tool_name=?"
+                owner_args += (owner_tool_name,)
+            owned = self._state.execute(owner_sql + " LIMIT 1", owner_args).fetchone()
         if owned is None:
             raise KeyError("tool result not owned by this process")
     if row is None:

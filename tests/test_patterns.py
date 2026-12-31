@@ -127,21 +127,23 @@ def test_type_clusters_basic():
     """基本类型分布：feat/fix/docs + 单源/多源。"""
     entries = [
         _make_entry("Test", "formalize", {
-            "commit": "[T-1] feat: add X",
+            "commit": "[T-1] feat(core): add X",
             "source_indices": [0],
         }),
         _make_entry("Test", "formalize", {
-            "commit": "[T-2] feat: add Y and Z",
+            "commit": "[T-2] feat(adapter): add Y and Z",
             "source_indices": [1, 2],
         }),
         _make_entry("Test", "formalize", {
-            "commit": "[T-3] fix: patch",
+            "commit": "[T-3]",
+            "commit_type": "fix",
+            "commit_scope": "core",
             "source_indices": [3],
         }),
     ]
     with patch.object(HistoryManager, "load", return_value=entries):
         result = detect_type_clusters("Test")
-    assert len(result) >= 2
+    assert {row["type"]: row["count"] for row in result} == {"feat": 2, "fix": 1}
     feat = [c for c in result if c["type"] == "feat"][0]
     assert feat["count"] == 2
     assert feat["avg_sources"] == 1.5  # (1 + 2) / 2

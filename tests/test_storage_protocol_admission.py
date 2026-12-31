@@ -249,3 +249,161 @@ def test_protocol_transition_process_exit_preserves_known_format(tmp_path_factor
             process.terminate()
             process.join(5)
         process.close()
+
+
+@pytest.mark.parametrize("incompatible", [False, True])
+def test_startup_writers_recheck_migrations_after_waiting_for_the_writer(tmp_path_factory, incompatible):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from backend.core.storage.migrations import Migration
+
+    path = tmp_path_factory / "cold.sqlite3"
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        StorageRuntime._apply_migrations(db, ())
+    # Two freshly started Hosts see the same empty history. Release both at
+    # their first attempt to take the SQLite write lock, before either DDL.
+    writers = Barrier(2)
+
+    def start(version):
+        migration = Migration(1, "first", f"""
+            CREATE TABLE IF NOT EXISTS recorded(value TEXT);
+            INSERT INTO recorded VALUES('tested;{version}');
+        """)
+        with closing(sqlite3.connect(path, isolation_level=None)) as db:
+            db.row_factory = sqlite3.Row
+            arrived = False
+
+            def observe(statement):
+                nonlocal arrived
+                if not arrived and statement.lstrip().upper().startswith("BEGIN IMMEDIATE"):
+                    arrived = True
+                    writers.wait(timeout=10)
+
+            db.set_trace_callback(observe)
+            try:
+                StorageRuntime._apply_migrations(db, (migration,))
+            except RuntimeError as error:
+                assert "Migration checksum mismatch at version 1" in str(error)
+                return None
+            finally:
+                assert arrived and not writers.broken and not db.in_transaction
+            return migration.checksum, f"tested;{version}"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(start, ("a", "b" if incompatible else "a")))
+    assert outcomes.count(None) == int(incompatible)
+    applied, = {item for item in outcomes if item}
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT version, checksum FROM schema_migrations").fetchall() == [(1, applied[0])]
+        assert db.execute("SELECT value FROM recorded").fetchall() == [(applied[1],)]
+
+
+def test_invalid_migration_rolls_back_ddl_and_keeps_committed_prefix():
+    from backend.core.storage.migrations import Migration
+
+    initial = Migration(1, "one", "CREATE TABLE recorded(value TEXT);")
+    broken = Migration(2, "two", """
+        CREATE TABLE collected(value TEXT);
+        CREATE TRIGGER record_change AFTER INSERT ON recorded BEGIN
+          INSERT INTO collected VALUES('first;item');
+          INSERT INTO collected VALUES(NEW.value);
+        END;
+        INSERT INTO recorded VALUES('second');
+        INSERT INTO missing VALUES(0);
+    """)
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.row_factory = sqlite3.Row
+        with pytest.raises(sqlite3.OperationalError, match="no such table: missing"):
+            StorageRuntime._apply_migrations(db, (initial, broken))
+        assert not db.in_transaction
+        assert db.execute("SELECT COUNT(*) FROM recorded").fetchone()[0] == 0
+        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='collected'").fetchone()
+        assert [r[0] for r in db.execute("SELECT version FROM schema_migrations")] == [1]
+
+
+def test_parallel_wal_setup_retries_a_busy_upgrade_only(tmp_path_factory):
+    from backend.core.storage.runtime import _enable_wal
+
+    path = tmp_path_factory / "wal.sqlite3"
+    with closing(sqlite3.connect(path, isolation_level=None)) as reader:
+        reader.execute("CREATE TABLE original(label TEXT)")
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM original").fetchall()
+
+        class ContendingWriter(sqlite3.Connection):
+            attempts = 0
+
+            def execute(self, sql, *args):
+                self.attempts += 1
+                try:
+                    return super().execute(sql, *args)
+                finally:
+                    if reader.in_transaction:
+                        reader.execute("ROLLBACK")
+
+        with closing(sqlite3.connect(path, isolation_level=None, timeout=0, factory=ContendingWriter)) as db:
+            _enable_wal(db)
+            assert db.attempts == 2 and not db.in_transaction
+            assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+
+
+def test_wal_setup_never_accepts_an_unsupported_mode_or_hides_io_failure():
+    from backend.core.storage.models import StorageBlocked
+    from backend.core.storage.runtime import _enable_wal
+
+    with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
+        with pytest.raises(StorageBlocked, match="STORAGE_WAL_UNAVAILABLE"):
+            _enable_wal(db)
+
+    class BrokenDisk:
+        attempts = 0
+
+        def execute(self, sql):
+            self.attempts += 1
+            raise sqlite3.OperationalError("disk I/O error")
+
+    disk = BrokenDisk()
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        _enable_wal(disk)
+    assert disk.attempts == 1
+
+
+@pytest.mark.parametrize("owned", [True, False])
+@pytest.mark.parametrize("loss", ["before_commit", "after_commit", "rollback"])
+def test_ambiguous_migration_stops_writer_and_preserves_committed_prefix(tmp_path_factory, owned, loss):
+    from backend.core.storage.migrations import Migration
+    from backend.core.storage.models import StorageCommitUnknown
+    from backend.core.storage.support import _StorageConnection
+
+    base = _StorageConnection if owned else sqlite3.Connection
+
+    class LoseReply(base):
+        def execute(self, sql, *args, **kwargs):
+            if loss == "before_commit" and sql == "COMMIT":
+                raise sqlite3.OperationalError("missing commit reply")
+            if loss == "rollback" and sql == "ROLLBACK":
+                raise sqlite3.OperationalError("missing rollback reply")
+            result = super().execute(sql, *args, **kwargs)
+            if loss == "after_commit" and sql == "COMMIT":
+                result.close()
+                raise sqlite3.OperationalError("missing commit reply")
+            return result
+
+    path = tmp_path_factory / "interrupted.sqlite3"
+    sql = ("CREATE TABLE first(id INTEGER);" if loss != "rollback" else "INSERT INTO missing VALUES(1);")
+    first = Migration(1, "first", sql)
+    second = Migration(2, "second", "CREATE TABLE later(id INTEGER);")
+    with closing(sqlite3.connect(path, factory=LoseReply, isolation_level=None)) as db:
+        db.row_factory = sqlite3.Row
+        with pytest.raises(StorageCommitUnknown) as failure:
+            StorageRuntime._apply_migrations(db, (first, second))
+        assert failure.value.rollback_failed == (loss == "rollback")
+        assert failure.value.stage == ("rollback" if loss == "rollback" else "commit")
+        assert isinstance(failure.value.__cause__, sqlite3.OperationalError)
+        assert ("no such table" if loss == "rollback" else "missing commit reply") in str(failure.value.__cause__)
+        with pytest.raises(StorageCommitUnknown if owned else sqlite3.ProgrammingError):
+            db.execute("SELECT 1")
+    with closing(sqlite3.connect(path)) as observer:
+        assert observer.execute("SELECT version FROM schema_migrations").fetchall() == (
+            [(1,)] if loss == "after_commit" else [])
+        assert not observer.execute("SELECT name FROM sqlite_schema WHERE name='later'").fetchone()

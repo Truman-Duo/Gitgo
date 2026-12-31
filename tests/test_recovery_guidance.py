@@ -255,7 +255,7 @@ def test_rejected_supervised_failure_retains_concrete_reasons_in_tail(tmp_path_f
     assert not evaluation.allowed and evaluation.reasons
     assert len(evaluation.gates) == len(evaluation.reasons)
     assert all(g["code"] == "FAILURE_EVIDENCE_INSUFFICIENT" for g in evaluation.gates)
-    runtime = ToolOutcomeRuntime(p, p.session, None, lambda event: None, None, None)
+    runtime = ToolOutcomeRuntime(p, p.session, None, lambda event: None, None)
     boundary = runtime._supervised_failure(SimpleNamespace(data={"result": ""}), 0, {})
     assert boundary.retry
     tail = p.session.messages[-1]

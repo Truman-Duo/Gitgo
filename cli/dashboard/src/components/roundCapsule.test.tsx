@@ -23,14 +23,15 @@ function mount(element:React.ReactNode){
   const root=renderSync(draw(element),{stdin,stdout,stderr,patchConsole:false,exitOnCtrlC:false});
   const tree=()=>(instances.get(stdout) as any).rootNode;
   return {root,tree,text:()=>text(tree()),rerender:(value:React.ReactNode)=>root.rerender(draw(value)),
-    click:(label:string)=>{const node=nodes(tree()).reverse().find(n=>n._eventHandlers?.onClick && text(n).includes(label));expect(node).toBeDefined();node._eventHandlers.onClick({});},
+    click:(label:string)=>{const node=nodes(tree()).reverse().find(n=>n._eventHandlers?.onClick && text(n).includes(label));expect(node).toBeDefined();node._eventHandlers.onClick({targetIsText:true});},
     close:()=>{root.unmount();root.cleanup();stdin.destroy();stdout.destroy();stderr.destroy();}};
 }
 async function until(condition:()=>boolean){for(let i=0;i<180;i++){if(condition())return;await delay();}expect(condition()).toBe(true);}
 const patch="--- a/config.py\n+++ b/config.py\n@@ -1,1 +1,1 @@\n-old = 1\n+UNIQUE_PATCH_VALUE = 2\n";
 const tools:ToolCallCard[]=[
   {tool_name:"read_file",tool_call_id:"read",process_id:"A",target:"config.py",allowed:true,state:"completed",status_label:"OK",duration_ms:1,timestamp:"",result_text:"READ BODY"},
-  {tool_name:"edit_file",tool_call_id:"edit",process_id:"A",target:"config.py",allowed:true,state:"completed",status_label:"OK",duration_ms:1,timestamp:"",result_text:"Saved.\n"+patch,diff:patch},
+  {tool_name:"edit_file",tool_call_id:"edit",process_id:"A",target:"config.py",allowed:true,state:"completed",status_label:"OK",duration_ms:1,timestamp:"",
+    result_text:"[工具 edit_file 结果]\n"+JSON.stringify({diff:patch,before_sha256:"internal digest",lesson_feedback:{}}),diff:patch},
   {tool_name:"failed_tool",tool_call_id:"failed",process_id:"A",target:"",allowed:false,state:"error",status_label:"ERROR",duration_ms:1,timestamp:"",result_text:"Error: ERROR DETAIL ONCE",blocked_reason:"ERROR DETAIL ONCE"},
 ];
 const user:ChatMessage={role:"user",content:"Inspect the folder",timestamp:"now",turn_id:"turn",message_id:"user:turn"};
@@ -58,21 +59,25 @@ test("a terminal turn is user, one folded process, and one answer; polling and v
   }finally{io.close();}
 });
 
-test("successful names are gray without success text; only failed names turn red and every tool body really folds",async()=>{
+test("both reading states show one diff, and the tool receipt stays out of the conversation",async()=>{
   const io=mount(conversation([user,progress,answer]));
   try{
     await delay();io.click("Completed");await until(()=>io.text().includes("failed_tool"));
-    expect(io.text()).not.toContain("READ BODY");expect(io.text()).not.toContain("ERROR DETAIL ONCE");expect(io.text()).not.toContain("UNIQUE_PATCH_VALUE");
+    expect(io.text()).toContain("READ BODY");expect(io.text()).toContain("ERROR DETAIL ONCE");
+    expect(io.text().match(/UNIQUE_PATCH_VALUE/g)).toHaveLength(1);
+    expect(io.text()).not.toMatch(/before_sha256|lesson_feedback|\[工具 edit_file 结果\]/);
     for(const [name,color] of [["read_file",colors.chat.reasoningFg],["edit_file",colors.chat.reasoningFg],["failed_tool",colors.danger]]){
       const node=nodes(io.tree()).find(n=>n.textStyles?.color===color && text(n)===name);expect(node).toBeDefined();
     }
     expect(nodes(io.tree()).some(n=>n.style?.backgroundColor===colors.dangerBg)).toBe(false);
     expect(io.text()).not.toMatch(/\bOK\b|成功|Success/);
-    io.click("edit_file");await until(()=>io.text().includes("UNIQUE_PATCH_VALUE"));
+    io.click("UNIQUE_PATCH_VALUE");await delay(50);
     expect(io.text().match(/UNIQUE_PATCH_VALUE/g)).toHaveLength(1);
-    io.click("edit_file");await until(()=>!io.text().includes("UNIQUE_PATCH_VALUE"));
-    io.click("failed_tool");await until(()=>io.text().includes("ERROR DETAIL ONCE"));expect(io.text().match(/ERROR DETAIL ONCE/g)).toHaveLength(1);
-    io.click("failed_tool");await until(()=>!io.text().includes("ERROR DETAIL ONCE"));
+    expect(io.text()).not.toMatch(/before_sha256|lesson_feedback/);
+    io.click("UNIQUE_PATCH_VALUE");await delay(50);
+    expect(io.text().match(/UNIQUE_PATCH_VALUE/g)).toHaveLength(1);
+    io.click("Error: ERROR DETAIL ONCE");await delay(50);expect(io.text().match(/ERROR DETAIL ONCE/g)).toHaveLength(1);
+    io.click("Error: ERROR DETAIL ONCE");await delay(50);expect(io.text().match(/ERROR DETAIL ONCE/g)).toHaveLength(1);
   }finally{io.close();}
 });
 
@@ -91,32 +96,80 @@ test("the live container settles into a folded completed or failed record withou
   }finally{io.close();}
 });
 
-test("an expanded saved tool loads its original arguments and full result once in the same body",async()=>{
+test("the saved preview and full reader share the same original and cached reads",async()=>{
   const snapshot={schema:1 as const,trace_id:"t",process_id:"A",first_seq:1,last_seq:1,event_count:1};
   const ref={schema:1 as const,snapshot,first_seq:1,last_seq:1,event:"tool_result",process_id:"A",event_count:1,text_chars:0};
   const calls:any[]=[];
-  const client:any={callTool:async(_name:string,args:any)=>{calls.push(args);return args.action==="detail"
-    ? {detail:{arguments:{path:"original.py"},formatted_result:"x".repeat(3000)+" EXACT FULL TAIL",data:{}}}
-    : {snapshot,events:[{seq:1,time:"now",event:"tool_result",process_id:"A",tool_name:"read_file",tool_call_id:"read",result_preview:"PREVIEW",detail_ref:"trace-object:source"}],next_seq:1,has_more:false};}};
+  const content="x".repeat(3000)+" EXACT FULL TAIL";
+  const client:any={callTool:async(_name:string,args:any)=>{
+    calls.push(args);
+    if(args.view==="record_sources")return {detail:{representation:"trace_record_sources",dashboard:true,
+      argument_preview:{version:1,path:"original.py"},sources:[{kind:"content",source_index:0,total_chars:content.length}]}};
+    if(args.view==="record_source")return {detail:{representation:"trace_record_source_page",source_index:0,offset:0,
+      next_offset:content.length,total_chars:content.length,text:content,has_more:false}};
+    return {snapshot,events:[{seq:1,time:"now",event:"tool_result",process_id:"A",tool_name:"read_file",tool_call_id:"read",result_preview:"PREVIEW",detail_ref:"trace-object:source"}],next_seq:1,has_more:false};
+  }};
   const read=traceBodyReader(client,"fixture","t");
   const io=mount(<ToolCallDisplay tool={{...tools[0]!,trace_refs:[ref]}} readBody={read}/>);
   try{
-    await delay();expect(calls).toHaveLength(0);io.click("read_file");await until(()=>io.text().includes("EXACT FULL TAIL"));
+    await until(()=>io.text().includes("EXACT FULL TAIL"));
     expect(io.text()).toContain("original.py");expect(io.text()).not.toContain("PREVIEW");
-    expect(calls.map(call=>call.action)).toEqual(["block","detail"]);
-    io.click("read_file");await until(()=>!io.text().includes("EXACT FULL TAIL"));
-    io.click("read_file");await until(()=>io.text().includes("EXACT FULL TAIL"));expect(calls).toHaveLength(2);
+    expect(calls.map(call=>call.view||call.action)).toEqual(["block","record_sources","record_source"]);
+    expect(calls.slice(1).every(call=>call.presentation==="tool")).toBe(true);
+    io.click("EXACT FULL TAIL");await until(()=>io.text().includes("EXACT FULL TAIL"));
+    io.click("EXACT FULL TAIL");await until(()=>io.text().includes("EXACT FULL TAIL"));
+    expect(calls).toHaveLength(3);
+  }finally{io.close();}
+});
+
+test("a saved error replaces only its own duplicate reason, including after a different result is opened",async()=>{
+  const message="Auto search needs either provider-hosted search or a configured SearXNG endpoint.";
+  const calls:string[]=[];
+  const read=traceBodyReader({callTool:async(_name:string,args:any)=>{
+    calls.push(args.view);
+    if(args.view==="record_sources")return {detail:{representation:"trace_record_sources",dashboard:true,
+      sources:[{kind:"error",source_index:0,total_chars:message.length}]}};
+    return {detail:{representation:"trace_record_source_page",source_index:0,offset:0,
+      next_offset:message.length,total_chars:message.length,text:message,has_more:false}};
+  }} as any,"fixture","t");
+  const card=(ref:string,blocked_reason:string)=><ToolCallDisplay readBody={read} width={105}
+    tool={{...tools[2]!,tool_name:"configure_capability",tool_call_id:"change",detail_ref:ref,
+      state:"error",allowed:false,blocked_reason,result_text:undefined}}/>;
+  const io=mount(card("trace-object:first",message));
+  try{
+    await until(()=>io.text().includes("Error · Auto search"));
+    await delay(50);
+    expect(io.text().split(message)).toHaveLength(2);
+    io.rerender(card("trace-object:second","The policy is no longer current."));
+    await until(()=>io.text().includes("The policy is no longer current.") && io.text().includes("Error · Auto search"));
+    expect(io.text().split(message)).toHaveLength(2);
+    expect(calls).toEqual(["record_sources","record_source","record_sources","record_source"]);
+  }finally{io.close();}
+});
+
+test("delegation shows the assignment and actual child status; protocol-only operations have no result panel",async()=>{
+  const base={...tools[0]!,result_text:'[工具 delegate_task 结果]\n{"process_id":"opaque-child-id"}'};
+  const io=mount(<><ToolCallDisplay tool={{...base,tool_name:"delegate_task",display_preview:[
+    {kind:"agent_prepared",text:"Reviewer"},{kind:"assignment",text:"Verify both booking entry points"},
+    {kind:"scope",text:"booking.ts"}]}}/><ToolCallDisplay tool={{...base,tool_name:"internal_bookkeeping",display_preview:[]}}/></>);
+  try{
+    await until(()=>io.text().includes("Task · Verify both booking entry points"));
+    expect(io.text()).toContain("Prepared · Reviewer");
+    expect(io.text()).toContain("Files · booking.ts");
+    expect(io.text()).toContain("internal_bookkeeping");
+    expect(io.text()).not.toMatch(/opaque-child-id|process_id|\[工具|Completed/);
+    expect(io.text().match(/└/g)).toHaveLength(1);
   }finally{io.close();}
 });
 
 test("a parallel success group remains expandable down to each actual call",async()=>{
   const group=tools.slice(0,2).map((tool,index)=>({...tool,tool_name:"web_fetch",tool_call_id:`web:${index}`,target:`source-${index}`,
-    argument_preview:{url:`source-${index}`},result_text:`PAGE BODY ${index}`,diff:undefined,timestamp:new Date(1700000000000+index*10).toISOString(),duration_ms:100}));
+    argument_preview:{version:1,origin:`source-${index}.test`},result_text:`PAGE BODY ${index}`,diff:undefined,timestamp:new Date(1700000000000+index*10).toISOString(),duration_ms:100}));
   const io=mount(<TurnTimeline activity={group.map((_,toolIndex)=>({kind:"tool",toolIndex}))} tools={group} notices={[]} verbose={false} width={100}/>);
   try{
     await delay();expect(io.text()).toContain("Read 2 web pages");expect(io.text()).not.toContain("source-0");
-    io.click("Read 2 web pages");await until(()=>io.text().includes("source-0"));expect(io.text()).not.toContain("PAGE BODY 0");
-    io.click("source-0");await until(()=>io.text().includes("PAGE BODY 0"));
+    io.click("Read 2 web pages");await until(()=>io.text().includes("source-0"));
+    expect(io.text()).toContain("PAGE BODY 0");expect(io.text()).toContain("PAGE BODY 1");
     io.click("Read 2 web pages");await until(()=>!io.text().includes("PAGE BODY 0"));
   }finally{io.close();}
 });
@@ -155,8 +208,7 @@ test("BTW uses the same terminal capsule instead of leaving verbose thinking and
     expect(io.text()).toContain("Completed");
     for(const hidden of ["BTW PRIVATE","BTW PUBLIC STAGE","read_file","BTW TOOL BODY"])expect(io.text()).not.toContain(hidden);
     io.click("Completed");await until(()=>io.text().includes("read_file"));
-    expect(io.text()).not.toContain("BTW TOOL BODY");
-    io.click("read_file");await until(()=>io.text().includes("BTW TOOL BODY"));
+    expect(io.text()).toContain("BTW TOOL BODY");
     expect(io.text().match(/BTW FINAL/g)).toHaveLength(1);expect(io.text().match(/BTW PUBLIC STAGE/g)).toHaveLength(1);
     io.click("Completed");await until(()=>!io.text().includes("BTW TOOL BODY"));expect(calls).toEqual(["runtime.btw"]);
   }finally{io.close();}

@@ -92,6 +92,7 @@ class ProcessToolRunner:
         """
         effective_timeout = timeout if timeout is not None else self._timeout
         input_data = {"tool_name": tool_name, "args": args}
+        debug = None
         start = time.monotonic()
 
         # A cancellation already observed by the Host must not launch any
@@ -140,7 +141,15 @@ class ProcessToolRunner:
                     raise SandboxDenied('SANDBOX_POLICY_INVALID', 'Read scope requires a live canonical admission')
                 if sys.platform == 'linux' and input_data.get('_approved_read'):
                     input_data['_approved_read'] = {**input_data['_approved_read'], 'version': 2, 'private_mount': True}
+            if tool_name == "workbench_debug_python":
+                from backend.core.workbench.debug_runtime import active_run
+                debug = active_run(native_invocation)
             child_env = sandbox_environment(child_env)
+            if debug is not None and sys.platform == "linux":
+                # Several debugpy threads can each reserve a 64 MiB glibc
+                # arena before the first stop. Keep the existing address,
+                # resident memory and process limits for this launch.
+                child_env["MALLOC_ARENA_MAX"] = "2"
             input_data["_native_sandbox_workspace"] = str(policy.workspace)
             # Read views have a private writable execution home and a distinct
             # logical, read-only project. The admitted arguments remain sealed.
@@ -171,8 +180,11 @@ class ProcessToolRunner:
                     return run_broker(native_invocation, input_data, observation,
                                       cancellation_event, effective_timeout)
             try:
+                command = tool_runner_command()
+                if debug is not None:
+                    command = [*command, "--workbench-debug-stdio", str(policy.workspace)]
                 proc = sandbox_popen(
-                    tool_runner_command(), policy,
+                    command, policy,
                     **({"invocation_id": observation["native_record"].record["invocation_id"]}
                        if sys.platform == "darwin" else {}),
                     # The daemon may start outside the package root.
@@ -200,6 +212,15 @@ class ProcessToolRunner:
                 proc._gitgo_job_handle = attach_kill_job(proc)
             from backend.core.sandbox_io import BoundedCommunication
             communication = BoundedCommunication(proc)
+            if debug is not None:
+                drain = communication.drain_stderr()
+                try:
+                    data = debug.drive(proc, native_invocation, self._kill_tree)
+                finally:
+                    drain.join(timeout=.25)
+                return SubprocessResult(success=True, data=data, exit_code=proc.returncode,
+                                        stderr=communication.stderr_snapshot(), stderr_partial=drain.is_alive(),
+                                        duration_ms=(time.monotonic() - start) * 1000)
 
             try:
                 payload = dump_protocol_json(input_data)
@@ -313,7 +334,9 @@ class ProcessToolRunner:
             duration_ms = (time.monotonic() - start) * 1000
             return SubprocessResult(
                 success=False,
-                error=f"subprocess spawn failed: {exc}",
+                error=(f"Debug adapter stopped: {exc}" if debug is not None
+                       else f"subprocess spawn failed: {exc}"),
+                timed_out=debug is not None and isinstance(exc, TimeoutError),
                 stderr=communication.stderr_snapshot() if "communication" in locals() else "",
                 stderr_partial=True,
                 effect_state=getattr(exc, "effect_state", "ambiguous" if observation.get("started") else ""),

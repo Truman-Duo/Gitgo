@@ -69,6 +69,10 @@ def test_investigation_uses_real_child_loop_and_returns_only_summary(tmp_path_fa
     child = manager.get(result["process_id"])
     assert result["status"] == "completed", json.dumps(child.result, ensure_ascii=False, default=str)
     assert result["summary"] == "Independent conclusion"
+    from backend.core.loop.tool_display import tool_display_sections
+    assert tool_display_sections(tool.name, arguments, run.data) == [
+        ("assignment", request["task"]), ("agent_completed", ""), ("result", "Independent conclusion"),
+    ]
     assert child.session is not parent.session
     assert child.parent_id == parent.process_id
     assert child.task_budget is parent.task_budget

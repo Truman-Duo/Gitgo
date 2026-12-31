@@ -50,10 +50,12 @@ _SEED_KEYS = {'runtime.tool_contracts', 'runtime.tool_groups', 'runtime.tool_tra
 
 class ContextSections(str):
     """Legacy text plus explicit section data; never parse arbitrary prose."""
-    def __new__(cls, text, sections, *, scope):
+    def __new__(cls, text, sections, *, scope, transient=(), experience_copies=None):
         value = super().__new__(cls, text)
         value.sections = deepcopy(sections)
         value.scope = str(scope)
+        value.transient = tuple(deepcopy(transient))
+        value.experience_copies = experience_copies
         return value
 
 
@@ -299,6 +301,7 @@ def project(session, history, context, *, route):
         result.append({'role':'user', 'message_type':'host_dynamic_envelope', 'host_authority':True,
             'context_purpose':'snapshot_identity',
             'content':'[HOST CURRENT CONTEXT]\n' + _encode(marker)})
+        result.extend(deepcopy(context.transient))
         return result
 
 

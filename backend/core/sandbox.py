@@ -217,6 +217,12 @@ def sandbox_popen(argv: list[str], policy: SandboxPolicy, *, launch_deadline=Non
             raise
     raise SandboxDenied("SANDBOX_UNAVAILABLE", "No native sandbox backend is available on this platform.")
 
+def _module_cache_path(local: Path) -> Path:
+    # Private per-launch file. The Host preflight and the child must measure
+    # and export the same path, including the Windows-specific short leaf.
+    return local / ("PSCache.bin" if os.name == "nt" else "ModuleAnalysisCache")
+
+
 def prepare_child_environment(workspace: str) -> None:
     """Put shell/profile/cache/temp writes inside the already isolated workspace.
 
@@ -233,7 +239,7 @@ def prepare_child_environment(workspace: str) -> None:
     for folder in set(folders.values()):
         folder.mkdir(parents=True, exist_ok=True)
     os.environ.update({key: str(value) for key, value in folders.items()})
-    os.environ["PSModuleAnalysisCachePath"] = str(home / "Local" / "ModuleAnalysisCache")
+    os.environ["PSModuleAnalysisCachePath"] = str(_module_cache_path(folders["LOCALAPPDATA"]))
     from .windows_python_temp import install_private_mkdir
     install_private_mkdir()
 
@@ -249,7 +255,10 @@ def child_environment_paths(root: Path) -> dict[str, Path]:
     folders = {"USERPROFILE": home, "HOME": home, "APPDATA": home / "Roaming",
                "LOCALAPPDATA": home / "Local", "TEMP": home / "Temp",
                "TMP": home / "Temp", "TMPDIR": home / "Temp"}
-    if os.name == "nt" and max(len(str(path)) for path in [*folders.values(), home / "Local" / "ModuleAnalysisCache"]) >= 260:
-        raise SandboxDenied("SANDBOX_POLICY_INVALID",
-            "Private sandbox user/temp paths exceed the supported Windows startup limit; use a shorter runtime-state location.")
+    if os.name == "nt":
+        # MAX_PATH includes the trailing NUL and counts UTF-16 code units.
+        paths = (*folders.values(), _module_cache_path(folders["LOCALAPPDATA"]))
+        if any(len(str(path).encode("utf-16-le", "surrogatepass")) // 2 >= 260 for path in paths):
+            raise SandboxDenied("SANDBOX_POLICY_INVALID",
+                "Private sandbox user/temp paths exceed the supported Windows startup limit; use a shorter runtime-state location.")
     return folders

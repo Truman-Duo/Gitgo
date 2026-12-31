@@ -79,6 +79,36 @@ def test_permission_resume_preserves_compiled_task_contract(tmp_path_factory):
     ) is None
 
 
+def test_decision_recovery_and_new_turn_have_distinct_timer_scopes(tmp_path_factory):
+    from datetime import datetime, timedelta, timezone
+    from backend.core.daemon.dispatch import _update_turn_preferences
+    from backend.core.loop.runtime_outcomes import _turn_timing, _error_result
+
+    _, process = _supervisor(tmp_path_factory)
+    now = datetime.now(timezone.utc)
+    first = (now - timedelta(seconds=150)).isoformat()
+    _update_turn_preferences(process, {"request_started_at_utc": first}, continuing=False)
+    for offset in (90, 60, 15):
+        _update_turn_preferences(process, {"request_started_at_utc": (now - timedelta(seconds=offset)).isoformat(),
+                                          "auto_compact": False}, continuing=True)
+        elapsed, timing = _turn_timing(process, 1000)
+        assert 150000 <= elapsed < 160000
+        assert timing["request_started_at"] == first
+        assert timing["agent_elapsed_ms"] == 1000
+        assert process.runtime_preferences["auto_compact"] is False
+    error = _error_result(process, "TOOL_TIMEOUT", "failed")
+    assert error["duration_ms"] >= 150000
+    assert error["metadata"]["timing"]["request_started_at"] == first
+
+    _update_turn_preferences(process, {}, continuing=False)
+    assert _turn_timing(process, 22)[0] == 22
+    future = (now + timedelta(minutes=5)).isoformat()
+    _update_turn_preferences(process, {"request_started_at_utc": future}, continuing=True)
+    assert _turn_timing(process, 33)[0] == 33
+    _update_turn_preferences(process, {"request_started_at_utc": now.isoformat()}, continuing=False)
+    assert _turn_timing(process)[1]["request_started_at"] == now.isoformat()
+
+
 def test_calculator_is_deterministic_and_rejects_code_execution():
     assert safe_calculate("(12 + 3) * 4 == 60") is True
     assert safe_calculate("2 ** 10") == 1024
@@ -794,3 +824,187 @@ def test_action_receipt_scope_does_not_waive_required_tests_for_answers(tmp_path
     assert facts["completion"]["effectful_receipts_required"] is False
     assert facts["completion"]["test_failures"]
     assert facts["outstanding_gates"]["ready"] is False
+
+
+def test_cancelling_a_parked_decision_keeps_spent_usage_without_reusing_wait_state(tmp_path_factory):
+    from backend.core.loop.manager import SessionStore
+    from backend.core.storage import get_storage
+
+    manager, process = _supervisor(tmp_path_factory)
+    storage = get_storage(tmp_path_factory)
+    manager.session_store = SessionStore(str(tmp_path_factory), storage=storage)
+    process.task_budget.begin_provider_call(process.process_id)
+    process.task_budget.record_provider_usage({"input_tokens": 1000, "output_tokens": 23, "cache_read_tokens": 847})
+    process.tool_receipts = [{"tool_name": "request_user_decision", "task_id": process.active_task_id}]
+    create_user_decision(process, _decision_args("Continue?"))
+    process.status = ProcessStatus.AWAITING_USER
+    process.lifecycle_finalized = True
+    process.result = {
+        "task_id": process.active_task_id, "status": "awaiting_user", "response": "Continue?",
+        "duration_ms": 812, "tool_calls_executed": 1,
+        "metadata": {"task_tree_budget": process.task_budget.snapshot(), "pending_decision": process.pending_decision},
+    }
+    manager.session_store.save_process_checkpoint(process)
+    before = storage.read_task_usage()["tasks"][0]
+    assert before["provider_calls"] == 1 and before["tool_calls"] == 1
+
+    result = manager.kill(process.process_id, reason="user_interrupted")
+    assert result["cancelled_parked"] == [process.process_id]
+    after = storage.read_task_usage()["tasks"][0]
+    assert after["status"] == "cancelled"
+    for key in ("provider_calls", "input_tokens", "output_tokens", "cache_read_tokens", "tool_calls"):
+        assert after[key] == before[key]
+    assert "duration_ms" not in after
+    assert "response" not in process.result
+    assert "pending_decision" not in process.result.get("metadata", {})
+
+
+
+
+@pytest.mark.parametrize("change", ["expired", "other_task", "different_batch"])
+def test_unavailable_permission_never_resumes_or_records_success(tmp_path_factory, change):
+    import queue
+    from copy import deepcopy
+    from backend.core.daemon.dispatch import _cmd_task
+    from backend.core.loop.agent_tool import AgentTool, ApprovalMode
+    from backend.core.loop.execution_contract import HOST_COMPUTE
+    from backend.core.loop.permission_broker import automatic_permission_request
+
+    manager, process = _supervisor(tmp_path_factory)
+    tool = AgentTool("fixture_approval", "fixture", {}, lambda _: pytest.fail("unexpected effect"),
+                     execution_contract=HOST_COMPUTE, approval=ApprovalMode.ASK)
+    automatic_permission_request(process, tool, {}, str(tmp_path_factory))
+    pending = process.pending_decision
+    process.status = ProcessStatus.AWAITING_USER
+    process.pending_tool_batch = {
+        "decision_id": pending["decision_id"], "execution_id": "pending-test", "permission_call_index": 0,
+        "tool_calls": [{"name": tool.name, "args": {}}],
+    }
+    if change == "expired":
+        pending["permission_request"]["expires_at"] = "2000-01-01T00:00:00+00:00"
+    elif change == "other_task":
+        process.active_task_id = "new-task"
+    else:
+        process.pending_tool_batch["decision_id"] = "another-decision"
+    before = deepcopy((pending, process.pending_tool_batch, process.session.host_ledger))
+    events = []
+    _cmd_task({"action": "decision", "process_id": process.process_id,
+               "decision_id": pending["decision_id"], "instruction": "Choose option 1: Allow once"},
+              SimpleNamespace(workspace_path=tmp_path_factory), SimpleNamespace(name="project"),
+              {"apm": manager, "evq": queue.Queue()}, events.append)
+    expected = "PERMISSION_APPROVAL_UNAVAILABLE" if change == "expired" else "PERMISSION_DECISION_MISMATCH"
+    assert events[-1]["error"] == expected
+    if change == "expired":
+        from backend.core.daemon.dispatch import _process_status_payload
+        from backend.core.loop.permission_broker import pending_for_display
+        assert events[-1]["message"].startswith("This approval is no longer valid")
+        cold = pending_for_display(pending)
+        assert cold["display_context"]["approval_unavailable"] == "expired"
+        assert _process_status_payload(process)["pending_decision"] == cold
+    assert (process.pending_decision, process.pending_tool_batch, process.session.host_ledger) == before
+    assert process.status == ProcessStatus.AWAITING_USER
+    assert not process.approval_grants and not manager._threads
+
+
+@pytest.mark.parametrize("kind", ["permission", "manual_execution", "execution_policy"])
+@pytest.mark.parametrize("reply", ["Choose option 1: {label}; conditions: wait until I confirm",
+                                   "Choose option 1: {other}", "Choose option 1: ", "still deciding"])
+def test_control_decisions_reject_qualified_or_contradictory_answers(tmp_path_factory, kind, reply):
+    from copy import deepcopy
+    import queue
+    from backend.core.daemon.dispatch import _cmd_task
+    from backend.core.loop.agent_tool import AgentTool, ApprovalMode
+    from backend.core.loop.execution_contract import HOST_COMPUTE
+    from backend.core.loop.permission_broker import automatic_permission_request
+
+    manager, process = _supervisor(tmp_path_factory)
+    tool = AgentTool("fixture_approval", "fixture", {}, lambda _: pytest.fail("unexpected effect"),
+                     execution_contract=HOST_COMPUTE, approval=ApprovalMode.ASK)
+    automatic_permission_request(process, tool, {}, str(tmp_path_factory))
+    pending = process.pending_decision
+    assert not pending["allow_free_form"]
+    process.status = ProcessStatus.AWAITING_USER
+    if kind != "permission":
+        pending["kind"] = kind
+        pending["options"] = [{"label": "Run once", "action": "run_once"}, {"label": "Skip", "action": "skip"}]
+        if kind == "execution_policy":
+            pending["options"] = [{"label": "Apply", "action": "apply"}, {"label": "Cancel", "action": "cancel"}]
+    message = reply.format(label=pending["options"][0]["label"], other=pending["options"][-1]["label"])
+    before = deepcopy((pending, process.runtime_preferences, process.session.host_ledger))
+    events = []
+    _cmd_task({"action":"decision", "process_id":process.process_id,
+               "decision_id":pending["decision_id"], "instruction":message},
+              SimpleNamespace(workspace_path=tmp_path_factory), SimpleNamespace(name="project"),
+              {"apm":manager, "evq":queue.Queue()}, events.append)
+    assert events[-1]["error"] == ("PERMISSION_DECISION_SELECTION_REQUIRED" if kind == "permission"
+                                   else "DECISION_SELECTION_INVALID")
+    assert (process.pending_decision, process.runtime_preferences, process.session.host_ledger) == before
+    assert process.status == ProcessStatus.AWAITING_USER
+    assert not process.approval_grants and not manager._threads
+
+
+@pytest.mark.parametrize("action,label,expected", [
+    ("apply", "Apply rules", "Rules applied."),
+    ("cancel", "Keep current rules", "Kept the previous rules."),
+])
+def test_execution_rule_reply_never_requests_a_demonstration(action, label, expected):
+    from backend.core.daemon.dispatch import _decision_instruction
+
+    card = {"kind": "execution_policy", "decision_id": "policy-1"}
+    text = _decision_instruction(card, label, {"action": action}, resume_original_calls=False)
+    assert text.startswith(f"[USER DECISION policy-1]\n{label}\n{expected}")
+    assert "grants no resource access" in text and "Make no tool calls" in text
+    assert "work explicitly requested" in text and "Continue the same task" not in text
+    assert "不要复制规则的 action" in text
+
+
+def test_rule_reminder_does_not_replace_an_answer_or_resume_a_tool_twice():
+    from backend.core.daemon.dispatch import _decision_instruction
+
+    decision = {"kind": "clarification", "decision_id": "choice-2"}
+    assert _decision_instruction(decision, "A", None, resume_original_calls=False) == (
+        "[USER DECISION choice-2]\nA\nContinue the same task under this decision.")
+    permission = {"kind": "permission", "decision_id": "permit-3"}
+    assert _decision_instruction(permission, "Allow", {"action": "allow_once"},
+                                 resume_original_calls=True) == ""
+
+
+def test_failed_decision_does_not_restore_an_independently_spent_grant(tmp_path_factory):
+    import queue
+    from backend.core.daemon.dispatch import _cmd_task
+    from backend.core.loop.agent_tool import ApprovalMode
+    from backend.core.loop.execution_contract import HOST_COMPUTE
+    from backend.core.loop.permission_broker import automatic_permission_request, grant_from_decision, matching_grant
+
+    manager, process = _supervisor(tmp_path_factory)
+    tool = AgentTool("fixture_approval", "fixture", {}, lambda _: pytest.fail("unexpected effect"),
+                     execution_contract=HOST_COMPUTE, approval=ApprovalMode.ASK)
+    automatic_permission_request(process, tool, {"label": "earlier"}, str(tmp_path_factory))
+    earlier = grant_from_decision(process, process.pending_decision, "allow_once")
+    assert earlier and earlier["remaining_uses"] == 1
+    process.pending_decision = None
+    automatic_permission_request(process, tool, {"label": "later"}, str(tmp_path_factory))
+    pending = process.pending_decision
+    process.status = ProcessStatus.AWAITING_USER
+
+    def match(label, consume=False):
+        return matching_grant(process, tool.name, {"label": label}, per_invocation=True,
+                              consume=consume, tool=tool)
+
+    class Store:
+        def save_process_checkpoint(self, current):
+            assert len(current.approval_grants) == 2
+            assert match("earlier", consume=True) is earlier
+            raise OSError("storage full")
+
+    events = []
+    _cmd_task({"action": "decision", "process_id": process.process_id,
+               "decision_id": pending["decision_id"], "instruction": "Choose option 1"},
+              SimpleNamespace(workspace_path=tmp_path_factory), SimpleNamespace(name="project"),
+              {"apm": manager, "session_store": Store(), "evq": queue.Queue()}, events.append)
+    assert events[-1]["error"] == "DECISION_CHECKPOINT_FAILED:storage full"
+    assert process.pending_decision is pending and process.status == ProcessStatus.AWAITING_USER
+    assert match("later") is None
+    assert match("earlier") is None
+    assert process.approval_grants == [earlier] and earlier["remaining_uses"] == 0
+    assert not manager._threads

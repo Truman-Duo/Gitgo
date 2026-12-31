@@ -216,6 +216,7 @@ def install(ctx):
                     "task_description is required.",
                     details={"field": "task_description"},
                 )
+            criteria_line = task_description.count("\n") + 2 if criteria else None
             if criteria:
                 task_description += "\n\nAcceptance criteria:\n- " + "\n- ".join(criteria)
             explicit_required_tests = [
@@ -270,6 +271,7 @@ def install(ctx):
                 max_steps=int(args.get("max_steps", 50) or 50),
                 target_files=target_files,
                 acceptance_criteria=criteria,
+                criteria_line=criteria_line,
                 allowed_tools=allowed_tools,
                 tool_scope_mode=str(args.get("tool_scope_mode", "profile")),
                 required_test_ids=required_tests,

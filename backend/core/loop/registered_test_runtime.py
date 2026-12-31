@@ -49,6 +49,13 @@ class RegisteredTestRuntime(FileCandidateRuntime):
 
     def execute_seeds(self, workspace, args, validation):
         self.phase = "execute"
+        bound = self.ctx.artifacts.get("experience_delivery_check")
+        if bound is not None:
+            files = validation.get("files", {})
+            recipe = bound["recipe"]
+            if (set(files) != set(recipe) | {bound["target_path"]}
+                    or any(files[path] != sha for path, sha in recipe.items())):
+                raise SandboxDenied("VALIDATION_INPUT_CHANGED", "The registered delivery check recipe changed.")
         producer = WorkspaceCandidateRuntime(self.pipeline, self.ctx, self.registration, self.owner, self.tool)
         producer.lifecycle = getattr(self, "lifecycle", None)
         diagnostics = {}

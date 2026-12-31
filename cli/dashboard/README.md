@@ -1,6 +1,6 @@
 # Gitgo Dashboard
 
-Gitgo 的正式终端界面，使用 React、Ink，支持 Bun（默认）和 Node.js。它通过版本化原生协议连接 bundled Native Host；MCP、browser smoke 和 mock renderer 不是正式数据面。
+Gitgo 的正式终端界面使用 React 和 Ink，支持 Bun 和 Node.js。它通过版本化原生协议连接 Native Host。
 
 ## 开发入口
 
@@ -29,10 +29,10 @@ bun run build
 bun run dev
 ```
 
-最低运行环境：Bun 1.3.0 或 Node.js 22.0.0。构建工具仍需要 Bun；Node 用户运行同一份 `dist/cli.js`，没有另一套 UI 或依赖清单。源码改动后重新执行 `bun run build`。
+Windows 源码入口优先用通过检测的 Node.js 启动引导程序和看板，不可用时回退到 Bun。其他平台的自动选择仍优先 Bun。两者使用同一份 `dist/cli.js`。源码指纹变化时，启动器调用 Bun 重建并校验产物。当前支持稳定版 Bun 1.4.4 及以上，或 Node.js 22、24、26 三个版本系列，分别从 22.23.4、24.22.1、26.12.1 起。版本条件以 `scripts/runtime.mjs` 为准。
 
 ```text
-# 自动探测：优先 Bun，不可用或版本/API 检查失败时选择 Node
+# 按平台自动探测
 node scripts/launch.mjs
 # 强制 Node（显式选择失败会报错，不会偷偷切换）
 node scripts/launch.mjs --runtime node
@@ -46,6 +46,15 @@ python3 scripts/test_dashboard_pty.py
 ```
 
 `GITGO_DASHBOARD_RUNTIME=auto|bun|node` 设置默认选择，`--runtime` 优先于环境变量；`GITGO_BUN`、`GITGO_NODE` 可指定可执行文件路径。自动探针验证真实运行时身份、最低版本、raw mode API 与分块 UTF-8 解码，不声称检测了终端是否截获物理快捷键。不要把 API 探针成功当作人工终端验收。
+
+排查 Windows 源码启动时，可在仓库根目录打开一个 CMD 窗口执行下面两行。诊断默认关闭，只在启用后将标准错误重定向时记录，避免干扰看板。关闭该 CMD 窗口即可恢复。
+
+```bat
+set "GITGO_STARTUP_TIMING=1"
+run_dashboard_native.bat --attached 2>"%TEMP%\gitgo-startup.log"
+```
+
+`[gitgo-startup]` 行只含进程号、时间和阶段，覆盖运行时选择、看板与 Host 进程创建、Host 导入、独占锁、握手、能力检查、首次概览和首次项目状态请求。跨进程看 `at_ms`，同一进程内看 `elapsed_ms` 的差值。日志也可能包含其他程序错误和本机路径，分享前请检查内容。30 秒握手期限从 Host 进程创建返回后计算，能力协商另有期限。
 
 macOS、Linux、Windows 原生打包脚本会附带 `dashboard/dist` 与公共启动器。原生命令默认继续使用内置 Bun；执行 `gitgo --runtime node`（Windows 为 `gitgo.exe --runtime node`）切换到本机安装的 Node，并连接包内同一个 Native Host。`--runtime-diagnostics` 可在不启动 Host 的情况下检查版本。旧安装包需要重新构建才有 Node companion bundle。本任务没有把 Node 本身打进发行包。
 

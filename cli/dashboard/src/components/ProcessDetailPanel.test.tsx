@@ -21,7 +21,9 @@ test("detail retains budgets, full paths and all actual relationship types",()=>
  const rows=sections.flatMap(s=>s.rows);
  expect(rows.find(r=>r.label==="位置")?.value).toBe("C:/one");
  expect(rows.find(r=>r.label==="已用步数 / 当前执行上限")?.value).toBe("0 / 50");
- for(const value of ["A · main","Before · prerequisite","After · next","Nested · nested"])expect(rows.some(r=>r.value===value)).toBe(true);
+ expect(rows.some(r=>r.label==="会话 ID"||r.label==="进程 ID")).toBe(false);
+ expect(rows.find(r=>r.label==="名称")?.value).toBe("same name (1)");
+ for(const value of ["A","Before","After","Nested"])expect(rows.some(r=>r.value===value)).toBe(true);
  expect(rows.find(r=>r.label==="任务时限（秒）")?.value).toBe("未记录");
 });
 const wait=()=>new Promise(r=>setTimeout(r,80));
@@ -101,4 +103,24 @@ test("closeout failure and continuation history do not masquerade as completion"
  expect(values(second).find(r=>r.label==="状态")?.value).toBe("收尾失败");
  expect(values(second).find(r=>r.label==="此会话的执行次数")?.value).toBe("2");
  expect(values(second).find(r=>r.label==="执行分工")?.value).toBe("委派");
+});
+
+test("task detail localizes in-progress cancellation and omits floating-point noise",()=>{
+ const p={...processes.one,status:"cancelling",created_at:"2026-12-16T08:04:04.384303+00:00",task_budget:{deadline:{allowance_seconds:364.34399999999914}}};
+ const rows=processDetailSections(p,processes,t).flatMap(s=>s.rows);
+ expect(rows.find(x=>x.label==="状态")?.value).toBe("正在取消");
+ expect(rows.find(x=>x.label==="任务时限（秒）")?.value).toBe("364.344");
+ expect(rows.find(x=>x.label==="创建时间")?.value).toBe(new Date(p.created_at).toLocaleString());
+});
+
+test("only the recovery instructions show a process key, including a required personal note",()=>{
+ const target={...processes.one,process_id:"qa-unique-id",recovery:{requires_manual_verification:true}};
+ const detail=(p:any)=>processDetailSections(p,{...processes,[p.process_id]:p},t).flatMap(s=>s.rows);
+ expect(detail({...target,recovery:undefined}).some(r=>r.value.includes("qa-unique-id"))).toBe(false);
+ const rows=detail(target);
+ expect(rows.find(r=>r.label==="恢复命令")?.value).toBe("/runtime recovery resume_verified qa-unique-id");
+ expect(rows.some(r=>r.value.includes("追加")&&r.value.includes("核对说明"))).toBe(true);
+ const blocked=detail({...target,recovery:{resume_forbidden:true,requires_manual_verification:true}});
+ expect(blocked.some(r=>r.value.includes("resume_verified"))).toBe(false);
+ expect(blocked.find(r=>r.label==="放弃命令")?.value).toBe("/runtime recovery discard qa-unique-id");
 });

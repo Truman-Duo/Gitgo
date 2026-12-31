@@ -107,21 +107,29 @@ def replace_history_records(self: KnowledgePort, records: list[dict]) -> None:
                 )
 
 
-def load_history_records(self: KnowledgePort, *, limit: int | None = None) -> list[dict]:
+def load_history_records(
+    self: KnowledgePort, *, limit: int | None = None, include_event_id: bool = False,
+) -> list[dict]:
     self._ensure_open()
-    query = "SELECT record_ref FROM history_events ORDER BY sequence"
+    query = "SELECT event_id, record_ref FROM history_events ORDER BY sequence"
     parameters: tuple = ()
     if limit is not None:
         bounded = max(1, int(limit))
         query = (
-            "SELECT record_ref FROM (SELECT sequence, record_ref "
+            "SELECT event_id, record_ref FROM (SELECT sequence, event_id, record_ref "
             "FROM history_events ORDER BY sequence DESC LIMIT ?) "
             "ORDER BY sequence"
         )
         parameters = (bounded,)
     with self._state_lock:
         rows = self._state.execute(query, parameters).fetchall()
-    return [dict(self._read_json_blob(str(row["record_ref"]))) for row in rows]
+    records = []
+    for row in rows:
+        record = dict(self._read_json_blob(str(row["record_ref"])))
+        if include_event_id:
+            record["event_id"] = row["event_id"]
+        records.append(record)
+    return records
 
 
 def history_count(self) -> int:

@@ -33,6 +33,22 @@ def execute(ctx, tool, args):
     return ToolPipeline().execute({'name': tool.name, 'args': args}, tool, ctx, 'read-invocation', 0)
 
 
+@pytest.mark.parametrize('extra', [{}, {'offset': 0, 'limit': 1, 'bind_dependency': False}])
+def test_empty_range_list_is_rejected_with_a_minimal_retry(tmp_path_factory, extra, monkeypatch):
+    from backend.core.tools.workspace_tools import file_read_ranges
+
+    process, ctx, tools = setup(tmp_path_factory / 'project')
+    tool = tools['read_file']
+    monkeypatch.setattr(ToolPipeline, '_execute_isolated', lambda *a, **kw: pytest.fail('unexpected launch'))
+    result = execute(ctx, tool, {'path': 'note.txt', 'ranges': [], **extra})
+    assert result.diagnostics['code'] == 'INVALID_TOOL_ARGUMENTS'
+    assert result.diagnostics['execution_state'] == 'not_started'
+    assert '{"path":"file.txt"}' in result.error
+    assert not process.pending_decision
+    assert file_read_ranges({'path': 'note.txt'}) == [(0, 2000)]
+    assert file_read_ranges({'path': 'note.txt', 'offset': 0, 'limit': 1}) == [(0, 1)]
+
+
 @pytest.mark.skipif(os.name != 'nt', reason='Actual Windows read-view provisioning')
 def test_several_line_windows_share_a_single_native_read(tmp_path_factory, workspace_native_launcher, monkeypatch):
     import hashlib
@@ -383,3 +399,46 @@ finally:
                             encoding='utf8', errors='replace', timeout=100)
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert json.loads(result.stdout)['frozen_pipeline']
+
+
+@pytest.mark.parametrize("name, args", [
+    ("read_file", {"path": "note.txt", "action": "ask"}),
+    ("read_file", {"path": "note.txt", "execution_policy": {"rules": []}}),
+    ("read_file", {"path": "note.txt", "limit": 0}),
+    ("read_file", {"path": "note.txt", "limit": 5001}),
+    ("read_file", {"path": "note.txt", "offset": -1}),
+    ("document_open", {"path": "note.txt", "max_chars": 0}),
+    ("document_open", {"path": "note.txt", "action": "deny"}),
+    ("list_files", {"paths": ["note.txt"]}),
+    ("list_files", {"max_results": 0}),
+    ("search_text", {"pattern": "note", "include": [None]}),
+    ("search_text", {"pattern": "note", "output_mode": "bad"}),
+    ("search_text", {"pattern": "note", "action": "ask"}),
+])
+def test_invalid_read_scope_never_defaults_to_a_wider_request(tmp_path_factory, name, args, monkeypatch):
+    from backend.core.loop.agent_tool import ApprovalMode
+    from backend.core.loop.permission_broker import automatic_permission_request
+
+    process, ctx, tools = setup(tmp_path_factory / "project")
+    tool = tools[name]
+    (Path(ctx.workspace_path) / "note.txt").write_text("fixture", encoding="utf-8")
+    monkeypatch.setattr(ToolPipeline, "_execute_isolated", lambda *a, **kw: pytest.fail("unexpected launch"))
+    for approval in (ApprovalMode.ALLOW, ApprovalMode.ASK):
+        tool.approval = approval
+        result = execute(ctx, tool, args)
+        assert result.diagnostics["code"] == "INVALID_TOOL_ARGUMENTS"
+        assert result.diagnostics["execution_state"] == "not_started"
+    direct = create_permission_request(process, {"purpose": "test", "tool_name": name,
+        "arguments": args}, tools, ctx.workspace_path)
+    implicit = automatic_permission_request(process, tool, args, ctx.workspace_path)
+    for decision in (direct, implicit):
+        assert decision["error"] == "INVALID_TOOL_ARGUMENTS" and decision["authority_granted"] is False
+    assert not process.pending_decision and not process.approval_grants
+
+
+def test_invalid_single_file_windows_are_not_silently_clamped():
+    from backend.core.tools.workspace_tools import file_read_ranges
+    for args in ({"offset": -1}, {"limit": 0}, {"limit": 5001}, {"limit": True}, {"offset": None}):
+        with pytest.raises(ValueError):
+            file_read_ranges(args)
+    assert file_read_ranges({"offset": 0, "limit": 5000}) == [(0, 5000)]

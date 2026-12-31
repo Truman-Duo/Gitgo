@@ -70,11 +70,11 @@ test("saving verbose changes the current stream and existing history immediately
   const thinkingButtons=()=>nodes(io.tree()).filter(node=>node._eventHandlers?.onClick&&/Thinking/.test(text(node))).length;
   async function toggle(){io.stdin.write("\r");await pause(40);io.stdin.write("\x1b[C");await pause(40);io.stdin.write("\r");}
   try{
-    await until(()=>io.text().includes("Thinking"));
+    await until(()=>io.text().includes("Thinking") && io.text().includes("OFF"));
     expect(countContexts()).toBe(0);expect(thinkingButtons()).toBe(0);expect(detailReads).toBe(0);
     expect(io.text()).not.toContain("CURRENT PRIVATE THOUGHT");
     await toggle();await until(()=>countContexts()===2);
-    expect(verbose).toBe(true);expect(io.text()).toContain("CURRENT PRIVATE THOUGHT");
+    expect(verbose).toBe(true);expect(io.text()).toContain("CURRENT PRIVATE THOUGHT");expect(thinkingButtons()).toBe(0);
     const seconds=Number(io.text().match(/Thinking… (\d+(?:\.\d+)?)s/)?.[1]);
     expect(seconds).toBeGreaterThanOrEqual(2);expect(seconds).toBeLessThan(20);
     expect(detailReads).toBe(0);
@@ -117,11 +117,16 @@ test("completed history loads saved injection only after both round and context 
   const io=mount(draw(true));
   try{
     await pause(60);expect(calls).toEqual([]);
+    expect(io.text()).toContain("Completed");expect(io.text()).not.toMatch(/[▸▾]/);
     io.click("Completed");await until(()=>io.text().includes("Injected context"));
     expect(calls).toEqual(["summary","index"]);expect(io.text()).not.toContain("Thinking");
     io.click("Injected context");await until(()=>io.text().includes("AGENTS.md"));
+    expect(io.text()).not.toContain("EXACT SOURCE TAIL");
     io.click("AGENTS.md");await until(()=>io.text().includes("EXACT SOURCE TAIL"));
+    expect(io.text()).not.toMatch(/[▸▾]/);
     expect(calls.filter(action=>action==="detail")).toHaveLength(2);
+    io.click("AGENTS.md");await until(()=>!io.text().includes("EXACT SOURCE TAIL"));
+    io.click("Injected context");await until(()=>!io.text().includes("AGENTS.md"));
     io.rerender(draw(false));await pause(40);
     expect(io.text()).not.toContain("Injected context");expect(io.text()).not.toContain("EXACT SOURCE TAIL");
     expect(io.text()).not.toContain("Thinking");expect(io.text()).toContain("FINAL");

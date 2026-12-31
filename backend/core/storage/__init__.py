@@ -6,7 +6,8 @@ modules must use this facade instead of opening database connections directly.
 
 # Callers classify database failures through the storage facade, without
 # importing or opening the underlying SQLite implementation themselves.
-from sqlite3 import Error as StorageDatabaseError
+from sqlite3 import Error as StorageDatabaseError, OperationalError as StorageOperationalError
+from .support import is_storage_contention
 
 from .models import (
     StorageBlocked,
@@ -19,7 +20,7 @@ from .models import (
     StoragePolicy,
 )
 from .paths import StoragePaths, resolve_existing_storage_paths, resolve_storage_paths
-from .runtime import StorageRuntime, read_project_list_status
+from .runtime import StorageRuntime, read_archived_processes, read_project_list_status
 from .bindings import (
     bind_storage,
     close_owned_storage,
@@ -34,6 +35,8 @@ __all__ = [
     "RepositoryScope",
     "StorageBlocked",
     "StorageDatabaseError",
+    "StorageOperationalError",
+    "is_storage_contention",
     "StorageCommitUnknown",
     "StorageCorruptionDetected",
     "StorageReferenceMissing",
@@ -52,5 +55,6 @@ __all__ = [
     "assess_repository_scope",
     "resolve_storage_paths",
     "resolve_existing_storage_paths",
+    "read_archived_processes",
     "read_project_list_status",
 ]

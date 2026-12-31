@@ -5,12 +5,43 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
-from backend.core.config import Config, ProjectConfig
+from backend.core.config import Config, ConfigManager, ProjectConfig
 
 from backend.core.sync_session.models import SessionStage, FormalCommit
 
 
 class PersistenceMixin:
+    def _advance_head(self, head: str, *, trial: bool) -> bool:
+        """Advance one cursor without saving a long-lived session's stale profile."""
+        from .triage import node_identity
+
+        node = self.project.trial if trial else self.project.workspace
+        if not self.config.projects:
+            node.last_known_head = head
+            return True
+        with ConfigManager._lock:
+            current = ConfigManager.load(strict=True)
+            project = next((p for p in current.projects if p.name == self.project.name), None)
+            if project is None:
+                # A detached session can track progress in memory. Never
+                # register a project or restore one removed since startup.
+                if self.config.revision:
+                    return False
+                node.last_known_head = head
+                return True
+            target = project.trial if trial else project.workspace
+            if (not target
+                    or node_identity(project.workspace) != node_identity(self.project.workspace)
+                    or (trial and node_identity(target) != node_identity(node))
+                    or (not trial and node_identity(project.release) != node_identity(self.project.release))
+                    or target.last_known_head not in (node.last_known_head, head)):
+                return False
+            if target.last_known_head != head:
+                target.last_known_head = head
+                ConfigManager.save(current)
+            node.last_known_head = head
+            return True
+
     def save_session(self) -> Path:
         """Publish a versioned project state; preserve legacy import sources."""
         from backend.models import TrialAction
@@ -39,6 +70,7 @@ class PersistenceMixin:
                 }
                 for fc in self.formal_commits
             ],
+            **({"trial_review": self._trial_review} if self._trial_review else {}),
             "incoming_summary": {
                 "total": len(self.incoming_changes),
                 "pending": sum(1 for c in self.incoming_changes
@@ -75,6 +107,7 @@ class PersistenceMixin:
                 created_at=fc_data.get("created_at", ""),
             )
             self.formal_commits.append(fc)
+        self._trial_review = data.get("trial_review", {})
         self._last_op = data.get("last_operation")
 
     @classmethod

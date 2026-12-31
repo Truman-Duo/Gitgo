@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { ChatMessage } from "../types.js";
-import { knowledgeHarvestMessage, reconcileChatMessages } from "./useChat.js";
+import { knowledgeHarvestMessage, knowledgeProposalMessage, reconcileChatMessages } from "./useChat.js";
 
 const msg = (patch: Partial<ChatMessage>): ChatMessage => ({
   role: "user",
@@ -102,6 +102,16 @@ describe("reconcileChatMessages", () => {
 });
 
 describe("knowledgeHarvestMessage", () => {
+  test("legacy proposals point to the reachable library actions in either language", () => {
+    const input = {proposal_id:"private-key",candidates:[{},{}]};
+    const english = knowledgeProposalMessage("test",input);
+    const chinese = knowledgeProposalMessage("test",input,c=>c.zh);
+    expect(english.content).toContain("/runtime lesson → Legacy lessons → Legacy proposals");
+    expect(chinese.content).toContain("/runtime lesson → 旧经验 → 旧提案");
+    expect(chinese.content).not.toContain("private-key");
+    expect(chinese.message_id).toEqual(english.message_id);
+    expect(knowledgeHarvestMessage("test",{count:3},c=>c.zh).content).toContain("3 条待审");
+  });
   test("reports newly harvested pending lessons", () => {
     const notice = knowledgeHarvestMessage("project", {
       event: "lessons_harvested", harvest_id: "h1", count: 2,

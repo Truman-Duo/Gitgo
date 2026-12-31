@@ -92,13 +92,11 @@ class BatchInspection:
 @contextmanager
 def file_writer_locks(workspace, paths, args):
     """The same cross-process lock names for commit and reconciliation."""
-    from backend.core.storage.maintenance import StorageLease
+    from .file_mutation import mutation_lease
     root = Path(args.get("_mutation_lock_root") or workspace / ".gitgo/mutation-locks")
     with ExitStack() as owners:
         for path in sorted(set(paths), key=lambda p: str(p).casefold()):
-            directory = root / hashlib.sha256(str(path).casefold().encode()).hexdigest()
-            directory.mkdir(parents=True, exist_ok=True)
-            owners.enter_context(StorageLease(directory, exclusive=True))
+            owners.enter_context(mutation_lease(root, path, exclusive=True))
         yield
 
 

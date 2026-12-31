@@ -118,6 +118,7 @@ def test_process_checkpoint_populates_task_message_and_receipt_tables(
         session=session,
         status=SimpleNamespace(value="completed"),
         active_task_id="task-typed",
+        instruction_headings=None,
         task_description="perform typed migration test",
         task_kind="action",
         required_test_ids=["sqlite-migration"],

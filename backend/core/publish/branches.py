@@ -7,6 +7,48 @@ from .remote_git import RemoteGit
 from .state import PublishError, digest, find_item, projection
 
 
+def prepared_branch_plan(item):
+    plan = item.get("branches", {}).get("plan", {})
+    if item["status"] in {"checking", "pausing", "paused", "executing"} or plan.get("state") != "prepared":
+        raise PublishError("PUBLISH_OPERATION_PENDING")
+    if plan["binding"] != item["binding"]:
+        raise PublishError("PUBLISH_PLAN_STALE")
+    return plan
+
+
+def branch_approval_preview(workspace, args):
+    """Show only the saved revision. Never resolve a new destination for a card."""
+    from .state import read_ledger
+    from .remote_git import remote_name
+
+    revision = args.get("expected_revision")
+    if type(revision) is not int:
+        raise PublishError("PUBLISH_REVISION_CONFLICT")
+    ledger, _ = read_ledger(workspace)
+    plan = prepared_branch_plan(find_item(ledger, args.get("item_id"), revision))
+    kind, source, oid = plan["kind"], plan["branch"], plan["expected_oid"]
+    if source != normalized_ref(source) or not isinstance(oid, str) or not OID.fullmatch(oid):
+        raise PublishError("PUBLISH_PLAN_STALE")
+    context = {"purpose_template": "publish_branch", "branch_action": kind,
+               "branch_source": source, "branch_oid": oid}
+    if kind in {"publish", "remote_delete"}:
+        observed = plan["observation"]
+        remote, ref = remote_name(observed["remote"]), observed["ref"]
+        if ref != normalized_ref(ref):
+            raise PublishError("PUBLISH_PLAN_STALE")
+        context.update(branch_remote=remote, branch_ref=ref)
+        purpose = (f"publish {source} at {oid} to {ref} on remote {remote}" if kind == "publish"
+                   else f"archive {oid} locally and delete {ref} on remote {remote}")
+        resource = f"publish://remote/{remote}/{ref}@{oid}"
+    elif kind in {"archive", "delete"}:
+        action = "archive" if kind == "archive" else "archive and delete"
+        purpose = f"{action} local branch {source} at {oid}"
+        resource = f"publish://local/{source}@{oid}"
+    else:
+        raise PublishError("PUBLISH_PLAN_STALE")
+    return purpose, resource, context
+
+
 def normalized_ref(value):
     return branch_ref(value.removeprefix("refs/heads/") if isinstance(value, str) else value)
 
@@ -273,11 +315,7 @@ class BranchesMixin:
         from .service import now
         ledger, ref = self.repo.load()
         item = find_item(ledger, item_id, expected_revision)
-        plan = item.get("branches", {}).get("plan", {})
-        if item["status"] in {"checking", "pausing", "paused", "executing"} or plan.get("state") != "prepared":
-            raise PublishError("PUBLISH_OPERATION_PENDING")
-        if plan["binding"] != item["binding"]:
-            raise PublishError("PUBLISH_PLAN_STALE")
+        plan = prepared_branch_plan(item)
         owner = protect_publication(item, plan["branch"], self.workspace) if plan["kind"] == "publish" else None
         if not owner:
             protect(item, plan["branch"])

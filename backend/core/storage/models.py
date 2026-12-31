@@ -37,6 +37,15 @@ class StorageRuntimeUnsupported(StorageBlocked):
         )
 
 
+class ExperienceError(ValueError):
+    """A bounded project experience operation could not be fulfilled."""
+
+    def __init__(self, code: str, message: str, **details):
+        super().__init__(message)
+        self.code = code
+        self.details = details
+
+
 class StorageCorruptionDetected(RuntimeError):
     """Raised before opening a structurally inconsistent SQLite file."""
 
@@ -111,6 +120,7 @@ class StoragePolicy:
     health_stderr_interval_seconds: float = 60.0
     cas_rescan_interval_seconds: float = 60.0
     integrity_check_interval_seconds: float = 5 * 60
+    experience_max_retained_bytes: int = 64 * 1024**2
 
     def __post_init__(self) -> None:
         positive = (
@@ -126,6 +136,7 @@ class StoragePolicy:
             self.sqlite_write_amplification_reserve,
             self.max_observability_record_bytes,
             self.max_cas_object_bytes,
+            self.experience_max_retained_bytes,
             self.observability_retention_days,
             self.observability_maintenance_interval_seconds,
             self.observability_retention_batch_rows,

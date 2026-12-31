@@ -331,6 +331,14 @@ function applyPaddingToText(
   return text
 }
 
+function hasClippingAncestor(node: DOMElement): boolean {
+  for (let parent = node.parentNode; parent; parent = parent.parentNode) {
+    const overflow = parent.style.overflowY ?? parent.style.overflow
+    if (overflow === 'scroll' || overflow === 'hidden') return true
+  }
+  return false
+}
+
 // After nodes are laid out, render each to output object, which later gets rendered to terminal
 function renderNodeToOutput(
   node: DOMElement,
@@ -416,6 +424,9 @@ function renderNodeToOutput(
       const fw = Math.floor(width)
       const fh = Math.floor(height)
       output.blit(prevScreen, fx, fy, fw, fh)
+      // A parent can move while this node's painted rect stays in place.
+      // Keep the local offset current for hit testing after the blit.
+      if (cached.top !== yogaTop) cached.top = yogaTop
       if (node.style.position === 'absolute') {
         absoluteRectsCur.push(cached)
       }
@@ -492,7 +503,12 @@ function renderNodeToOutput(
       // style re-application — output.write() parses ANSI directly into cells.
       const text = node.attributes['rawText'] as string
       if (text) {
-        output.write(x, y, text)
+        // Raw rows still belong to their surrounding message/overlay. Use
+        // the same inherited background as ink-text; explicit ANSI backgrounds
+        // inside the rows remain authoritative and restore this color on reset.
+        output.write(x, y, inheritedBackgroundColor
+          ? applyTextStyles(text, { backgroundColor: inheritedBackgroundColor })
+          : text)
       }
     } else if (node.nodeName === 'ink-text') {
       const segments = squashTextNodesToSegments(
@@ -849,7 +865,9 @@ function renderNodeToOutput(
               cached?.y === y &&
               cached.height === height &&
               innerHeight > 0 &&
-              Math.abs(delta) < innerHeight
+              Math.abs(delta) < innerHeight &&
+              // A whole-terminal row shift cannot preserve a nested clip.
+              !hasClippingAncestor(node)
             ) {
               hint = { top: regionTop, bottom: regionBottom, delta }
               scrollHint = hint
@@ -1124,6 +1142,7 @@ function renderNodeToOutput(
             y: contentY,
             width: contentYoga.getComputedWidth(),
             height: contentYoga.getComputedHeight(),
+            top: contentY - y,
           })
           content.dirty = false
         }
@@ -1184,7 +1203,8 @@ function renderNodeToOutput(
       // Render border AFTER children to ensure it's not overwritten by child
       // clearing operations. When a child shrinks, it clears its old area,
       // which may overlap with where the parent's border now is.
-      renderBorder(x, y, node, output)
+      // A box paints its own interior only. Its border sits on the parent's surface.
+      renderBorder(x, y, node, output, inheritedBackgroundColor)
     } else if (node.nodeName === 'ink-root') {
       renderChildren(
         node,
@@ -1365,9 +1385,8 @@ function renderScrolledChildren(
   scrollTopY: number,
   scrollBottomY: number,
   inheritedBackgroundColor: Color | undefined,
-  // When true (DECSTBM fast path), culled children keep their cache —
-  // the blit+shift put stable rows in next.screen so stale cache is
-  // never read. Avoids walking O(total_children * subtree_depth) per frame.
+  // The DECSTBM fast path retains the cache for rows copied by the blit.
+  // Input projects their local bounds against the painted scroll offset.
   preserveCulledCache = false,
 ): void {
   let seenDirtyChild = false

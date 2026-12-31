@@ -11,7 +11,7 @@ import {useManagedInput as useInput, useScrollInput} from "../input/runtime.js";
 import {NativeOperationError, type BackendClient} from "../backend/client.js";
 import {configureUpdate, updateStatus, checkUpdate, downloadUpdate, requestApplyUpdate, requestRollbackUpdate, cancelUpdate, cancelPendingUpdate, type UpdateStatus} from "../backend/update.js";
 import {colors, usePanelSize} from "../theme/index.js";
-import {FormFieldRow, fieldLabelWidth} from "./FormFieldRow.js";
+import {EnumValue, FormFieldRow, fieldLabelWidth} from "./FormFieldRow.js";
 import {SelectionRow, SelectionText} from "./Selection.js";
 
 import {updateChinese} from "./updateText.js";
@@ -139,13 +139,14 @@ export function UpdatePanel({client, cols, onDismiss, onUpdateExit, language = "
     else if (row === 8 && data && data.schema_version !== 1 && data.pending_restart) setState("confirmCancelPending");
     else if (row === 9) setRetry(value => value + 1);
   };
+  const stepSetting = () => setDraft(value => editing === 0 ? value === "stable" ? "preview" : "stable" : !value);
   const menuHelp=useLocalHelpCommand("update",undefined,editing===null);
   useInput((input, key) => {
     if(menuHelp.handle(input,key))return;
     const action=standardKey(input,key);
     if (editing !== null && !busy) {
       if (action === "back") {setEditing(null); return;}
-      if (action === "left" || action === "right") setDraft(value => editing === 0 ? value === "stable" ? "preview" : "stable" : !value);
+      if (action === "left" || action === "right") stepSetting();
       if (action === "activate") {changeSetting(editing, draft); setEditing(null);}
       return;
     }
@@ -190,21 +191,24 @@ export function UpdatePanel({client, cols, onDismiss, onUpdateExit, language = "
   // Initial status/configuration acknowledgements already carry the selected
   // channel's full status. Only an explicit refresh/legacy view change reloads.
   }, [client, retry]);
+  const canSelectRow = !busy && !state.startsWith("confirm") && editing === null && !menuHelp.active;
   const row = (index: number, label: string, _available = true) => <SelectionRow key={index}
-    selected={active === index} disabled={!availableRows[index]?.enabled} ref={active === index ? selectedRow : undefined} flexShrink={0}>
+    selected={active === index} disabled={!availableRows[index]?.enabled} ref={active === index ? selectedRow : undefined} flexShrink={0}
+    onSelect={canSelectRow ? () => setSelected(index) : undefined} onActivate={() => selectAction(index)}>
     <SelectionText>{label}</SelectionText>
   </SelectionRow>;
   const settingLabels = [t("Channel             ").trimEnd(), t("Automatic checks    ").trimEnd(), t("Automatic download  ").trimEnd(), t("Install on exit     ").trimEnd()];
   const labelWidth = fieldLabelWidth(settingLabels, Math.max(1, w - 12), "");
   const setting = (index: number, value: string | boolean) => <Box key={index} ref={active === index ? selectedRow : undefined}>
     <FormFieldRow label={settingLabels[index]!} selected={active === index} disabled={!availableRows[index]?.enabled}
-      editing={editing === index} labelWidth={labelWidth} suffix="" highlight={false}>
-      <SelectionText>{typeof (editing === index ? draft : value) === "boolean"
-        ? (editing === index ? draft : value) ? t("ON") : t("OFF") : t((editing === index ? draft : value) as "stable" | "preview")}</SelectionText>
+      editing={editing === index} labelWidth={labelWidth} suffix="" highlight={false} enumField
+      onSelect={canSelectRow ? () => setSelected(index) : undefined} onActivate={() => selectAction(index)}>
+      <EnumValue editing={editing === index} onStep={editing === index && !busy ? stepSetting : undefined} value={typeof (editing === index ? draft : value) === "boolean"
+        ? (editing === index ? draft : value) ? t("ON") : t("OFF") : t((editing === index ? draft : value) as "stable" | "preview")}/>
     </FormFieldRow>
   </Box>;
   return <PageFrame page={pages.update} width={Math.min(w, cols)}>
-    <Text bold>{t("Gitgo Software Update")}</Text>
+    <Text bold>{t("Gitgo Version & updates")}</Text>
     <ScrollBox ref={scroll} flexDirection="column" flexGrow={1} flexBasis={0} minHeight={0}>
     {state === "loading" ? <Text>{t("Reading local update status\u2026")}</Text> : null}
     {state === "checking" ? <Text>{t("Checking publisher-signed release metadata\u2026")}</Text> : null}

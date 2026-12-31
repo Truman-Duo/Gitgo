@@ -18,7 +18,10 @@ def migrate_shadow_database(path: Path, name: str):
         db.execute("PRAGMA foreign_keys=ON")
         if any(row[0] != "ok" for row in db.execute("PRAGMA quick_check")):
             raise StorageBlocked("UPDATE_DATA_INTEGRITY")
-        StorageRuntime._apply_migrations(db, catalog[name])
+        if name == "state":
+            StorageRuntime._apply_state_migrations(db)
+        else:
+            StorageRuntime._apply_migrations(db, catalog[name])
         if any(row[0] != "ok" for row in db.execute("PRAGMA quick_check")) or db.execute("PRAGMA foreign_key_check").fetchone():
             raise StorageBlocked("UPDATE_DATA_INTEGRITY")
         result = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()

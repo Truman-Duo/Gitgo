@@ -10,9 +10,11 @@ import {MessageRow} from "./MessageRow.js";
 import {StreamingMessage} from "./StreamingMessage.js";
 import {ToolCallDisplay} from "./ToolCallDisplay.js";
 import {VirtualConversation} from "./VirtualConversation.js";
+import {DecisionSummary} from "./DecisionSummary.js";
 import {RuntimeNoticeRow} from "./RuntimeNoticeList.js";
 import {LanguageContext} from "../ui/PageFrame.js";
 import {initStreamState,reduceStreamEvent} from "../daemon/streamReducer.js";
+import {geometry} from "../theme/tokens.js";
 import type {TraceBodyReader} from "../chat/traceSource.js";
 import type {ChatMessage} from "../types.js";
 const wait = (ms = 80) => new Promise(resolve => setTimeout(resolve, ms));
@@ -33,28 +35,86 @@ function mount(element: React.ReactNode,columns=90) {
     close(){root.unmount();root.cleanup();stdin.destroy();stdout.destroy();stderr.destroy();}};
 }
 
-test("active tool uses one clickable directional marker and retains expansion when finished",async()=>{
+test("a blocked launch is visible independently from the expanded tool body",async()=>{
+  const tool={tool_name:"read_file",tool_call_id:"r",target:"notes.txt",timestamp:"",
+    state:"error" as const,allowed:false,status_label:"ERROR",duration_ms:0,approval:"approved_then_blocked" as const};
+  const io=mount(<LanguageContext.Provider value="zh"><ToolCallDisplay tool={tool} width={64}/></LanguageContext.Provider>,66);
+  try{
+    await wait();
+    expect(io.frame().join("").replace(/\s+/g,"")).toContain("已批准，当前规则阻止执行，未启动");
+    io.rerender(<LanguageContext.Provider value="zh"><ToolCallDisplay tool={{...tool,approval:"denied"}} width={64}/></LanguageContext.Provider>);
+    await wait();
+    expect(io.frame().join("").replace(/\s+/g,"")).toContain("授权已拒绝，未启动");
+    expect(io.frame().join("")).not.toContain("已批准");
+  }finally{io.close();}
+});
+
+test("a declined launch shows the recorded outcome without exposing instructions to the agent",async()=>{
+  const reason="Do not ask again or use another tool";
+  const tool={tool_name:"configure_capability",tool_call_id:"denied",target:"web_search",timestamp:"",state:"blocked" as const,
+    allowed:false,status_label:"BLOCKED",duration_ms:0,blocked_reason:reason,
+    display_preview:[{kind:"error",text:reason}],approval:"denied" as const};
+  const io=mount(<ToolCallDisplay tool={tool} width={72}/>,74);
+  try{
+    await wait();
+    expect(io.frame().join("")).toContain("Permission declined, not started");
+    expect(io.frame().join("")).not.toContain(reason);
+    io.rerender(<ToolCallDisplay tool={{...tool,approval:undefined}} width={72}/>);
+    await wait();
+    expect(io.frame().join("")).toContain(reason);
+    expect(io.frame().join("")).not.toContain("Permission declined");
+  }finally{io.close();}
+});
+
+test("a saved approval stop is readable when folded and never follows a different decision",async()=>{
+  const decision={process_id:"worker",task_id:"task",decision_id:"ask",kind:"permission",
+    permission_request:{tool_name:"read_file"},question:"Allow reading?",why_user_must_decide:"",
+    options:[],allow_free_form:false};
+  const stop={process_id:"worker",task_id:"task",decision_id:"ask",tool_name:"read_file",tool_call_id:"file",
+    execution_state:"not_started" as const,user_action:"allow_once" as const,policy_revision:2};
+  const draw=(evidence?:ChatMessage["decision_stop"])=><LanguageContext.Provider value="zh">
+    <DecisionSummary decision={decision} answer="仅允许一次" stop={evidence}/>
+  </LanguageContext.Provider>;
+  const ui=mount(draw(stop),34);
+  const words=()=>ui.frame().join("").replace(/\s+/g,"");
+  try{
+    await wait();
+    expect(words()).toContain("仅允许一次");
+    expect(words()).toContain("已批准，规则拦截，未启动");
+    expect(words().replace(/│/g,"")).toContain("修订2·read_file");
+    for(const changed of [{...stop,task_id:"b"},{...stop,process_id:"root"},
+      {...stop,decision_id:"other"},{...stop,tool_name:"list_files"},undefined]){
+      ui.rerender(draw(changed));await wait();
+      expect(words()).not.toContain("未启动");
+    }
+  }finally{ui.close();}
+});
+
+test("active tool pulses its status dot and retains the opened body when finished",async()=>{
   const previousColorLevel=chalk.level;
   chalk.level=3;
+  const result=["TRACKED FILE DETAIL",...Array.from({length:8},(_,row)=>`ROW ${row}`),"TRACKED RESULT END"].join("\n");
   const tool={tool_name:"read_file",tool_call_id:"stable",target:"file.txt",timestamp:new Date().toISOString(),
-    state:"running" as const,allowed:true,status_label:"",duration_ms:0,result_text:"TRACKED FILE DETAIL"};
+    state:"running" as const,allowed:true,status_label:"",duration_ms:0,result_text:result};
   const io=mount(<ToolCallDisplay tool={tool} width={80}/>);
   const line=()=>io.frame().find(row=>row.includes("read_file"))!.trimStart();
   const markerColor=()=>{const y=io.frame().findIndex(row=>row.includes("read_file"));
-    return io.styles(io.frame()[y]!.search(/[▸▾]/),y).find(style=>style.startsWith("\x1b[38;2;"));};
+    return io.styles(io.frame()[y]!.indexOf("•"),y).find(style=>style.startsWith("\x1b[38;2;"));};
   try{
     await wait();
     const colors=new Set<string|undefined>();
     for(let i=0;i<7&&colors.size<2;i++){
-      expect(line()).toMatch(/^▸ read_file/);colors.add(markerColor());await wait(90);
+      expect(line()).toMatch(/^• read_file/);colors.add(markerColor());await wait(90);
     }
     expect(colors).toEqual(new Set(["\x1b[38;2;210;153;34m","\x1b[38;2;158;118;36m"]));
-    const header=nodes(io.tree()).find(node=>node._eventHandlers?.onClick&&text(node).includes("read_file"));
-    expect(header).toBeDefined();header._eventHandlers.onClick({});
-    await wait(240);expect(line()).toMatch(/^▾ read_file/);
+    expect(io.frame().join("\n")).not.toContain("TRACKED RESULT END");
+    const body=nodes(io.tree()).find(node=>node.attributes?.clickMode==="action"&&node._eventHandlers?.onClick&&text(node).includes("TRACKED FILE DETAIL"));
+    expect(body).toBeDefined();body._eventHandlers.onClick({targetIsText:true});
+    await wait(240);expect(line()).toMatch(/^• read_file/);
+    expect(io.frame().join("\n")).toContain("TRACKED RESULT END");
     io.rerender(<ToolCallDisplay tool={{...tool,state:"completed",duration_ms:200}} width={80}/>);
-    await wait(240);expect(line()).toMatch(/^▾ read_file/);expect(colors.has(markerColor())).toBe(false);
-    expect(text(io.tree())).toContain("TRACKED FILE DETAIL");
+    await wait(240);expect(line()).toMatch(/^read_file/);expect(line()).not.toMatch(/[▸▾]/u);
+    expect(io.frame().join("\n")).toContain("TRACKED RESULT END");
   } finally {io.close();chalk.level=previousColorLevel;}
 });
 
@@ -77,7 +137,7 @@ test("manually expanded live round stays open when the durable answer arrives",a
     click();await wait();expect(text(io.tree())).not.toContain("VERIFIED PHASE");
     click();await wait();expect(text(io.tree())).toContain("VERIFIED PHASE");
     io.rerender(draw(false));await wait();
-    expect(io.frame().find(row=>row.includes("Completed"))).toContain("▾ Completed");
+    expect(io.frame().find(row=>row.includes("Completed"))).not.toMatch(/[▸▾]/);
     expect(text(io.tree())).toContain("VERIFIED PHASE");
     expect(text(io.tree())).toContain("FINAL");
   } finally {io.close();}
@@ -91,7 +151,8 @@ test("current thinking belongs beneath its public report and never returns in co
     state=reduceStreamEvent(state,{event:"progress_summary",process_id:"a",update_id:"u",message:"PUBLIC UPDATE"});
     io.rerender(draw());await wait();
     expect(text(io.tree())).toContain("PUBLIC UPDATE");expect(text(io.tree())).toContain('FIRST PRIVATE SEGMENT');
-    expect(text(io.tree())).not.toMatch(/Thinking|Progress/);
+    expect(text(io.tree()).match(/Thinking/g)).toHaveLength(1);
+    expect(text(io.tree())).not.toContain("Progress");
     expect(nodes(io.tree()).some(node=>node._eventHandlers?.onClick&&text(node).includes("PUBLIC UPDATE"))).toBe(false);
     state=reduceStreamEvent(state,{event:"provider_request_started",process_id:"a"});
     io.rerender(draw());await wait();expect(text(io.tree())).toContain("Thinking");expect(text(io.tree())).not.toContain("PRIVATE SEGMENT");
@@ -112,23 +173,28 @@ test("current thinking belongs beneath its public report and never returns in co
 for(const language of ["en","zh"] as const)for(const columns of [90,34]){
   test(`nested process, tool group, tool and result use successive cell indents (${language}, ${columns})`,async()=>{
     const tools=[0,1].map(index=>({tool_name:"web_fetch",tool_call_id:"web"+index,target:"page"+index,
+      argument_preview:{version:1,origin:"page"+index+".test"},
       state:"completed" as const,allowed:true,status_label:"OK",result_text:"RESULT "+index,duration_ms:100,
       timestamp:new Date(1700000000000+index*10).toISOString()}));
     const msg:ChatMessage={role:"assistant",content:"FINAL",timestamp:"now",status:"completed",tools,
       notices:[{key:"end",kind:"agent_complete",label:"Main process ended",detail:"unknown",severity:"info"}],
       activity:[{kind:"progress",text:"已读取目录",visibility:"public"},{kind:"tool",toolIndex:0},{kind:"tool",toolIndex:1},{kind:"notice",noticeIndex:0}]};
     const io=mount(<LanguageContext.Provider value={language}><MessageRow msg={msg} contentWidth={columns-2} expanded/></LanguageContext.Provider>,columns);
-    const click=(label:string)=>{const node=nodes(io.tree()).find(n=>n._eventHandlers?.onClick&&text(n).includes(label));expect(node).toBeDefined();node._eventHandlers.onClick({});};
+    const click=(label:string)=>{const node=nodes(io.tree()).find(n=>n._eventHandlers?.onClick&&text(n).includes(label));expect(node).toBeDefined();node._eventHandlers.onClick({targetIsText:true});};
     const indent=(needle:string)=>{const line=io.frame().find(line=>line.includes(needle));expect(line).toBeDefined();return line!.search(/\S/);};
     try{
       await wait();
       const completed=language==="en"?"Completed":"已完成",group=language==="en"?"Read 2 web pages":"读取 2 个网页";
-      expect(indent(completed)).toBe(2);expect(indent(group)).toBe(4);
+      expect(indent(completed)).toBe(4);expect(indent(group)).toBe(6);
       expect(indent("已读取目录")).toBe(4);
       expect(text(io.tree())).not.toMatch(/阶段说明|Progress|◆/);
       expect(nodes(io.tree()).some(n=>n._eventHandlers?.onClick&&text(n).includes("Main process ended"))).toBe(false);
-      click(group);await wait(250);expect(indent("web_fetch")).toBe(6);
-      click("page0");await wait(250);expect(indent("RESULT 0")).toBe(8);
+      click(group);await wait(250);expect(indent("web_fetch")).toBe(8);
+      click("RESULT 0");await wait(250);
+      const result=io.frame().find(line=>line.includes("RESULT 0"))!;
+      const toolIndent=indent("web_fetch");
+      expect(io.frame().find(line=>line.includes("└"))?.indexOf("└")).toBe(toolIndent + geometry.record.indent);
+      expect(result.indexOf("RESULT 0")).toBe(toolIndent + 2*geometry.record.indent + geometry.record.toolDetailPaddingX);
       click(group);await wait(250);expect(text(io.tree())).not.toContain("RESULT 0");
     }finally{io.close();}
   });

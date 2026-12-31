@@ -45,6 +45,16 @@ def _canonical_json(value: Any) -> bytes:
     ).encode("utf-8")
 
 
+def normalize_trace_id(value: str) -> str:
+    raw = str(value)
+    trace_id = re.sub(r"[^A-Za-z0-9._-]", "_", raw).strip(".")
+    if not trace_id:
+        raise ValueError("trace_id must contain at least one safe character")
+    if trace_id != raw:
+        trace_id += "-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+    return trace_id
+
+
 class TraceJournal:
     """Thread-safe task-tree journal backed by bounded observability SQLite."""
 
@@ -55,14 +65,7 @@ class TraceJournal:
         *,
         storage: StorageRuntime | None = None,
     ):
-        raw_trace_id = str(trace_id)
-        self.trace_id = re.sub(r"[^A-Za-z0-9._-]", "_", raw_trace_id).strip(".")
-        if not self.trace_id:
-            raise ValueError("trace_id must contain at least one safe character")
-        if self.trace_id != raw_trace_id:
-            self.trace_id += "-" + hashlib.sha256(
-                raw_trace_id.encode("utf-8")
-            ).hexdigest()[:12]
+        self.trace_id = normalize_trace_id(trace_id)
         self._workspace = Path(workspace).resolve()
         self._storage = storage or get_storage(self._workspace)
         # Fallback runtimes belong to the bounded process pool.  Closing one
@@ -196,19 +199,24 @@ class TraceJournal:
                 persisted_detail, snapshot = self._provider_request_delta(
                     str(safe.get("process_id") or "host"), persisted_detail,
                 )
+            # The dashboard can reproduce this preview from the exact saved
+            # result. Keep display copy out of the archived evidence and budget.
+            live_preview = None
+            if persisted_detail is not None and safe.get("event") == "tool_result":
+                live_preview = record.pop("display_preview", None)
             stored = self._storage.append_trace_record(
                 self.trace_id, record, detail=persisted_detail,
             )
             if stored is None:
-                record["trace_persisted"] = False
-                return record
-            self._sequence = int(stored["seq"])
-            if snapshot is not None and stored.get("detail_ref"):
-                snapshot["detail_ref"] = str(stored["detail_ref"])
-                self._provider_request_snapshots[
-                    str(safe.get("process_id") or "host")
-                ] = snapshot
-            return stored
+                stored = {**record, "trace_persisted": False}
+            else:
+                self._sequence = int(stored["seq"])
+                if snapshot is not None and stored.get("detail_ref"):
+                    snapshot["detail_ref"] = str(stored["detail_ref"])
+                    self._provider_request_snapshots[
+                        str(safe.get("process_id") or "host")
+                    ] = snapshot
+            return {**stored, "display_preview": live_preview} if live_preview is not None else stored
 
     def _provider_request_delta(
         self, process_id: str, detail: Any,

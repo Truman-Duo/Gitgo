@@ -7,6 +7,7 @@ import {
   relaunchInConfiguredTerminal,
   acceptTerminalHandoff,
   assertInteractiveTerminal,
+  ensureWindowsUtf8Console,
   transferTerminalOwner,
   currentFrontendOrigin,
 } from "./terminalLauncher.js";
@@ -17,6 +18,29 @@ import { randomUUID, createHash } from "node:crypto";
 import {DASHBOARD_TERMINAL_PROFILE} from './windowsTerminalProfile.js';
 
 describe("installed terminal launcher", () => {
+  test("skip the console command only after checking both active Windows code pages", async () => {
+    for (const [input, output, expected] of [[65001, 65001, 0], [936, 65001, 1], [65001, 936, 1], [0, 0, 1]] as const) {
+      let calls = 0;
+      await ensureWindowsUtf8Console("win32", true, async () => [input, output], () => {calls++;});
+      expect(calls).toBe(expected);
+    }
+    let fallback = 0;
+    await ensureWindowsUtf8Console("win32", true, async () => {throw new Error("no native probe");},
+      () => {fallback++;});
+    expect(fallback).toBe(1);
+  });
+
+  test("redirected Windows and Unix launches leave the terminal alone", async () => {
+    const calls: string[] = [];
+    for (const [platform, interactive] of [["win32", false], ["darwin", true], ["linux", true]] as const) {
+      await ensureWindowsUtf8Console(platform, interactive, async () => {
+        calls.push("probe");
+        return [936, 936];
+      }, () => {calls.push("apply");});
+    }
+    expect(calls).toEqual([]);
+  });
+
   test("relaunch decisions need no parent-process probe", () => {
     expect(shouldRelaunchInConfiguredTerminal({compiled: true, platform: "win32", argv: ["gitgo.exe", "--attached"],
       config: {terminal: "git_bash", command: "verified", args: []}})).toBeFalse();
@@ -160,11 +184,12 @@ describe("installed terminal launcher", () => {
       writeFileSync(path, JSON.stringify({token, status: "pending", expiresAt: Date.now() - 1, environment: {}}));
       expect(() => acceptTerminalHandoff(argv)).toThrow("expired");
       writeFileSync(path, JSON.stringify({token, status: "pending", expiresAt: Date.now() + 5000, environment: {
-        GITGO_CONFIG_PATH: "isolated.json", GITGO_LAUNCH_SESSION: "session.json",
+        GITGO_CONFIG_PATH: "isolated.json", GITGO_LAUNCH_SESSION: "session.json", GITGO_ALT_SCREEN: "0",
         GITGO_OBSERVER_DIR: "private-capture", GITGO_OBSERVER_TRIAL_PLAN: "private-plan.json",
         GITGO_LAUNCH_SESSION_TOKEN: token, ATTACKER_SETTING: "ignored"}}));
       const acknowledge = acceptTerminalHandoff(argv);
       expect(process.env.GITGO_CONFIG_PATH).toBe("isolated.json");
+      expect(process.env.GITGO_ALT_SCREEN).toBe("0");
       expect(process.env.GITGO_LAUNCH_SESSION).toBe("session.json");
       expect(process.env.GITGO_OBSERVER_DIR).toBe("private-capture");
       expect(process.env.GITGO_OBSERVER_TRIAL_PLAN).toBe("private-plan.json");
@@ -176,6 +201,7 @@ describe("installed terminal launcher", () => {
       writeFileSync(path, JSON.stringify({token, status: "pending", expiresAt: Date.now() + 5000, environment: {}}));
       acceptTerminalHandoff(argv);
       expect(process.env.GITGO_LAUNCH_SESSION).toBeUndefined();
+      expect(process.env.GITGO_ALT_SCREEN).toBeUndefined();
       expect(process.env.GITGO_LAUNCH_SESSION_TOKEN).toBeUndefined();
     } finally {
       for (const key of Object.keys(process.env)) if (!(key in previous)) delete process.env[key];

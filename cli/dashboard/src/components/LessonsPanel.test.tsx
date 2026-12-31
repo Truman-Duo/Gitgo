@@ -1,7 +1,10 @@
 import React from "react";
 import {expect, test} from "bun:test";
 import {PassThrough} from "node:stream";
-import {renderSync, Text} from "@anthropic/ink";
+import {Box, renderSync, Text} from "@anthropic/ink";
+import instances from "../../vendor/ink/src/core/instances.js";
+import {cellAt} from "../../vendor/ink/src/core/screen.js";
+import {LessonSharing} from "./LessonSharing.js";
 import {InputProvider} from "../input/runtime.js";
 import {useTextInput} from "../hooks/useTextInput.js";
 import {LessonsPanel} from "./LessonsPanel.js";
@@ -22,6 +25,49 @@ function terminal() {
   return {stdin, stdout, stderr, output: () => output};
 }
 const settle = () => new Promise(resolve => setTimeout(resolve, 80));
+
+test("sharing fields open the normal input only on activation and never commit on a click", async () => {
+  const t = terminal(), calls: string[] = [];
+  t.stdout.isTTY = true;
+  let footer: any;
+  const client: BackendClient = {ready: true, close() {}, async callTool(op) {calls.push(op); return {};}};
+  const item = {id: "a", trigger: "Example trigger", rule: "Example rule", tech_stack: "Example stack",
+    content_version: "one", sharing_scope: "project" as const};
+  function Fixture() {
+    const input = useTextInput("");
+    return <InputProvider><Box width={110} height={35}><LessonSharing interactive project="test" client={client}
+      input={input} width={110} items={[item]} onFooter={f => {footer=f;}} onDismiss={() => {}} onChanged={async () => {}}/></Box></InputProvider>;
+  }
+  const root = renderSync(<Fixture/>, {...t, patchConsole: false, exitOnCtrlC: false});
+  const ink: any = instances.get(t.stdout);
+  const click = async (label: string, count: number) => {
+    const screen = ink.frontFrame.screen;
+    for (let y=0; y<screen.height; y++) {
+      const line = Array.from({length: screen.width}, (_,x) => cellAt(screen,x,y)?.char || " ").join("");
+      const x = line.indexOf(label);
+      if (x < 0) continue;
+      const down = "\x1b[<0;" + (x+1) + ";" + (y+1);
+      t.stdin.write((down+"M"+down+"m").repeat(count));
+      await settle();
+      return;
+    }
+    throw new Error("Label not visible: " + label);
+  };
+  try {
+    ink.setAltScreenActive(true); ink.onRender(); await settle();
+    await click(item.trigger, 2);
+    await click(item.rule, 1);
+    expect(footer?.hidden).toBe(true);
+    await click(item.tech_stack, 2);
+    expect(footer?.kind).toBe("normal");
+    expect(footer.cmdInput.value).toBe(item.tech_stack);
+    await click(item.rule, 2);
+    expect(footer.cmdInput.value).toBe(item.tech_stack);
+    t.stdin.write("\x1b"); await settle(); await settle();
+    expect(footer?.hidden).toBe(true);
+    expect(calls).toEqual([]);
+  } finally {root.unmount(); root.cleanup(); t.stdin.destroy(); t.stdout.destroy(); t.stderr.destroy();}
+});
 
 test("real lesson component edits only a draft, excludes a candidate and submits the displayed version", async () => {
   const t = terminal(), mutations: any[] = [], btw: any[] = [];

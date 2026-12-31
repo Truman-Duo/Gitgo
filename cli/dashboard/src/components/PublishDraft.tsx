@@ -1,6 +1,6 @@
 import {usePublishFormEditor} from "../hooks/usePublishFormEditor.js";
 import {useFeedback} from "../hooks/useFeedback.js";
-import React from "react";
+import React, {useEffect} from "react";
 import {usePublishForm} from "../hooks/usePublishForm.js";
 import type {PublishLocalState} from "../state/publishLocalState.js";
 import {Box, Text} from "@anthropic/ink";
@@ -9,6 +9,7 @@ import type {Copy} from "../ui/pageContract.js";
 import type {FooterConfig} from "./CommandBar.js";
 import type {PublishItem} from "../backend/publish.js";
 import {formatChecks, parseChecks} from "./publishChecks.js";
+import {publishMethod,publishRole,summaryCommit} from "./publishPresentation.js";
 import {parseContributions, parseSelection} from "./publishSelection.js";
 
 const labels: Record<string, Copy> = {
@@ -16,20 +17,20 @@ const labels: Record<string, Copy> = {
   source_role: {en: "Source role", zh: "来源角色"},
   source_ref: {en: "Source: HEAD, full ref or full commit ID", zh: "来源：HEAD、完整引用或完整提交号"},
   target_branch: {en: "New work branch", zh: "新工作分支"},
-  owner: {en: "Person responsible", zh: "接手负责人"},
+  owner: {en: "Person responsible (required)", zh: "接手负责人（必填）"},
   rework: {en: "Remaining work (required for failed checks)", zh: "剩余工作（检查失败时必须填写）"},
   method: {en: "Method", zh: "方式"},
   contributions: {en: "Additional sources: role | ref; …", zh: "追加来源：角色 | 引用；多项用 ; 分隔"},
   selected_commits: {en: "Full commit IDs in replay order", zh: "按应用顺序填写完整提交号（空格分隔）"},
   paths: {en: "Selected changed file paths (; separated)", zh: "选中的变更文件路径（; 分隔）"},
-  decision: {en: "Review: accept, rework or defer", zh: "审阅决定：accept 接纳、rework 返工、defer 暂缓"},
+  decision: {en: "Review decision", zh: "审阅决定"},
   note: {en: "Review notes", zh: "审阅说明"},
   test_target: {en: "Additional tests (; separated; blank inherits project checks)", zh: "追加测试（; 分隔；留空沿用项目检查）"},
 };
 
-export function PublishDraft({mode, item, busy, status, onFooter, onSubmit, onDismiss, localState, formKey = mode, initialValues}: {
+export function PublishDraft({mode, item, busy, status, needsChecks, onFooter, onSubmit, onDismiss, localState, formKey = mode, initialValues}: {
   mode: "prepare" | "plan" | "revise" | "formal" | "combine" | "work" | "migrate" | "decide"; item?: PublishItem;
-  busy: boolean; status: string;
+  busy: boolean; status: string; needsChecks?: boolean;
   onFooter: (value: FooterConfig | null) => void;
   onSubmit: (args: Record<string, unknown>) => void; onDismiss: () => void;
   localState?: PublishLocalState; formKey?: string; initialValues?: Record<string, string>;
@@ -50,26 +51,44 @@ export function PublishDraft({mode, item, busy, status, onFooter, onSubmit, onDi
     selected_commits: item?.plan?.selected_commits?.join(" ") ?? "", paths: item?.plan?.paths?.join("; ") ?? "",
   };
   Object.assign(defaults, initialValues);
+  const selection=initialValues?.chosen_files;
+  const paths:string[]=selection?JSON.parse(selection):[];
   const multiple = mode === "combine" || (item?.plan?.contributions?.length ?? 0) > 1;
   const form = usePublishForm(localState, formKey,
-    defaults, JSON.stringify([item?.id, item?.revision, item?.binding, initialValues]), values => formal ? ["title", "source_role", "source_ref", ...(multiple ? ["contributions"] : []), "target_branch", "method",
+    defaults, JSON.stringify([item?.id, item?.revision, item?.binding, initialValues]), values => selection ? ["title","target_branch","owner","test_target","rework"] : formal ? ["title", "source_role", "source_ref", ...(multiple ? ["contributions"] : []), "target_branch", "method",
       ...(["cherry_pick", "squash"].includes(values.method) ? ["selected_commits"] : values.method === "partial" ? ["paths"] : []), "owner", "test_target", "rework"]
     : mode === "plan" ? ["target_branch", "owner", "rework"]
     : mode === "decide" ? ["decision", "owner", "note"]
-    : ["source_role", "source_ref", "target_branch", "owner", "rework"]);
+    : ["source_role", "source_ref", "target_branch", "owner", "rework"], {persistPristine: !initialValues});
   const feedback = useFeedback({kind: "page", id: `publish/draft/${formKey}/${mode}/${item?.id ?? "new"}`}, {tone: "error"});
   const error = feedback.text, setError = feedback.show;
   const {fields, stale} = form;
+  const checksIndex=fields.indexOf("test_target");
+  useEffect(()=>{
+    if(needsChecks && !busy && checksIndex>=0) form.setIndex(checksIndex);
+  },[needsChecks,busy,checksIndex]);
   const editor = usePublishFormEditor(form, {busy, onFooter, onDismiss,
+    optionLabels: {
+      source_role: Object.fromEntries(["workspace","trial"].map(r=>[r,publishRole(t,r)])),
+      method: Object.fromEntries(["squash","ff","merge","rebase","cherry_pick","partial"].map(m=>[m,publishMethod(t,m)])),
+      source_ref: {[form.values.source_ref]:summaryCommit(form.values.source_ref||"")},
+      selected_commits: {[form.values.selected_commits]:(form.values.selected_commits||"").split(/\s+/).map(summaryCommit).join(" ")},
+      decision: {accept:t({en:"Accept",zh:"接纳"}),rework:t({en:"Rework",zh:"返工"}),defer:t({en:"Defer",zh:"暂缓"})}},
     choices: {source_role: ["workspace", "trial"], method: ["squash", "ff", "merge", "rebase", "cherry_pick", "partial"], decision: ["accept", "rework", "defer"]},
     onSave: next => {
+      if (formal && !next.owner?.trim()) {
+        form.setIndex(fields.indexOf("owner"));
+        setError(t({en:"Enter the person responsible for this change.",zh:"请填写这次改动的接手负责人。"}));
+        return;
+      }
       try {
         const args = Object.fromEntries(fields.filter(name => !formal || !["test_target", "contributions", "selected_commits", "paths"].includes(name)).map(name => [name, next[name].trim()]));
         onSubmit({...args, ...(formal ? {destination: "formal", checks: parseChecks(next.test_target, previousChecks),
           ...(multiple ? {contributions: parseContributions(next.contributions)} : {}),
-          ...(next.method === "squash" && next.selected_commits.trim() ? {selected_commits: next.selected_commits.trim().split(/\s+/)} : parseSelection(next.method, next.selected_commits, next.paths))} : mode === "work" ? {destination: "work"} : {}),
-          ...(formal ? {target_role: next.target_role} : {}),
-          ...(formal && next.base_oid ? {base_oid: next.base_oid} : {})});
+          ...(selection?{paths,source_role:"workspace",source_ref:initialValues!.source_ref,method:"squash"}:
+          next.method === "squash" && next.selected_commits.trim() ? {selected_commits: next.selected_commits.trim().split(/\s+/)} : parseSelection(next.method, next.selected_commits, next.paths))} : mode === "work" ? {destination: "work"} : {}),
+          ...(selection ? {target_role:"workspace",base_oid:initialValues!.base_oid} :
+            formal ? {target_role:next.target_role,...(next.base_oid ? {base_oid:next.base_oid} : {})} : {})});
         setError("");
       } catch { setError(t({en: "Check source syntax, full commit IDs, file paths and test limits.", zh: "请检查来源格式、完整提交号、文件路径及测试时限。"})); }
     }});
@@ -77,6 +96,7 @@ export function PublishDraft({mode, item, busy, status, onFooter, onSubmit, onDi
     <Text bold>{t(mode === "decide" ? {en: "Review the fixed candidate", zh: "审阅固定候选"} : formal ? {en: "Prepare local Formal integration", zh: "准备本地正式整理"} : mode === "plan" ? {en: "Update adoption plan", zh: "调整接手计划"}
       : {en: "Prepare a fixed candidate", zh: "准备固定候选"})}</Text>
 
+    {selection?<Text dimColor wrap="truncate-end">{initialValues!.base_oid || t({en:"Empty tree",zh:"空树基线"})} · {paths.join(", ")}</Text>:null}
     {busy ? <Text>{t({en: "Preparing…", zh: "正在准备…"})}</Text> : null}
     {mode === "migrate" ? <Text>{t({en: "The old record is backed up. Supply its source and target explicitly; old sync/push flags do not verify them.",
       zh: "将备份旧记录。请明确填写来源与目标；旧同步/推送标志不作为验证结果。"})}</Text> : null}

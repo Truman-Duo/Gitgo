@@ -12,13 +12,15 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Literal
 
-from .migrations import OBSERVABILITY_MIGRATIONS, STATE_MIGRATIONS, Migration
+from .migrations import (
+    EXPERIENCE_MIGRATIONS, OBSERVABILITY_MIGRATIONS, STATE_CATALOGUE, STATE_MIGRATIONS, Migration,
+)
 from .models import (
     StorageBlocked,
     StorageCorruptionDetected,
@@ -35,7 +37,8 @@ from .paths import (
 )
 from .redaction import redact_for_persistence
 from .maintenance import StorageLease
-from .protocol import require_legacy_storage_format
+from .protocol import experience_history, require_legacy_storage_format
+from .transactions import migration_transaction
 from .cas_inventory import CasReferenceInventory
 
 
@@ -50,12 +53,17 @@ from .repositories import recovery as _recovery_repository
 from .repositories import worktrees as _worktrees_repository
 from .repositories import retirement as _retirement_repository
 from .repositories import knowledge as _knowledge_repository
+from .repositories import experience as _experience_repository
+from .repositories import experience_pending as _experience_pending
+from .repositories import experience_lifecycle as _experience_lifecycle
+from .repositories import experience_shared as _experience_shared
+from .repositories import experience_use as _experience_use
 from .repositories import observability as _observability_repository
 from .repositories import observation_retention as _observation_retention_repository
 from .repositories import cas_maintenance as _cas_maintenance_repository
 from .repositories import health as _health_repository
 from .repositories import commands as _commands_repository
-from .support import _encode_page_cursor, _decode_page_cursor, validate_sqlite_runtime, _utc_now, _sql_literal, _file_family_bytes, _directory_bytes, _estimate_durable_session_tokens, _durable_context_breakdown, _durable_cache_summary, _validate_sqlite_file_shape, _quick_check, _StorageCursor, _StorageConnection, _MinuteBudget
+from .support import _encode_page_cursor, _decode_page_cursor, validate_sqlite_runtime, _utc_now, _file_family_bytes, _directory_bytes, _estimate_durable_session_tokens, _durable_context_breakdown, _durable_cache_summary, _validate_sqlite_file_shape, _quick_check, _StorageCursor, _StorageConnection, _MinuteBudget
 
 
 DatabaseName = Literal["state", "observability"]
@@ -67,17 +75,48 @@ def _protected_checkpoint_catalogue():
     The selected worker receives immutable schema facts, not a connection or
     an alternate storage path. Stored project schema cannot qualify itself.
     """
-    from contextlib import closing
     from .project_schema import GUARD
     from .batch_sql import SCHEMA
     from .batch_inventory import catalogue
     validate_sqlite_runtime()
     with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
         db.execute("PRAGMA temp_store=MEMORY")
-        StorageRuntime._apply_migrations(db, STATE_MIGRATIONS)
+        StorageRuntime._apply_migrations(db, STATE_CATALOGUE)
         for sql in (*GUARD, *SCHEMA):
             db.execute(sql)
         return catalogue(db)
+
+
+def _enable_wal(connection: sqlite3.Connection) -> None:
+    # On first open, concurrent rollback-journal readers upgrading to WAL
+    # can receive SQLITE_BUSY immediately, without invoking the busy handler.
+    # Retry only this idempotent setup step, before starting any migrations.
+    deadline = time.monotonic() + 5.0
+    delay = 0.01
+    while True:
+        try:
+            mode = connection.execute("PRAGMA journal_mode=WAL").fetchone()
+        except sqlite3.OperationalError as error:
+            if ((getattr(error, "sqlite_errorcode", 0) & 0xFF) != sqlite3.SQLITE_BUSY
+                    or time.monotonic() + delay >= deadline):
+                raise
+            time.sleep(delay)
+            delay = min(0.1, delay * 2)
+        else:
+            if not mode or mode[0] != "wal":
+                raise StorageBlocked("STORAGE_WAL_UNAVAILABLE")
+            return
+
+
+def _run_migration_sql(connection: sqlite3.Connection, sql: str) -> None:
+    """Run trusted migration statements without executescript's implicit commit."""
+    start = 0
+    for index, char in enumerate(sql):
+        if char == ";" and sqlite3.complete_statement(sql[start:index + 1]):
+            connection.execute(sql[start:index + 1])
+            start = index + 1
+    if sql[start:].strip():
+        connection.execute(sql[start:])
 
 
 def validate_in_memory_migrations() -> None:
@@ -87,7 +126,7 @@ def validate_in_memory_migrations() -> None:
     ConfigManager, LRU writer, WAL or migration of a live database is involved.
     """
     validate_sqlite_runtime()
-    for migrations in (STATE_MIGRATIONS, OBSERVABILITY_MIGRATIONS):
+    for migrations in (STATE_MIGRATIONS + EXPERIENCE_MIGRATIONS, OBSERVABILITY_MIGRATIONS):
         connection = sqlite3.connect(":memory:")
         try:
             connection.execute("PRAGMA temp_store=MEMORY")
@@ -195,6 +234,65 @@ def _read_owned_state_object(connection, paths, reference: str, *, maximum: int,
     return payload
 
 
+def _project_list_paths(workspace: str | Path) -> StoragePaths | None:
+    """Use the active project's state root, without opening or pinning a writer."""
+    from .bindings import peek_storage
+    bound = peek_storage(workspace, injected_only=True)
+    if bound is None:
+        return resolve_existing_storage_paths(workspace)
+    bound._ensure_open()
+    paths = bound.paths
+    validate_storage_location(paths.project_root)
+    if (paths.project_root / "project-deleted.json").exists():
+        raise StorageBlocked("PROJECT_DELETED: this project store was explicitly retired")
+    return paths
+
+
+def read_archived_processes(workspace: str | Path) -> list[dict]:
+    """Read just the Bin selection fields. Never create or evict a writer for a list."""
+    from backend.core.sandbox_read import MAX_READ_BYTES
+    validate_sqlite_runtime()
+    paths = _project_list_paths(workspace)
+    if paths is None or not paths.state_db.is_file():
+        return []
+    _validate_sqlite_file_shape(paths.state_db)
+    connection = sqlite3.connect(paths.state_db.resolve().as_uri() + "?mode=ro", uri=True, timeout=.25)
+    try:
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA query_only=ON")
+        connection.execute("BEGIN")
+        if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='process_presentation'").fetchone():
+            return []
+        rows = connection.execute(
+            """SELECT sp.process_id, pp.display_name, s.metadata_ref
+               FROM process_presentation pp JOIN session_processes sp ON sp.process_id=pp.process_id
+               LEFT JOIN sessions s ON s.session_id=sp.session_id
+               WHERE pp.archived=1 AND COALESCE(sp.actor_kind, '') != 'supervisor'
+                 AND COALESCE(sp.role, '') != 'subagent'
+                 AND (sp.parent_process_id IS NOT NULL OR sp.actor_kind IN ('worker', 'reviewer'))
+               ORDER BY sp.created_at, sp.process_id""")
+        result = []
+        remaining = PROJECT_LIST_CLOSEOUT_READ_BYTES
+        for row in rows:
+            name = row["display_name"] or ""
+            if not name and row["metadata_ref"] and remaining:
+                # Older rows have only the original session name. Never read
+                # conversation bodies, repair blobs, or use a name as identity.
+                try:
+                    payload = _read_owned_state_object(connection, paths, str(row["metadata_ref"]),
+                        maximum=min(remaining, MAX_READ_BYTES, StoragePolicy().max_cas_object_bytes))
+                    remaining -= len(payload)
+                    metadata = json.loads(payload)
+                    if isinstance(metadata, dict):
+                        name = str(metadata.get("display_name") or "")
+                except (OSError, StorageBlocked, ValueError):
+                    pass  # Archived identity remains usable without a label.
+            result.append({"process_id": str(row["process_id"]), "display_name": name, "archived": True})
+        return result
+    finally:
+        connection.close()
+
+
 def read_project_list_status(workspace: str | Path) -> dict | None:
     """Read the list projection without constructing a writer runtime.
 
@@ -204,7 +302,7 @@ def read_project_list_status(workspace: str | Path) -> dict | None:
     blocking the project table.
     """
     validate_sqlite_runtime()
-    paths = resolve_existing_storage_paths(workspace)
+    paths = _project_list_paths(workspace)
     if paths is None or not paths.state_db.is_file():
         return None
     _validate_sqlite_file_shape(paths.state_db)
@@ -556,7 +654,10 @@ class StorageRuntime:
         connection.row_factory = sqlite3.Row
         try:
             try:
-                require_legacy_storage_format(connection, migrations)
+                if authoritative:
+                    experience_history(connection)
+                else:
+                    require_legacy_storage_format(connection, migrations)
             except sqlite3.DatabaseError as error:
                 code = getattr(error, "sqlite_errorcode", 0) & 0xFF
                 if code in {sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB}:
@@ -570,7 +671,7 @@ class StorageRuntime:
             if hasattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE"):
                 connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
             connection.execute("PRAGMA busy_timeout=5000")
-            connection.execute("PRAGMA journal_mode=WAL")
+            _enable_wal(connection)
             # Authoritative task/session state favors durability. High-volume,
             # reconstructible observability remains NORMAL to avoid recreating
             # the trace-write amplification failure this subsystem was built to
@@ -586,7 +687,10 @@ class StorageRuntime:
                 connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
             page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
             connection.execute(f"PRAGMA max_page_count={max(1, max_bytes // page_size)}")
-            self._apply_migrations(connection, migrations)
+            if authoritative:
+                self._apply_state_migrations(connection)
+            else:
+                self._apply_migrations(connection, migrations)
             integrity_error = _quick_check(connection)
             if integrity_error:
                 raise StorageCorruptionDetected(str(path), integrity_error)
@@ -619,6 +723,31 @@ class StorageRuntime:
         raise StorageCorruptionDetected(str(path), reason) from error
 
     @staticmethod
+    def _apply_state_migrations(connection: sqlite3.Connection) -> None:
+        """Keep project and shared data in one SQLite transaction domain."""
+        done = experience_history(connection)
+        if done is None:
+            # Earlier development builds committed the entire ordered history.
+            StorageRuntime._apply_migrations(connection, STATE_CATALOGUE)
+            return
+        StorageRuntime._apply_migrations(connection, STATE_MIGRATIONS)
+        if done == len(EXPERIENCE_MIGRATIONS):
+            return
+        with migration_transaction(connection):
+            # Multiple Hosts may have completed setup while we waited.
+            done = experience_history(connection, allow_combined=False)
+            if done == 0:
+                connection.execute("""CREATE TABLE experience_schema_migrations (
+                    version INTEGER PRIMARY KEY, name TEXT NOT NULL,
+                    checksum TEXT NOT NULL, applied_at TEXT NOT NULL)""")
+            for item in EXPERIENCE_MIGRATIONS[done:]:
+                _run_migration_sql(connection, item.sql)
+                connection.execute(
+                    "INSERT INTO experience_schema_migrations(version,name,checksum,applied_at) VALUES(?,?,?,?)",
+                    (item.version, item.name, item.checksum, _utc_now()),
+                )
+
+    @staticmethod
     def _apply_migrations(
         connection: sqlite3.Connection, migrations: Iterable[Migration]
     ) -> None:
@@ -646,27 +775,18 @@ class StorageRuntime:
                         f"Migration checksum mismatch at version {migration.version}"
                     )
                 continue
-            script = (
-                "BEGIN IMMEDIATE;\n"
-                + migration.sql
-                + "\nINSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES("
-                + str(migration.version)
-                + ","
-                + _sql_literal(migration.name)
-                + ","
-                + _sql_literal(migration.checksum)
-                + ","
-                + _sql_literal(_utc_now())
-                + ");\nCOMMIT;"
-            )
-            try:
-                connection.executescript(script)
-            except BaseException:
-                try:
-                    connection.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
-                raise
+            # Another Host can finish this migration between discovery and
+            # writer admission. Validate its committed history under the lock
+            # before applying any SQL (including non-idempotent ALTERs).
+            with migration_transaction(connection):
+                require_legacy_storage_format(connection, migrations)
+                if connection.execute("SELECT 1 FROM schema_migrations WHERE version = ?",
+                                      (migration.version,)).fetchone() is None:
+                    _run_migration_sql(connection, migration.sql)
+                    connection.execute(
+                        "INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES(?, ?, ?, ?)",
+                        (migration.version, migration.name, migration.checksum, _utc_now()),
+                    )
 
     def _ensure_open(self) -> None:
         if self._closed:
@@ -684,9 +804,23 @@ class StorageRuntime:
         )
         try:
             connection.execute("PRAGMA query_only=ON")
-            require_legacy_storage_format(connection, STATE_MIGRATIONS)
+            experience_history(connection)
         finally:
             connection.close()
+
+    @staticmethod
+    def require_core_reader(path: Path, *, state: bool) -> None:
+        """Check live data using the predecessor's admission rules under maintenance."""
+        validate_sqlite_runtime()
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.25)) as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA trusted_schema=OFF")
+            if state:
+                experience_history(db, allow_combined=False)
+            else:
+                require_legacy_storage_format(db, OBSERVABILITY_MIGRATIONS)
+            if db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+                raise StorageCorruptionDetected(str(path), "Rollback integrity check failed")
 
     def set_health_listener(self, listener: Callable[[dict], None] | None) -> None:
         """Replace the event sink after the Daemon queue becomes available."""
@@ -776,9 +910,9 @@ class StorageRuntime:
         'Persist one oversized tool result as a content-addressed object.'
         return _objects_repository.put_tool_result(self, content, process_id=process_id, task_id=task_id, tool_name=tool_name, media_type=media_type)
 
-    def read_tool_result(self, locator: str, *, offset: int=0, max_chars: int=24000, json_pointer: str='', query: str='', owner_process_id: str='') -> dict:
+    def read_tool_result(self, locator: str, *, offset: int=0, max_chars: int=24000, json_pointer: str='', query: str='', owner_process_id: str='', owner_tool_name: str='') -> dict:
         'Read a bounded page from an addressable tool result.'
-        return _objects_repository.read_tool_result(self, locator, offset=offset, max_chars=max_chars, json_pointer=json_pointer, query=query, owner_process_id=owner_process_id)
+        return _objects_repository.read_tool_result(self, locator, offset=offset, max_chars=max_chars, json_pointer=json_pointer, query=query, owner_process_id=owner_process_id, owner_tool_name=owner_tool_name)
 
     def save_custom_tool(self, spec: dict, source: str, *, replace: bool=False) -> dict:
         'Persist one project-scoped authored tool as an immutable version.'
@@ -948,8 +1082,8 @@ class StorageRuntime:
         'Atomically replace History for compatibility imports and tests.'
         return _knowledge_repository.replace_history_records(self, records)
 
-    def load_history_records(self, *, limit: int | None=None) -> list[dict]:
-        return _knowledge_repository.load_history_records(self, limit=limit)
+    def load_history_records(self, *, limit: int | None=None, include_event_id: bool=False) -> list[dict]:
+        return _knowledge_repository.load_history_records(self, limit=limit, include_event_id=include_event_id)
 
     def history_count(self) -> int:
         return _knowledge_repository.history_count(self)
@@ -1003,7 +1137,8 @@ class StorageRuntime:
         return _observability_repository._reserve_observability_write(self, logical, publish_degraded=publish_degraded)
 
     def trace_last_sequence(self, trace_id: str) -> int:
-        return _observability_repository.trace_last_sequence(self, trace_id)
+        return max(_observability_repository.trace_last_sequence(self, trace_id),
+                   _experience_repository.retained_sequence(self, trace_id))
 
     def append_trace_record(self, trace_id: str, record: dict, *, detail: object | None=None) -> dict | None:
         'Persist one bounded trace record in the observability database.'
@@ -1013,8 +1148,11 @@ class StorageRuntime:
         'Bounded read projection of existing events; does not copy them into History.'
         return _observability_repository.read_trace_activity(self, event_types, limit=limit, before=before)
 
-    def read_trace_events(self, trace_id: str, *, after_seq: int=0, limit: int=500, process_id: str='', include_deltas: bool=True) -> dict:
-        return _observability_repository.read_trace_events(self, trace_id, after_seq=after_seq, limit=limit, process_id=process_id, include_deltas=include_deltas)
+    def read_trace_events(self, trace_id: str, *, after_seq: int=0, limit: int=500, process_id: str='',
+                          include_deltas: bool=True, event_type: str='') -> dict:
+        return _observability_repository.read_trace_events(self, trace_id, after_seq=after_seq, limit=limit,
+                                                           process_id=process_id, include_deltas=include_deltas,
+                                                           event_type=event_type)
 
     def read_trace_summary(self, trace_id: str, *, process_id: str='', include_recent: bool=True) -> dict:
         'Return exact semantic-event counts without materializing a verbose trace.'
@@ -1041,6 +1179,156 @@ class StorageRuntime:
 
     def read_trace_detail(self, ref: str) -> object:
         return _observability_repository.read_trace_detail(self, ref)
+
+    def capture_experience(self, trace_id: str, first_seq: int, last_seq: int, reason: str = "") -> dict:
+        return _experience_repository.capture_experience(self, trace_id, first_seq, last_seq, reason)
+
+    def prepare_experience(self, trace_id: str, first_seq: int, last_seq: int, reason: str, *,
+                           nomination: dict | None = None, expected_detail_ref: str | None = None) -> dict:
+        return _experience_repository.capture_experience(self, trace_id, first_seq, last_seq, reason, pending=True,
+                                                         nomination=nomination, expected_detail_ref=expected_detail_ref)
+
+    def capture_experience_document(self, document: dict, text: str, reason: str) -> dict:
+        return _experience_repository.capture_document(self, document, text, reason)
+
+    def prepare_experience_document(self, document: dict, text: str, reason: str, *, nomination: dict) -> dict:
+        return _experience_repository.capture_document(self, document, text, reason, nomination=nomination)
+
+    def list_experience_pending(self, owner: str, kind: str, source_available=None) -> list[dict]:
+        return _experience_pending.list_pending(self, owner, kind, source_available)
+
+    def open_experience_pending(self, owner: str, pending_id: str, version: str) -> dict:
+        return _experience_pending.open_pending(self, owner, pending_id, version)
+
+    def open_experience_capture(self, pending_id: str, version: str) -> dict:
+        return _experience_repository.open_pending_capture(self, pending_id, version)
+
+    def read_experience_capture_source(self, pending_id: str, version: str, seq: int,
+                                       source: int, offset: int) -> dict:
+        return _experience_repository.read_pending_capture_source(self, pending_id, version, seq, source, offset)
+
+    def read_experience_capture_evidence(self, pending_id: str, version: str, *,
+                                         first_seq: int, last_seq: int) -> tuple[list[dict], dict]:
+        return _experience_repository.pending_capture_evidence(
+            self, pending_id, version, first_seq=first_seq, last_seq=last_seq)
+
+    def resolve_experience_capture(self, pending_id: str, version: str, action: str) -> dict:
+        return _experience_repository.resolve_capture(self, pending_id, version, action)
+
+    def revise_experience_capture(self, pending_id: str, version: str, patch: dict) -> dict:
+        return _experience_repository.revise_capture(self, pending_id, version, patch)
+
+    def prepare_experience_use(self, request_id: str, payload: dict, verify_sources) -> dict:
+        return _experience_use.prepare_use(self, request_id, payload, verify_sources)
+
+    def prepare_experience_use_draft(self, selection: dict, question: str, sources: list,
+                                     draft: dict, nomination: dict) -> dict:
+        return _experience_use.prepare_use_draft(self, selection, question, sources, draft, nomination)
+
+    def revise_experience_use_draft(self, pending_id: str, version: str, patch: dict) -> dict:
+        return _experience_use.revise_use_draft(self, pending_id, version, patch)
+
+    def resolve_experience_use(self, pending_id: str, version: str, decision: dict) -> dict:
+        return _experience_use.resolve_use(self, pending_id, version, decision)
+
+    def read_experience_use(self, case_id: str, version: str) -> dict | None:
+        _experience_repository.load_version(self, case_id, version)
+        return _experience_use.read_use(self, case_id)
+
+    def record_experience_correction(self, case_id: str, version: str, selection: dict, reason: str) -> dict:
+        return _experience_use.correct(self, case_id, version, selection, reason)
+
+    def experience_source_state(self, case_id: str, version: str, seq: int, source: int) -> tuple[str, set[str]]:
+        return _experience_use.source_state(self, case_id, version, seq, source)
+
+    def experience_claim_corrected(self, case_id: str, version: str, claim_id: str) -> bool:
+        return _experience_use.claim_corrected(self, case_id, version, claim_id)
+
+    def replay_experience(self, case_id: str, version: str, sequences: set[int] | None = None) -> dict:
+        return _experience_repository.replay_experience(self, case_id, version, sequences)
+
+    def prepare_experience_share(self, owner: str, request_id: str, payload: dict, verify_source) -> dict:
+        return _experience_shared.prepare_share(self, owner, request_id, payload, verify_source)
+
+    def revise_experience_share(self, owner: str, pending_id: str, version: str, payload: dict, verify_source) -> dict:
+        return _experience_shared.revise_share(self, owner, pending_id, version, payload, verify_source)
+
+    def resolve_experience_share(self, owner: str, pending_id: str, version: str,
+                                 action: str, verify_source) -> dict:
+        return _experience_shared.resolve_share(self, owner, pending_id, version, action, verify_source)
+
+    def revoke_experience_share(self, owner: str, share_id: str, version: str,
+                                target_project_id: str | None) -> dict:
+        return _experience_shared.revoke_share(self, owner, share_id, version, target_project_id)
+
+    def search_shared_experiences(self, viewer: str, query: str, limit: int, active_workspaces: set[str],
+                                  source_state, *, include_cold: bool = False,
+                                  model_route: tuple[str, str] | None = None, relation: str = "",
+                                  topics: tuple[str, ...] = (), contrasts=(), model_discoverable=None,
+                                  definitions: frozenset[str] = frozenset()) -> list[dict]:
+        return _experience_shared.search_shared(self, viewer, query, limit, active_workspaces, source_state,
+                                                include_cold=include_cold, model_route=model_route, relation=relation,
+                                                topics=topics, contrasts=contrasts,
+                                                model_discoverable=model_discoverable, definitions=definitions)
+
+    def configure_experience_lifetime(self, case_id: str, version: str, cold: bool | None, retain_until: str | None,
+                                      *, update_deadline: bool) -> dict:
+        return _experience_lifecycle.configure(self, case_id, version, cold, retain_until,
+                                              update_deadline=update_deadline)
+
+    def remove_experience(self, case_id: str, version: str) -> dict:
+        return _experience_lifecycle.remove(self, case_id, version)
+
+    def experience_case_discoverability(self, case_id: str, version: str) -> str:
+        return _experience_repository.case_discoverability(self, case_id, version)
+
+    def removed_experience_sharing(self, case_id: str | None = None) -> list[str]:
+        return _experience_lifecycle.removed_sharing(self, case_id)
+
+    def mark_experience_sharing_cleaned(self, case_id: str) -> None:
+        _experience_lifecycle.mark_sharing_cleaned(self, case_id)
+
+    def forget_experience_views(self, owner: str, case_id: str) -> None:
+        _experience_shared.forget_case(self, owner, case_id)
+
+    def experience_share_source_removed(self, share_id: str, version: str) -> bool:
+        return _experience_shared.source_removed(self, share_id, version)
+
+    def expire_experience_share_drafts(self) -> int:
+        return _experience_pending.expire_pending(self, None, _experience_pending.SHARE)
+
+    def read_shared_experience(self, viewer: str, share_id: str, version: str, active_workspaces: set[str],
+                               *, original: tuple[int, int] | None = None) -> dict:
+        return _experience_shared.read_shared(self, viewer, share_id, version, active_workspaces, original=original)
+
+    def read_experience_share_binding(self, viewer: str, share_id: str, version: str,
+                                      active_workspaces: set[str]) -> tuple[dict, dict, str]:
+        return _experience_shared.read_binding(self, viewer, share_id, version, active_workspaces)
+
+    def outgoing_experiences(self, owner: str, after: tuple[str, str], limit: int) -> dict:
+        from .repositories.experience_outgoing import outgoing
+        return outgoing(self, owner, after, limit)
+
+    def configure_experience_egress(self, owner: str, share_id: str, version: str, target: str, purpose: str,
+                                    provider_id: str, revision: str, *, allow: bool, replace: bool = True) -> dict:
+        return _experience_shared.configure_egress(self, owner, share_id, version, target, purpose,
+                                                  provider_id, revision, allow=allow, replace=replace)
+
+    def authorized_experience_excerpt(self, viewer: str, share_id: str, version: str, purpose: str,
+                                      provider_id: str, revision: str, active_workspaces: set[str], source_state) -> str:
+        return _experience_shared.authorized_excerpt(self, viewer, share_id, version, purpose,
+                                                     provider_id, revision, active_workspaces, source_state)
+
+    def list_experiences(self, *, before: int | None = None, limit: int = 30, include_cold: bool = False,
+                         include_use: bool = False) -> dict:
+        return _experience_repository.list_experiences(self, before=before, limit=limit, include_cold=include_cold,
+                                                      include_use=include_use)
+
+    def open_experience(self, case_id: str) -> dict:
+        return _experience_repository.open_experience(self, case_id)
+
+    def read_experience_source(self, case_id: str, seq: int, source: int, offset: int = 0) -> dict:
+        return _experience_repository.read_experience_source(self, case_id, seq, source, offset)
 
     def record_storage_metric(self, *, force: bool=False) -> bool:
         'Sample physical file-family sizes at a low, monotonic cadence.'
@@ -1072,6 +1360,9 @@ class StorageRuntime:
 
     def maintain_cas(self, *, force: bool=False) -> dict:
         'Bounded mark-and-sweep with a grace period for crash orphans.'
+        _experience_pending.expire_pending(self, self.paths.project_id, _experience_pending.RUN)
+        _experience_pending.expire_pending(self, self.paths.project_id, _experience_pending.USE)
+        _experience_lifecycle.expire_cases(self)
         return _cas_maintenance_repository.maintain_cas(self, force=force)
 
     def _measure(self) -> tuple[int, int, int, int]:

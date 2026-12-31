@@ -2,7 +2,32 @@
 from __future__ import annotations
 
 
-def decision_timeline(ledger: list[dict]) -> list[dict]:
+def approved_stop(message: dict, task_id: str) -> dict | None:
+    """Use only an exact Host pre-launch receipt from this task's message journal."""
+    receipt = message.get("receipt")
+    if (message.get("message_type") != "tool_result" or message.get("role") != "tool"
+            or message.get("is_error") is not True or not isinstance(receipt, dict)
+            or receipt.get("succeeded") is not False or receipt.get("execution_state") != "not_started"
+            or receipt.get("error_code") != "TASK_EXECUTION_POLICY_DENIED"
+            or receipt.get("launch_state") not in (None, "not_started") or receipt.get("native_invocations")):
+        return None
+    proof = receipt.get("approval_before_policy_denial")
+    if not isinstance(proof, dict) or not task_id or proof.get("task_id") != task_id:
+        return None
+    call = proof.get("tool_call_id")
+    decision = proof.get("decision_id")
+    tool = receipt.get("tool_name")
+    revision = proof.get("policy_revision")
+    if (not all(isinstance(key, str) and key for key in (call, decision, tool))
+            or message.get("tool_call_id") != call or message.get("_tool_name") != tool
+            or proof.get("execution_state") != "not_started" or type(revision) is not int or revision < 1
+            or proof.get("user_action") not in ("allow_once", "allow_task")):
+        return None
+    return {"decision_id": decision, "task_id": task_id, "tool_call_id": call, "tool_name": tool,
+            "execution_state": "not_started", "user_action": proof["user_action"], "policy_revision": revision}
+
+
+def decision_timeline(ledger: list[dict], *, stopped: dict[str, dict | None] | None = None) -> list[dict]:
     requests: dict[str, dict] = {}
     answers: dict[str, dict] = {}
     cancellations: dict[str, dict] = {}
@@ -53,6 +78,17 @@ def decision_timeline(ledger: list[dict]) -> list[dict]:
             "decision_cancellation": str(cancellation.get("reason") or "") if cancellation else None,
             "status": "answered" if answer else "cancelled" if cancellation else "awaiting_user",
         })
+        # An answer remains an answer. Its subsequent outcome appears only on
+        # the read-only message, never in the request or its actionable options.
+        stop = stopped.get(identity) if stopped else None
+        permission = request.get("permission_request")
+        if (stop and answer and not cancellation and request.get("kind") == answer.get("kind") == "permission"
+                and identity == stop["decision_id"] and answer.get("approval_grant_id")
+                and request.get("process_id") and request["process_id"] == answer.get("process_id")
+                and request.get("task_id") == answer.get("task_id") == stop["task_id"]
+                and isinstance(permission, dict) and permission.get("tool_name") == stop["tool_name"]
+                and answer.get("selected_action") == stop["user_action"]):
+            cards[-1]["decision_stop"] = {**stop, "process_id": request["process_id"]}
     return sorted(cards, key=lambda item: (
         int(item.get("decision_sequence", 0) or 0), str(item.get("timestamp") or ""),
         str(item.get("message_id") or ""),

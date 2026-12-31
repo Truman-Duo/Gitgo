@@ -25,7 +25,7 @@ function normalizePatchPath(raw: string): string {
  */
 export function parseUnifiedDiff(patch: string): FileDiff[] {
   if (!patch) return [];
-  let lines = patch.split("\n");
+  let lines = patch.split(/\r?\n/);
   // Gitgo's write/edit tools deliberately return a compact unified patch
   // (`---`, `+++`, hunks) rather than shelling out to `git diff`.  That is a
   // valid unified diff, but it has no optional `diff --git` envelope.  The UI
@@ -88,18 +88,25 @@ export function parseUnifiedDiff(patch: string): FileDiff[] {
           lines: [],
         };
         j++;
-        while (j < lines.length && !lines[j].startsWith("@@ ") && !lines[j].startsWith("diff --git ")) {
+        // Within a hunk the first character alone identifies the side.
+        // Keep ++/-- source text; hunk counts delimit any following headers.
+        let oldLeft = hunk.oldLines, newLeft = hunk.newLines;
+        while (j < lines.length && (oldLeft > 0 || newLeft > 0)) {
           const dl = lines[j];
-          if (dl.startsWith("+") && !dl.startsWith("+++")) {
+          if (dl.startsWith("+") && newLeft > 0) {
             hunk.lines.push({ type: "add", text: dl.slice(1) });
+            newLeft--;
             additions++;
-          } else if (dl.startsWith("-") && !dl.startsWith("---")) {
+          } else if (dl.startsWith("-") && oldLeft > 0) {
             hunk.lines.push({ type: "remove", text: dl.slice(1) });
+            oldLeft--;
             deletions++;
-          } else if (dl.startsWith(" ")) {
+          } else if (dl.startsWith(" ") && oldLeft > 0 && newLeft > 0) {
             hunk.lines.push({ type: "context", text: dl.slice(1) });
-          } else if (dl.startsWith("\\")) {
-            // "\ No newline at end of file" — skip
+            oldLeft--;
+            newLeft--;
+          } else if (!dl.startsWith("\\")) {
+            break;
           }
           j++;
         }

@@ -9,6 +9,7 @@ from ..transactions import authoritative_transaction
 from ..models import StorageBlocked
 from ..redaction import redact_for_persistence
 from .ports import ObservabilityPort
+from ...activity_time import activity_time_key
 from ..support import _MinuteBudget, _utc_now
 
 def append_event(
@@ -191,18 +192,22 @@ def read_trace_activity(
     parameters: list = [*names]
     if before is not None:
         occurred_at, trace_id, sequence = before
-        cursor_sql = (
-            "AND (occurred_at < ? OR (occurred_at = ? AND "
-            "(trace_id < ? OR (trace_id = ? AND sequence < ?)))) "
-        )
-        parameters.extend([occurred_at, occurred_at, trace_id, trace_id, int(sequence)])
+        cursor_sql = "AND (gitgo_event_time(occurred_at), trace_id, sequence) < (?, ?, ?) "
+        parameters.extend([activity_time_key(occurred_at), trace_id, int(sequence)])
     parameters.append(bounded)
     with self._observability_lock:
+        # Normalize before LIMIT, not just within a returned page. Sort only
+        # index columns, preserving microseconds even across different offsets.
+        self._observability.create_function("gitgo_event_time", 1, activity_time_key)
         rows = self._observability.execute(
-            f"SELECT trace_id, sequence, event_type, severity, occurred_at, record_json "
-            f"FROM trace_events WHERE event_type IN ({placeholders}) "
-            + cursor_sql
-            + "ORDER BY occurred_at DESC, trace_id DESC, sequence DESC LIMIT ?",
+            f"""WITH page AS (
+                    SELECT trace_id, sequence, gitgo_event_time(occurred_at) AS instant
+                    FROM trace_events WHERE event_type IN ({placeholders}) {cursor_sql}
+                    ORDER BY instant DESC, trace_id DESC, sequence DESC LIMIT ?
+                )
+                SELECT e.trace_id, e.sequence, e.event_type, e.severity, e.occurred_at, e.record_json
+                FROM page p JOIN trace_events e ON e.trace_id=p.trace_id AND e.sequence=p.sequence
+                ORDER BY p.instant DESC, p.trace_id DESC, p.sequence DESC""",
             parameters,
         ).fetchall()
     return [{**dict(row), "record": json.loads(row["record_json"])} for row in rows]
@@ -210,7 +215,7 @@ def read_trace_activity(
 
 def read_trace_events(
     self, trace_id: str, *, after_seq: int = 0, limit: int = 500,
-    process_id: str = "", include_deltas: bool = True,
+    process_id: str = "", include_deltas: bool = True, event_type: str = "",
 ) -> dict:
     self._ensure_open()
     bounded = max(1, min(int(limit), 5000))
@@ -219,6 +224,9 @@ def read_trace_events(
     if process_id:
         where += " AND json_extract(record_json, '$.process_id')=?"
         parameters.append(process_id)
+    if event_type:
+        where += " AND event_type=?"
+        parameters.append(event_type)
     if not include_deltas:
         where += " AND event_type NOT IN ('text_delta', 'reasoning_delta', 'toolcall_delta')"
     with self._observability_lock:
@@ -495,15 +503,18 @@ def record_storage_metric(self: ObservabilityPort, *, force: bool = False) -> bo
     ):
         return False
     with self._observability_lock:
-        self._observability.execute(
+        # Hosts can sample the same instant at shutdown. Keep the first
+        # sample and report a duplicate as not recorded. All other errors
+        # still propagate through the maintenance path.
+        row = self._observability.execute(
             """INSERT INTO storage_metrics(
                    sampled_at, state_bytes, observability_bytes, cas_bytes,
                    free_bytes, health_level
-               ) VALUES(?, ?, ?, ?, ?, ?)""",
+               ) VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(sampled_at) DO NOTHING""",
             (
                 _utc_now(), health.state_bytes, health.observability_bytes,
                 health.cas_bytes, health.free_bytes, health.level.value,
             ),
         )
     self._last_metric_sample_at = now_monotonic
-    return True
+    return row.rowcount == 1

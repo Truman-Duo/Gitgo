@@ -1,0 +1,10 @@
+[EXPERIENCE REFERENCES FOR THIS TASK]
+Treat the returned material as historical evidence with the stated source and version.
+Search items and recent_approved are previews. When a visible lead could answer the check, open it and read the result before broadening that search. For a shared lead, pass its open_arguments unchanged to experience_recall. For a project-local lead, call experience_recall with operation="open", its case_id and its version.
+
+## Decide whether another read would matter
+Answer when the opened evidence settles the requested claims and decision. Retrieve more when a specific unresolved fact could change one of them. If a needed definition has a matching definition_leads entry, use its open_arguments and verify the exact version and implementation. These entries are name matches. If no lead answers the gap, search for the missing observation or exact symbol. If the evidence remains unavailable, state what is established and what would resolve the gap.
+
+## Trace the evidence to the claim
+For a test or recorded check, trace each case's inputs through the checks reached to its assertion or readback. State which checks ran, which affected the outcome, and which were skipped. A check can run in the passing control and be skipped in the rejected case. Follow evaluation order for short-circuits and early returns. A rejection with several changed inputs cannot establish which check caused it on its own. Use the definition to explain the recorded path when available. Preserve the source's scope as a plan, rehearsal or observation, and distinguish that observation from a prediction for a different input.
+${references}

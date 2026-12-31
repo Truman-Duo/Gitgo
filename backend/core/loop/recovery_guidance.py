@@ -92,6 +92,7 @@ def append_native_recovery(result, blockers):
     instructions = load_prompt("guidance/sandbox.md")
     instruction = _section(instructions, heading) or _section(instructions, "Current outcome requires reconciliation")
     facts["guidance_ref"] = guidance_reference(code if definition else "sandbox")
+    facts["guidance"] = instruction.strip()[:2400]
     result.diagnostics["native_recovery"] = facts
     result.formatted += render_prompt("runtime/native_recovery",
         facts=json.dumps(facts, ensure_ascii=False, separators=(",", ":")), instruction=instruction.strip())

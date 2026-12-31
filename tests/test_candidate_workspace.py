@@ -27,7 +27,45 @@ def test_excessive_private_environment_refuses_before_allocation(tmp_path_factor
         allocate_candidate_workspace(paths, "document")
     assert not state.exists()
     with pytest.raises(SandboxDenied, match="startup limit"):
-        child_environment_paths(base / ("x" * 180))
+        # Also over limit when the CI runner uses a short temp root.
+        child_environment_paths(base / ("x" * 230))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows startup limit")
+def test_generated_cache_fits_long_private_workspace(tmp_path_factory, monkeypatch):
+    from pathlib import Path
+    from backend.core.sandbox import prepare_child_environment
+
+    base = tmp_path_factory
+    stage = base / "r"
+    previous = stage / ".gitgo" / "sandbox" / "home" / "Local" / "ModuleAnalysisCache"
+    # Reproduce a real 262-unit private cache path. No user path may be
+    # truncated, moved to a shared directory, or replaced with a short alias.
+    stage = base / ("r" + "x" * (262 - len(str(previous).encode("utf-16-le")) // 2))
+    stage.mkdir()
+    folders = child_environment_paths(stage)
+    for key in (*folders, "PSModuleAnalysisCachePath"):
+        monkeypatch.setenv(key, os.environ.get(key, ""))
+    prepare_child_environment(str(stage))
+    cache = Path(os.environ["PSModuleAnalysisCachePath"])
+    assert cache.parent == folders["LOCALAPPDATA"] and cache.parent.is_dir()
+    assert cache.is_relative_to(stage) and len(str(cache).encode("utf-16-le")) // 2 < 260
+    assert Path(os.environ["TEMP"]) == stage / ".gitgo" / "sandbox" / "home" / "Temp"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows startup limit")
+def test_private_startup_limit_counts_utf16_units(tmp_path_factory):
+    base = tmp_path_factory
+    # A supplementary character occupies two UTF-16 units. The boundary
+    # includes the trailing NUL even on long-path-aware Python builds.
+    first = base / "r"
+    cache = child_environment_paths(first)["LOCALAPPDATA"] / "PSCache.bin"
+    padding = 259 - len(str(cache).encode("utf-16-le")) // 2
+    child_environment_paths(base / ("r" + "x" * padding))
+    with pytest.raises(SandboxDenied, match="startup limit"):
+        child_environment_paths(base / ("r" + "x" * (padding - 1) + "\U0001f4c1"))
+    with pytest.raises(SandboxDenied, match="startup limit"):
+        child_environment_paths(base / ("r" + "x" * (padding + 1)))
 
 
 def test_rejects_private_root_inside_formal_workspace(tmp_path_factory):

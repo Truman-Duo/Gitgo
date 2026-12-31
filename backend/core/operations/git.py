@@ -12,6 +12,20 @@ from backend.models import IncomingChange
 from .models import CommitInfo
 
 
+_FORMAL_PREFIX = re.compile(r"^\[[A-Z0-9]+-\d+\]\s*")
+_TYPE_AND_SCOPE = re.compile(r"([\w-]+(?:/[\w-]+)*)(?:\(([^()]*)\))?")
+
+
+def parse_commit_type_and_scope(message: str | None) -> tuple[str, str | None]:
+    """Read type and optional scope from a numbered or unnumbered commit title."""
+    if not isinstance(message, str):
+        return "unknown", None
+    title = next((line for line in message.splitlines() if line.strip() and not line.startswith("#")), "")
+    label, separator, _ = _FORMAL_PREFIX.sub("", title.strip()).partition(":")
+    match = _TYPE_AND_SCOPE.fullmatch(label.strip()) if separator else None
+    return (match[1], match[2]) if match else ("unknown", None)
+
+
 def get_git_log(
     repo_path: str | Path = "",
     since_hash: Optional[str] = None,
@@ -31,7 +45,6 @@ def get_git_log(
     )
 
     commits: list[CommitInfo] = []
-    prefix_pattern = re.compile(r"^\[[A-Z0-9]+-\d+\]\s*")
     type_pattern = re.compile(
         r"^(feat|fix|docs|style|refactor|perf|test|chore)"
         r"(?:\(([^)]*)\))?:\s*(.*)"
@@ -47,7 +60,7 @@ def get_git_log(
         s = parts[1]
         body = parts[2] if len(parts) > 2 else ""
 
-        s_clean = prefix_pattern.sub("", s)
+        s_clean = _FORMAL_PREFIX.sub("", s)
         m = type_pattern.match(s_clean)
         if m:
             ctype = m.group(1)

@@ -14,7 +14,7 @@ import {
   padEndWidth,
 } from "../theme/index.js";
 import { useScrollInput } from "../input/runtime.js";
-import { agentLabel } from "../daemon/agentLabels.js";
+import { processNames } from "../daemon/agentLabels.js";
 import {SelectionRow, SelectionText, TableHeaderText} from "./Selection.js";
 
 type Props = {
@@ -22,6 +22,8 @@ type Props = {
   loopData: LoopData;
   cols: number;
   selIdx: number;
+  onSelectProcess?: (index: number) => void;
+  onActivateProcess?: (id: string) => void;
   idsRef?: { current: string[] };
   onStatusUpdate?: (text: string) => void;
 };
@@ -103,6 +105,24 @@ export function buildTopology(
   }));
 }
 
+// A poll can reorder rows before or during a command. Track the chosen
+// assistant until the user moves selection. An in-progress command never
+// inherits the row of an assistant that has disappeared.
+export function useProcessSelection(
+  project: string | null, ids: string[], index: number, editing: boolean,
+): number {
+  const selected = useRef<{project: string | null; index: number; id?: string} | null>(null);
+  const previous = selected.current?.project === project ? selected.current : null;
+  const follow = previous && (editing || previous.index === index);
+  const match = follow && previous.id ? ids.indexOf(previous.id) : -1;
+  const row = match >= 0 || (editing && previous) ? match
+    : Math.min(Math.max(0, index), Math.max(0, ids.length - 1));
+  useLayoutEffect(() => {
+    if (row >= 0) selected.current = {project, index, id: ids[row]};
+  }, [project, index, ids, row]);
+  return row;
+}
+
 export function visibleBProcesses(
   processes: Record<string, ProcessInfo>,
 ): TopologyNode[] {
@@ -169,6 +189,7 @@ export const ProcessList = memo(function ProcessList({
   loopData,
   cols: _cols,
   selIdx,
+  onSelectProcess, onActivateProcess,
   idsRef,
   onStatusUpdate,
 }: Props) {
@@ -180,7 +201,10 @@ export const ProcessList = memo(function ProcessList({
   const restoreViewport = useRef(true);
   const currentViewport = useRef({project, selected: "", width: w, top: 0});
   const { processes, recoveryAvailable, storage } = loopData;
+  const partial = Boolean(storage?.projection_errors?.some(({surface}) =>
+    surface==="storage_open" || surface==="project_b_processes" || surface==="daemon_loop_status"));
 
+  const names = useMemo(()=>processNames(processes,t),[processes,t]);
   const flatList = useMemo(() => {
     // /processlist is the project-wide B registry, not a task-run view. Keep
     // every worker/reviewer state across tasks and exclude all A supervisors.
@@ -222,7 +246,8 @@ export const ProcessList = memo(function ProcessList({
     if(!onStatusUpdate)return;
     const pending=flatList.filter(p=>p.status==="awaiting_user").length;
     const blocked=flatList.filter(p=>["blocked","failed","timed_out","orphaned","closeout_failed"].includes(processDisplayStatus(p))).length;
-    const parts=[t({en:`${flatList.length} subprocess executions`,zh:`${flatList.length} 次子进程执行`})];
+    const parts=[partial ? t({en:"Subprocess list incomplete",zh:"子进程列表不完整"}) :
+      t({en:`${flatList.length} subprocess execution${flatList.length===1?"":"s"}`,zh:`${flatList.length} 次子进程执行`})];
     if(runningCount)parts.push(t({en:`${runningCount} working`,zh:`${runningCount} 个工作中`}));
     if(waitingCount-pending)parts.push(t({en:`${waitingCount-pending} waiting`,zh:`${waitingCount-pending} 个等待中`}));
     if(pending)parts.push(t({en:`${pending} awaiting input`,zh:`${pending} 个待答复`}));
@@ -230,7 +255,7 @@ export const ProcessList = memo(function ProcessList({
     if(storage?.level&&storage.level!=="ok")parts.push(t({en:"Storage: ",zh:"存储："})+label(storage.level,t));
     if(recoveryAvailable.length)parts.push(t({en:`${recoveryAvailable.length} recovery candidates`,zh:`${recoveryAvailable.length} 项待恢复`}));
     onStatusUpdate(parts.join(" · "));
-  },[flatList,runningCount,waitingCount,recoveryAvailable.length,storage?.level,onStatusUpdate,t]);
+  },[flatList,runningCount,waitingCount,recoveryAvailable.length,storage?.level,partial,onStatusUpdate,t]);
 
   const statusWidth = w<64?8:12;
   const nameWidth = Math.max(8,Math.min(Math.floor(w*0.55),w-statusWidth-3));
@@ -255,21 +280,24 @@ export const ProcessList = memo(function ProcessList({
             {asset.name} · {assetMaintenanceLabel(asset,t)}
           </Text>
         )}
-        {flatList.length === 0 ? <Text dimColor>{t({en:"No subprocesses.",zh:"暂无子进程。"})}</Text> : null}
+        {flatList.length === 0 ? <Text dimColor>{t(loopData.loading ? {en:"Loading subprocesses…",zh:"正在读取子进程…"} :
+          partial || loopData.error ? {en:"Subprocesses could not be loaded.",zh:"暂时无法读取子进程。"} : {en:"No subprocesses.",zh:"暂无子进程。"})}</Text> : null}
         {flatList.map((process, index) => {
           const dot = statusDot(processStatusToDot(processDisplayStatus(process)));
           const active = index === selIdx;
           const deps = dependencies(process);
           const previous = flatList[index - 1];
-          const title = `${process.tree_prefix || ""}${process.process_id.slice(0, 6)} ${agentLabel(process)}`;
+          const title = (process.tree_prefix || "") + names.get(process.process_id);
           return (
             <React.Fragment key={process.process_id}>
               {previous?.owner_group !== process.owner_group ? (
                 <Text dimColor>
-                  {t({en:"Main process / task",zh:"主进程 / 任务"})} {String(process.owner_group).slice(0, 8)}
+                  {names.get(process.owner_group || "") ?? t({en:"Main process / task",zh:"主进程 / 任务"})}
                 </Text>
               ) : null}
-              <SelectionRow selected={active} ref={active ? selectedRow : undefined} flexDirection="row">
+              <SelectionRow selected={active} ref={active ? selectedRow : undefined} flexDirection="row"
+                onSelect={onSelectProcess ? () => onSelectProcess(index) : undefined}
+                onActivate={onActivateProcess ? () => onActivateProcess(process.process_id) : undefined}>
                 <SelectionText>
                   <Text color={dot.color}>● </Text>
                   {padEndWidth(
@@ -285,7 +313,7 @@ export const ProcessList = memo(function ProcessList({
                     : deps.length
                       ? `← ${deps
                           .slice(0, 2)
-                          .map((id) => id.slice(0, 6))
+                          .map((id) => names.get(id) ?? t({en:"Unavailable",zh:"不可用"}))
                           .join(
                             ", ",
                           )}${deps.length > 2 ? ` +${deps.length - 2}` : ""}`

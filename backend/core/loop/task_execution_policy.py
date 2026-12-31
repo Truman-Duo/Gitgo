@@ -7,6 +7,7 @@ from . import mechanism_lifecycle as lifecycle
 
 _NAME = re.compile(r"[a-zA-Z][a-zA-Z0-9_.-]{0,95}\Z")
 _ACTIONS = {"deny", "ask", "manual_exempt"}
+_POLICY_FIELDS = frozenset({"include_children", "allow_only", "rules"})
 _CONTROL = frozenset({"complete_task", "complete_supervision", "complete_review", "status",
     "task_mechanism", "harness_mechanism", "request_permission", "request_user_decision",
     "decision_evidence", "tool_result_open", "capability_status", "declare_task_contract",
@@ -31,8 +32,8 @@ def _literal(value):
 
 
 def _validate(parameters):
-    fields = {"include_children", "allow_only", "rules"}
-    if (type(parameters) is not dict or not fields <= parameters.keys() or parameters.keys() - fields - {"status"}
+    if (type(parameters) is not dict or not _POLICY_FIELDS <= parameters.keys()
+            or parameters.keys() - _POLICY_FIELDS - {"status"}
             or type(parameters["include_children"]) is not bool or type(parameters["rules"]) is not list
             or len(parameters["rules"]) > 32):
         raise ValueError("TASK_EXECUTION_POLICY_INVALID")
@@ -53,18 +54,25 @@ def _validate(parameters):
             raise ValueError("TASK_EXECUTION_POLICY_INVALID_ARGUMENTS")
 
 
+_ALLOWLIST_HELP = (
+    " allow_only lists tool names, never file paths. Omit it to keep the current tool range. "
+    "对照常处理的文件不新增规则。例如只要求 read_file 在读某文件时先问，就把该文件路径写入这条 ask 规则的 arguments.path。"
+)
+
+
 def _validate_targets(parameters, catalog):
     from jsonschema import Draft202012Validator
 
-    def require_tool(name):
+    def require_tool(name, *, allowlist=False):
         if name not in catalog:
             raise InvalidPolicyTarget("TASK_EXECUTION_POLICY_UNKNOWN_TOOL",
-                f"{name} is not in the installed tool catalog. Check the exact name through capability_status.",
+                f"{name} is not in the installed tool catalog. Check the exact name through capability_status."
+                + (_ALLOWLIST_HELP if allowlist else ""),
                 tool=name)
         return catalog[name]
 
     for name in parameters["allow_only"] or ():
-        require_tool(name)
+        require_tool(name, allowlist=True)
     for rule in parameters["rules"]:
         name = rule["tool"]
         schema = require_tool(name).parameters
@@ -104,19 +112,114 @@ def manage(process, task_id, operation, expected_revision, store):
         return describe(activate(process, task_id, {**params, "status": status}, expected_revision, store))
 
 
+def proposal_correction(code, change=None):
+    """Only known pre-decision validation failures can promise no change."""
+    correction = {
+        "TASK_EXECUTION_POLICY_INVALID":
+            "Use only include_children (boolean), allow_only (list or null) and rules (up to 32) "
+            "inside execution_policy. Supply at least one field. Omit description and other commentary.",
+        "TASK_EXECUTION_POLICY_INVALID_ALLOWLIST":
+            "Use null for the default tool range or list up to 80 distinct registered tool names." + _ALLOWLIST_HELP,
+        "TASK_EXECUTION_POLICY_INVALID_RULE":
+            "Each rule needs a business tool name and an action (ask, deny or manual_exempt). "
+            "Only arguments is optional. Never target a control tool. "
+            "“照常”无需添加 allow 规则。只提交需要的条件，保留已有规则。",
+        "TASK_EXECUTION_POLICY_INVALID_ARGUMENTS":
+            "Match up to eight named public arguments by exact values. Do not use path patterns.",
+    }.get(code)
+    if not correction:
+        return None
+    if type(change) is dict and code == "TASK_EXECUTION_POLICY_INVALID":
+        extra = sorted(key for key in change if _name(key) and key not in _POLICY_FIELDS)
+        if extra:
+            # Name the rejected keys, never include their values or infer a
+            # different scope by silently dropping them from a live proposal.
+            correction = "Unexpected fields in execution_policy: " + ", ".join(extra[:4]) + ". " + correction
+            if "exceptions" in extra:
+                correction += (" No exceptions field or allow action. “其他照常”不需要新增例外。"
+                               "保留已有规则，只对需要改变的对象新增条件。")
+            correction += " If a rejected field affects scope, ask before narrowing it."
+    return f"No rule changed. {correction} Resubmit one proposal alone and wait for acceptance before work."
+
+
+def can_propose(process):
+    return bool(not getattr(process, "parent_id", True) and getattr(process, "actor_kind", None) == "supervisor"
+                and getattr(process, "active_task_id", None))
+
+
+def needs_policy_repair(process):
+    """A failed proposal is unresolved work, never a rule or a grant.
+
+    Use the task's existing Host journal across recovery and compaction.
+    A clarification, a mode change or a different task cannot resolve it.
+    """
+    if not can_propose(process):
+        return False
+    for item in reversed(process.session.host_ledger):
+        if item.get("task_id") != process.active_task_id or item.get("process_id") != process.process_id:
+            continue
+        if (item.get("event") == "user_decision_received" and item.get("kind") == "execution_policy"
+                and item.get("decision_id") and item.get("selected_action") in ("apply", "cancel")):
+            return False
+        if item.get("event") == "execution_policy_proposal_incomplete":
+            # Direct revision changes from the user's task controls also count.
+            revision = (projection(process) or {}).get("revision", 0)
+            return revision <= item["revision"]
+    return False
+
+
+def mark_proposal_incomplete(process, execution_id, index):
+    if not can_propose(process):
+        return False
+    if needs_policy_repair(process):
+        return True
+    process.session.host_ledger.append({
+        "event": "execution_policy_proposal_incomplete",
+        "task_id": process.active_task_id, "process_id": process.process_id,
+        "execution_id": execution_id, "call_index": index,
+        "revision": (projection(process) or {}).get("revision", 0),
+    })
+    return True
+
+
+def misplaced_read_rule(call):
+    """Recognize only structured rule fields, never user text or path values."""
+    name, args = call.get("name"), call.get("args")
+    if name == "request_permission" and isinstance(args, dict):
+        name, args = args.get("tool_name"), args.get("arguments")
+    if name not in ("read_file", "document_open", "list_files", "search_text") or not isinstance(args, dict):
+        return None
+    if ("execution_policy" in args or args.get("operation") == "propose_execution_policy"
+            or _POLICY_FIELDS.intersection(args)):
+        return name, args, None
+    action = args.get("action")
+    if isinstance(action, str) and action in _ACTIONS:
+        return name, args, action
+    return None
+
+
+def repair_call(call):
+    """Keep correction, discovery and clarification available without effects."""
+    if call["name"] == "task_mechanism":
+        args = call.get("args")
+        return isinstance(args, dict) and args.get("operation") in ("status", "propose_execution_policy")
+    return call["name"] in ("capability_status", "request_user_decision", "decision_evidence")
+
+
 def propose(process, change, catalog):
-    if process.parent_id or process.actor_kind != "supervisor" or not process.active_task_id:
+    if not can_propose(process):
         raise ValueError("TASK_EXECUTION_POLICY_OWNER_REQUIRED")
     from .decision_support import create_user_decision
     with lifecycle.fence(process):
         previous = lifecycle.snapshot(process, DEFINITION, task_id=process.active_task_id)
-        if type(change) is not dict or not change or set(change) - {"include_children", "allow_only", "rules"}:
+        if type(change) is not dict or not change or set(change) - _POLICY_FIELDS:
             raise ValueError("TASK_EXECUTION_POLICY_INVALID")
         original = previous["parameters"]
         retained = original if original.get("status") != "deleted" else dict(DEFINITION.default_parameters)
         candidate = {**retained, **change, "status": "enabled"}
         _validate(candidate)
-        if candidate == {"status": "enabled", **original}:
+        # During repair even an unchanged proposal needs an explicit choice.
+        if candidate == {"status": "enabled", **original} and not needs_policy_repair(process):
             return {"execution_policy": describe(previous), "changed": False}
         _validate_targets(candidate, catalog)
         from .tool_surface import _select_authorized_tools
@@ -143,6 +246,8 @@ def propose(process, change, catalog):
         before = "No active rules" if original.get("status") in {"disabled", "deleted"} else lines(original)
         visible_rules = [rule for rule in candidate["rules"]
             if candidate["allow_only"] is None or rule["tool"] in candidate["allow_only"]]
+        named_read = any(rule["tool"] == "read_file" and "path" in rule.get("arguments", {})
+                         for rule in visible_rules)
         sample_rule = next((rule for rule in visible_rules if rule.get("arguments")),
                            visible_rules[0] if visible_rules else None)
         example = ({"tool": sample_rule["tool"], "arguments": sample_rule.get("arguments") or None} if sample_rule else None)
@@ -150,6 +255,13 @@ def propose(process, change, catalog):
         if example:
             match = json.dumps(example["arguments"], ensure_ascii=False) if example["arguments"] else "(any arguments)"
             question += f'\nExample matching one rule: {example["tool"]} {match}'
+            if named_read:
+                question += ("\nA path rule for read_file covers only this tool with the exact path spelling and other "
+                             "listed values. Other tools and other spellings for the same file follow their own permissions. "
+                             "Apply the displayed scope?")
+            elif example["arguments"]:
+                question += ("\nThis rule matches calls to the named tool when every listed argument has the exact value shown. "
+                             "Other calls follow their own rules and permissions.")
         if not_mounted:
             question += ("\nUnavailable on the current process: " + ", ".join(not_mounted)
                 + ". These rules apply if the tool is mounted in the selected task scope.")
@@ -160,7 +272,7 @@ def propose(process, change, catalog):
             "options": [labels, cancel], "allow_free_form": False}, display_template="task_execution_policy",
             display_context={"task_id": process.active_task_id, "revision": previous["revision"],
                 "parameters": candidate, "previous_parameters": original,
-                "not_mounted_tools": not_mounted, "match_example": example})
+                "not_mounted_tools": not_mounted, "match_example": example, "has_named_read_rule": named_read})
         return {"status": "awaiting_user", "decision_id": decision["decision_id"], "changed": False}
 
 

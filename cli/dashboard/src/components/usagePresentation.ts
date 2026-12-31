@@ -1,5 +1,30 @@
 /** Views over recorded usage/trace facts. Missing timing or billing stays unknown. */
 import type {Copy} from "../ui/pageContract.js";
+/** Local labels are shared by the waterfall and its request list. Keep opaque
+ * process keys for joins only and omit the column for a single actor. */
+export function usageProcessLabels(events:readonly {process_id?:string;event:string}[], t:(copy:Copy)=>string) {
+  const ids=new Set(events.filter(e=>e.event.startsWith("provider_") || e.event.startsWith("tool_"))
+    .map(e=>e.process_id || "main"));
+  return new Map([...ids].map((id,index)=>[id,t({en:`P${index+1}`,zh:`进程${index+1}`})]));
+}
+
+export function usageTime(value:unknown,t:(copy:Copy)=>string) {
+  const date=new Date(String(value || ""));
+  return Number.isFinite(date.getTime()) ? date.toLocaleString() : t({en:"Time not recorded",zh:"未记录时间"});
+}
+
+export function usageUnavailable(error:string,t:(value:Copy)=>string) {
+  const missing=/^Workspace does not exist(?:: (.+))?$/.exec(error);
+  if(missing)return t({en:error,zh:"工作区不存在"+(missing[1]?" · "+missing[1]:"")});
+  return t({en:`Unavailable: ${error}`,zh:`不可用：${error}`});
+}
+
+/** The same usage endpoint can return a successful envelope with a per-project failure. */
+export function checkProjectUsage(data:{projects?:Array<{project:string;error?:string}>},project:string,t:(value:Copy)=>string){
+  const issue=data.projects?.find(row=>row.project===project)?.error;
+  if(issue)throw new Error(usageUnavailable(issue,t));
+}
+
 export type WaterfallRow = {
   id: string;
   process: string;

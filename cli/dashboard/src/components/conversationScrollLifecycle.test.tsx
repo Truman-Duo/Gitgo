@@ -31,6 +31,15 @@ for(const verbose of [false,true])test(`full App scrolling survives empty-to-hyd
  const nodes=(node:any):any[]=>[node,...(node.childNodes||[]).flatMap(nodes)];
  const viewport=()=>nodes(ink.rootNode).find(n=>n.style?.overflowY==="scroll"&&n.scrollHeight>n.scrollViewportHeight);
  const frame=()=>{const s=ink.frontFrame.screen;return Array.from({length:s.height},(_,y)=>Array.from({length:s.width},(_,x)=>cellAt(s,x,y)?.char||" ").join("")).join("\n");};
+ // Ink drains a wheel burst across multiple frames. A loaded event loop
+ // may still have a signed delta at the first observation. Wait only for
+ // that actual work, never for an expected destination or a new input.
+ const waitForDrain=async (first:number)=>{
+  const deadline=performance.now()+500;
+  await wait(first);
+  while(viewport()?.pendingScrollDelta && performance.now()<deadline)await wait(10);
+  expect(viewport().pendingScrollDelta || 0).toBe(0);
+ };
  let pulse:any;
  try{
   ink.setAltScreenActive(true);ink.onRender();await wait(80);stdin.write("\r");await wait(60);expect(release).toBeDefined();
@@ -39,11 +48,12 @@ for(const verbose of [false,true])test(`full App scrolling survives empty-to-hyd
   // Initial history now opens at the latest reply. Read back to its start
   // before exercising the original down/up reversal through real wheel input.
   const initial=viewport(),rewind=Math.ceil((initial.scrollHeight-initial.scrollViewportHeight)/3)+1;
-  stdin.write('\x1b[<64;40;9M'.repeat(rewind));await wait(180);
+  stdin.write('\x1b[<64;40;9M'.repeat(rewind));await waitForDrain(180);
+  expect(viewport().scrollTop).toBeLessThan(2);
   expect(viewport().renderedScrollTop).toBeLessThan(2);
   let previous=performance.now();pulse=setInterval(()=>{const now=performance.now();gaps.push(now-previous);previous=now;},10);
   for(let i=0;i<50;i++){stdin.write("\x1b[<65;40;9M");await wait(5);}
-  await wait(120);const down=viewport();expect(down.scrollTop).toBeGreaterThan(down.scrollViewportHeight*2);
+  await waitForDrain(120);const down=viewport();expect(down.scrollTop).toBeGreaterThan(down.scrollViewportHeight*2);
   expect(Math.abs(down.scrollTop-down.renderedScrollTop)).toBeLessThan(2);
   const downTop=down.scrollTop,downPaint=down.renderedScrollTop;
   const screen=ink.frontFrame.screen;let readable=0;
@@ -52,7 +62,7 @@ for(const verbose of [false,true])test(`full App scrolling survives empty-to-hyd
   }
   expect(readable).toBeGreaterThan(5);
   for(let i=0;i<50;i++){stdin.write("\x1b[<64;40;9M");await wait(5);}
-  await wait(120);const up=viewport();expect(up.scrollTop).toBeLessThan(2);expect(up.renderedScrollTop).toBeLessThan(2);
+  await waitForDrain(120);const up=viewport();expect(up.scrollTop).toBeLessThan(2);expect(up.renderedScrollTop).toBeLessThan(2);
   stdin.write("draft is still responsive");await wait();expect(frame()).toContain("draft is still responsive");
   expect(calls).not.toContain("runtime.chat");expect(calls).not.toContain("runtime.trace");
   const sorted=[...gaps].sort((a,b)=>a-b);expect(Math.max(...gaps)).toBeLessThan(250);

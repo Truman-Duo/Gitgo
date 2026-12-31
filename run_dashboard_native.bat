@@ -19,18 +19,15 @@ set "PYTHONUTF8=1"
 cd /d "%~dp0"
 set "GITGO_ROOT=%CD%"
 
-if not defined GITGO_BUN set "GITGO_BUN=%USERPROFILE%\.bun\bun.exe"
+if not defined GITGO_BUN if exist "%USERPROFILE%\.bun\bun.exe" set "GITGO_BUN=%USERPROFILE%\.bun\bun.exe"
+if not defined GITGO_BUN set "GITGO_BUN=bun"
+if not defined GITGO_NODE set "GITGO_NODE=node"
+for %%R in (bun bun.exe) do if /i "%GITGO_BUN%"=="%%R" for %%B in (bun.exe) do set "GITGO_BUN=%%~$PATH:B"
+for %%R in (node node.exe) do if /i "%GITGO_NODE%"=="%%R" for %%N in (node.exe) do set "GITGO_NODE=%%~$PATH:N"
 if not defined GITGO_PYTHON if exist "%USERPROFILE%\.gitgo\runtime\python\python.exe" set "GITGO_PYTHON=%USERPROFILE%\.gitgo\runtime\python\python.exe"
 if not defined GITGO_PYTHON if exist "%LOCALAPPDATA%\Gitgo\runtime\python\python.exe" set "GITGO_PYTHON=%LOCALAPPDATA%\Gitgo\runtime\python\python.exe"
 if not defined GITGO_PYTHON if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" set "GITGO_PYTHON=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
 if not defined GITGO_PYTHON if exist "%TEMP%\gitgo-realapi-python\python.exe" set "GITGO_PYTHON=%TEMP%\gitgo-realapi-python\python.exe"
-
-set "GITGO_BOOTSTRAP=%GITGO_BUN%"
-if not exist "%GITGO_BOOTSTRAP%" (
-    if not defined GITGO_NODE set "GITGO_NODE=node"
-    set "GITGO_BOOTSTRAP=node"
-)
-if not exist "%GITGO_BUN%" if defined GITGO_NODE set "GITGO_BOOTSTRAP=%GITGO_NODE%"
 
 if not defined GITGO_PYTHON (
     echo [gitgo] Python was not found:
@@ -56,6 +53,7 @@ if not exist "%GITGO_ROOT%\cli\dashboard\src\main.tsx" (
 
 echo [gitgo] Starting native Dashboard
 echo [gitgo] Root:    %GITGO_ROOT%
+echo [gitgo] Node:    %GITGO_NODE%
 echo [gitgo] Bun:     %GITGO_BUN%
 echo [gitgo] Python:  %GITGO_PYTHON%
 if /i "%GITGO_NO_COLOR%"=="1" (
@@ -65,6 +63,18 @@ if /i "%GITGO_NO_COLOR%"=="1" (
 )
 echo.
 
+rem Prefer a supported Node for the Windows source launcher itself. Selecting
+rem Node only in launch.mjs still pays for a Bun child process. Never retry
+rem launch.mjs after it starts: that could create a second Dashboard/Host.
+set "GITGO_BOOTSTRAP=%GITGO_BUN%"
+if defined GITGO_NODE if exist "%GITGO_NODE%" (
+    "%GITGO_NODE%" "%GITGO_ROOT%\cli\dashboard\scripts\check-runtime.mjs" --bootstrap-node >nul 2>nul
+    if not errorlevel 1 set "GITGO_BOOTSTRAP=%GITGO_NODE%"
+)
+if not exist "%GITGO_BOOTSTRAP%" (
+    echo [gitgo] Cannot start the Dashboard. Check GITGO_NODE and GITGO_BUN.
+    exit /b 1
+)
 "%GITGO_BOOTSTRAP%" "%GITGO_ROOT%\cli\dashboard\scripts\launch.mjs" %*
 set "GITGO_EXIT=%ERRORLEVEL%"
 

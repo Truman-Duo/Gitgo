@@ -37,7 +37,8 @@ function EffortPickerBody({client,options,onFooter,onDismiss,onSelected}:Props){
  },{clipboard:false});
  return <Box flexDirection="column" minHeight={0}>
   {busy?<Text dimColor>{t({en:"Saving…",zh:"正在保存…"})}</Text>:null}
-  <DiscreteScale width={w} value={value} items={ids.map(id=>({id,label:id}))} startLabel={t({en:"Faster",zh:"更快"})} endLabel={t({en:"Deeper",zh:"更深入"})}/>
+  <DiscreteScale width={w} value={value} items={ids.map(id=>({id,label:id}))} startLabel={t({en:"Faster",zh:"更快"})} endLabel={t({en:"Deeper",zh:"更深入"})}
+    onSelect={busy || help.active ? undefined : setValue}/>
   <FeedbackMessage feedback={feedback.message}/>
  </Box>;
 }

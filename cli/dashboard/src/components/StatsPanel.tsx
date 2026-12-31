@@ -22,7 +22,9 @@ import {
   truncate,
   padEndWidth,
 } from "../theme/index.js";
-import { waterfallRows, waterfallBar } from "./usagePresentation.js";
+import { recordedRequests } from "../chat/requestInputs.js";
+import { recordedTaskDuration } from "../chat/roundTrajectory.js";
+import { waterfallRows, waterfallBar, usageProcessLabels, usageTime, checkProjectUsage } from "./usagePresentation.js";
 import {PageActions} from "../ui/PageActions.js";
 import {RequestInputsPanel} from "./RequestInputsPanel.js";
 import {useFeedback} from "../hooks/useFeedback.js";
@@ -31,16 +33,20 @@ import {FeedbackMessage} from "./FeedbackMessage.js";
 type Props = {
   client: BackendClient;
   project: string;
+  initialTaskId?: string;
   cols: number;
   onDismiss: () => void;
 };
-export function StatsPanel({ client, project, cols, onDismiss }: Props) {
+export function StatsPanel({ client, project, initialTaskId, cols, onDismiss }: Props) {
   const t=useCopy();
   const [actionFocus,setActionFocus]=useState(false),[action,setAction]=useState(0);
   const [inputs, setInputs] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const [tasks, setTasks] = useState<any[]>([]);
-  const [selected, setSelected] = useState(0);
+  // Only project-level entry means "latest". A specific task must never
+  // silently resolve to a different turn after pagination or a refresh.
+  const [selectedId, setSelectedId] = useState(initialTaskId);
+  const selected = selectedId ? tasks.findIndex(row=>row.task_id===selectedId) : 0;
   const [events, setEvents] = useState<any[]>([]);
   const [usageFailed, setUsageFailed] = useState(false);
   const [traceFailed, setTraceFailed] = useState(false);
@@ -52,6 +58,12 @@ export function StatsPanel({ client, project, cols, onDismiss }: Props) {
   const usageGeneration = useRef(0);
   const scroll = useRef<ScrollBoxHandle>(null);
   const task = tasks[selected];
+  const sameTime=useMemo(()=>{
+    if(!task || tasks.length<2)return [];
+    const time=usageTime(task.created_at,t);
+    return tasks.filter(other=>other.task_kind===task.task_kind && usageTime(other.created_at,t)===time);
+  },[tasks,task,t]);
+  const ordinal=sameTime.length>1 ? sameTime.indexOf(task)+1 : undefined;
   const feedback = useFeedback({kind: "page", id: `trace:${project}/${task?.task_id ?? ""}/${inputs ? "inputs" : "rounds"}`});
   useScrollInput(scroll,!actionFocus&&!inputs);
   useEffect(() => {
@@ -60,9 +72,10 @@ export function StatsPanel({ client, project, cols, onDismiss }: Props) {
     setLoading(true);
     setUsageFailed(false);
     feedback.clear();
-    runtimeUsage(client, project, 50, "")
+    runtimeUsage(client, project, initialTaskId ? 100 : 50, "")
       .then((data: any) => {
         if (!alive) return;
+        checkProjectUsage(data, project, t);
         setTasks(data.tasks || []);
         setPage(data.page || {});
       })
@@ -76,7 +89,7 @@ export function StatsPanel({ client, project, cols, onDismiss }: Props) {
       alive = false;
       ++usageGeneration.current;
     };
-  }, [client, project, refresh]);
+  }, [client, project, initialTaskId, refresh]);
   useEffect(() => {
     const seq = ++generation.current;
     setEvents([]);
@@ -95,7 +108,7 @@ export function StatsPanel({ client, project, cols, onDismiss }: Props) {
       .then((data: any) => {
         if (seq !== generation.current) return;
         setEvents(data.events || []);
-        setTracePage(data);
+        setTracePage({...data, forTask:task.task_id});
       })
       .catch((e) => {
         if (seq === generation.current) {
@@ -111,10 +124,10 @@ export function StatsPanel({ client, project, cols, onDismiss }: Props) {
     };
   }, [client, project, task?.task_id, refresh]);
   const loadMore = useCallback(() => {
-    if (loading || traceLoading || !task) return;
+    if (loading || traceLoading) return;
     const seq = generation.current;
     feedback.clear();
-    if (tracePage.has_more) {
+    if (task && tracePage.has_more) {
       setTraceLoading(true);
       setTraceFailed(false);
       runtimeTrace(client, project, {
@@ -135,7 +148,7 @@ export function StatsPanel({ client, project, cols, onDismiss }: Props) {
               ),
             ];
           });
-          setTracePage(data);
+          setTracePage({...data, forTask:task.task_id});
         })
         .catch((e) => {
           if (seq === generation.current) {
@@ -153,6 +166,7 @@ export function StatsPanel({ client, project, cols, onDismiss }: Props) {
       runtimeUsage(client, project, 50, page.next_cursor)
         .then((data: any) => {
           if (usageSeq !== usageGeneration.current) return;
+          checkProjectUsage(data, project, t);
           setTasks((current) => [...current, ...(data.tasks || [])]);
           setPage(data.page || {});
         })
@@ -162,9 +176,20 @@ export function StatsPanel({ client, project, cols, onDismiss }: Props) {
   }, [client, project, task, tracePage, page, traceLoading, loading, feedback.clear, feedback.show, t]);
   const actions=[{id:0,enabled:!loading&&!traceLoading&&Boolean(tracePage.has_more||page.has_more),label:{en:"Load more",zh:"加载更多"}},
     {id:1,enabled:!loading&&!traceLoading,label:{en:"Refresh",zh:"刷新"}},
-    {id:2,enabled:!loading&&!traceLoading&&Boolean(task),label:{en:"Request inputs",zh:"请求输入"}}];
+    {id:2,enabled:!loading&&!traceLoading&&Boolean(task)&&(!traceFailed||events.length>0),label:{en:"Request inputs",zh:"请求输入"}}];
   const activeAction=reconcileSelection(actions,action);
   const menuHelp=useLocalHelpCommand("trace",undefined,!inputs);
+  const selectAction = (id: number) => { setAction(id); setActionFocus(true); };
+  const activate = (id: number) => {
+    if (!actions.some(item => item.id === id && item.enabled)) return;
+    selectAction(id);
+    if (id === 0) loadMore();
+    else if (id === 1) {
+      if (!initialTaskId) setSelectedId(undefined);
+      setRefresh(value => value + 1);
+    }
+    else if (id === 2) setInputs(true);
+  };
   useInput((input,key)=>{
     if(menuHelp.handle(input,key))return;
     const command=standardKey(input,key);
@@ -173,20 +198,26 @@ export function StatsPanel({ client, project, cols, onDismiss }: Props) {
     if(actionFocus){
       if(command==="left"||command==="right")setAction(moveSelection(actions,activeAction??action,command==="left"?-1:1)??action);
       else if(command==="up")setActionFocus(false);
-      else if(command==="activate"){
-        if(activeAction===0)loadMore();
-        else if(activeAction===1){setSelected(0);setRefresh(v=>v+1);}
-        else if(activeAction===2)setInputs(true);
-      }
+      else if(command==="activate" && activeAction !== undefined) activate(activeAction);
       return;
     }
-    if(command==="left")setSelected(v=>Math.max(0,v-1));
-    else if(command==="right")setSelected(v=>Math.min(tasks.length-1,v+1));
+    if(command==="left" || command==="right"){
+      const next=task && tasks[selected+(command==="left"?-1:1)];
+      if(next?.task_id)setSelectedId(next.task_id);
+    }
     else if(command==="up")scroll.current?.scrollBy(-1);
     else if(command==="down")scroll.current?.scrollBy(1);
   }, {isActive: !inputs});
   const rows = useMemo(() => waterfallRows(events, t), [events, t]);
-  const multipleProcesses = new Set(rows.map((row) => row.process)).size > 1;
+  // Usage can include a non-streaming fallback with no request event.
+  // Never adjust the authoritative total or invent an input for that call.
+  const traced = useMemo(() => recordedRequests(events).length,[events]);
+  const coverage = !loading && !traceLoading && !traceFailed && !tracePage.has_more
+    && tracePage.forTask === task?.task_id && Number.isInteger(task?.provider_calls) && task.provider_calls !== traced
+    ? t({en:`${traced} request record${traced===1?"":"s"} in trace`,zh:`执行记录中可查 ${traced} 次请求`})
+    : "";
+  const processLabels = useMemo(() => usageProcessLabels(events,t), [events,t]);
+  const multipleProcesses = processLabels.size > 1;
   const showProcess = multipleProcesses && cols >= 88;
   const callWidth = cols < 72 ? 16 : 20;
   const tokenWidth = cols < 72 ? 13 : 19;
@@ -203,6 +234,8 @@ export function StatsPanel({ client, project, cols, onDismiss }: Props) {
   const field = (value: string, width: number) =>
     padEndWidth(truncate(value, width), width);
   if (inputs) return <RequestInputsPanel key={`${project}/${task?.task_id}`} client={client} project={project} events={events}
+    coverage={coverage ? t({en:`Usage: ${task.provider_calls} request${task.provider_calls===1?"":"s"} · ${coverage}`,
+      zh:`用量汇总 ${task.provider_calls} 次请求 · ${coverage}`}) : undefined}
     partial={Boolean(tracePage.has_more)} onDismiss={() => setInputs(false)}/>;
   return (
     <PageFrame page={pages.trace} header={<>
@@ -211,28 +244,29 @@ export function StatsPanel({ client, project, cols, onDismiss }: Props) {
       {loading ? (
         <Text dimColor>{t({en:"Loading task usage…",zh:"正在读取任务用量…"})}</Text>
       ) : !task ? (
-        <Text dimColor>{usageFailed?t({en:"Task usage not loaded. Refresh to retry.",zh:"任务用量尚未读取，可刷新重试。"}):t({en:"No recorded task usage yet.",zh:"尚无任务用量记录。"})}</Text>
+        <Text dimColor>{usageFailed?t({en:"Task usage not loaded. Refresh to retry.",zh:"任务用量尚未读取，可刷新重试。"}):selectedId
+          ? page.has_more ? t({en:"Load more to find the selected task.",zh:"所选任务尚未载入，请加载更多。"})
+            : t({en:"The selected task is no longer in the usage records.",zh:"用量记录中已找不到所选任务。"})
+          : t({en:"No recorded task usage yet.",zh:"尚无任务用量记录。"})}</Text>
       ) : (
         <>
           <Text>
             {label(task.task_kind || "Task",t)} · {label(task.status,t)} ·{" "}
-            {formatDuration(Number(task.duration_ms || 0))} ·{" "}
+            {recordedTaskDuration(task.status, task.duration_ms, task.duration_recorded) ?? "—"} ·{" "}
             {Number(task.input_tokens || 0).toLocaleString()} {t({en:"in",zh:"输入"})} /{" "}
             {Number(task.output_tokens || 0).toLocaleString()} {t({en:"out",zh:"输出"})} ·{" "}
-            {task.provider_calls} {t({en:"requests",zh:"次请求"})} · {task.tool_calls} {t({en:"tools",zh:"次工具调用"})}
+            {task.provider_calls} {t({en:task.provider_calls === 1 ? "request" : "requests",zh:"次请求"})} · {task.tool_calls} {t({en:task.tool_calls === 1 ? "tool call" : "tool calls",zh:"次工具调用"})}
           </Text>
           <Text dimColor>
-            {String(task.created_at || "")
-              .replace("T", " ")
-              .slice(0, 19)}{" "}
-            · {task.task_id}
+            {usageFailed ? t({en:"Last read · ",zh:"上次读取 · "}) : ""}{ordinal ? `${t({en:"Task",zh:"任务"})} ${ordinal} · ` : ""}{usageTime(task.created_at,t)}{coverage ? ` · ${coverage}` : ""}
           </Text>
         </>
       )}
     </>} footer={<>
       <Text dimColor>{t({en:"▰ model · ▪ tool · — unrecorded · shared timeline per turn",zh:"▰ 模型 · ▪ 工具 · — 未记录 · 同轮共用时间轴"})}</Text>
       <Text dimColor>{events.length} {t({en:"retained events",zh:"条保留事件"})}{tracePage.has_more?t({en:" · partial trace",zh:" · 执行记录尚未载全"}):""} · {tasks.length} {t({en:"loaded tasks",zh:"项已载入任务"})}{page.has_more?t({en:" · older tasks available",zh:" · 还有更早任务"}):""}</Text>
-      <PageActions items={actions} selected={activeAction} focused={actionFocus}/>
+      <PageActions items={actions} selected={activeAction} focused={actionFocus}
+        onSelect={!inputs && !menuHelp.active ? selectAction : undefined} onActivate={activate}/>
     </>}>
       <ScrollBox
         ref={scroll}
@@ -280,9 +314,9 @@ export function StatsPanel({ client, project, cols, onDismiss }: Props) {
                   {field(row.kind === "model" ? `R${row.round}` : "  ↳", 5)}
                 </Text>{" "}
                 {showProcess ? (
-                  <Text dimColor>{field(row.process.slice(0, 6), 7)} </Text>
+                  <Text dimColor>{field(processLabels.get(row.process) ?? "—", 7)} </Text>
                 ) : null}
-                {field(row.kind === "model" ? t({en:"Model",zh:"模型"}) + (!showProcess && multipleProcesses ? " "+row.process.slice(0,6) : "") : row.label, callWidth)}{" "}
+                {field(row.kind === "model" ? t({en:"Model",zh:"模型"}) + (!showProcess && multipleProcesses ? " "+(processLabels.get(row.process) ?? "—") : "") : row.label, callWidth)}{" "}
                 <Text dimColor>{field(tokens, tokenWidth)}</Text>{" "}
                 {field(
                   row.duration === null ? "—" : formatDuration(row.duration),

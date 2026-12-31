@@ -5,18 +5,19 @@ import {Box, ScrollBox, Text, type DOMElement, type ScrollBoxHandle} from "@anth
 import type {BackendClient} from "../backend/client.js";
 import {archiveProject, configGet, configSet} from "../backend/tools.js";
 import type {UseTextInputReturn} from "../hooks/useTextInput.js";
-import {
-  applyCommandAction, isCommandMode, resolveCommandKeys, type CommandHandlers,
-} from "../input/commandInput.js";
+import {isCommandMode} from "../input/commandInput.js";
+import {useCommandChoices} from "../hooks/useCommandChoices.js";
 import {chordLabel, matchChord} from "../input/bindings.js";
 import {useManagedInput as useInput, useScrollInput} from "../input/runtime.js";
 import {colors, separator, usePanelSize} from "../theme/index.js";
 import {SelectionRow, SelectionText} from "./Selection.js";
-import {FormFieldRow, fieldLabelWidth} from "./FormFieldRow.js";
+import {EnumValue, FormFieldRow, fieldLabelWidth} from "./FormFieldRow.js";
+import {label as stateLabel} from "../ui/runtimeLabels.js";
 import {useCopy} from "../ui/PageFrame.js";
 import {useFeedback} from "../hooks/useFeedback.js";
 import {cycleChoiceIndex} from "../input/choice.js";
 import type {FooterConfig, Suggestion} from "./CommandBar.js";
+import {PageActions} from "../ui/PageActions.js";
 import {clampHeaderIndex, HorizontalHeaderStrip} from "./HorizontalHeaderStrip.js";
 
 type TabId = "targets" | "plans" | "delay";
@@ -41,7 +42,21 @@ const DELAY_ROWS = [
   {field: "missing", key: "unavailable_project_archive_delay_minutes", label: {en:"Missing workspace archive",zh:"工作区缺失后归档"}},
 ] as const;
 
+// Only translate known receipts verbatim. An unfamiliar warning must stay visible.
+function deletionEffect(effect:string,t:ReturnType<typeof useCopy>) {
+  switch(effect){
+    case "Remove project runtime/governance and unregister; keep workspace files.":
+      return t({en:effect,zh:"删除项目运行和治理记录，取消项目登记。保留工作区文件。"});
+    case "Remove project runtime/governance and unregister; remove workspace files.":
+      return t({en:effect,zh:"删除项目运行和治理记录，取消项目登记。工作区文件也将删除。"});
+    case "Remove this B session and all its execution records; preserve A, other B and shared-workspace files. A's historical evidence and numeric usage remain; unreferenced blobs use bounded GC.":
+      return t({en:effect,zh:"删除此子进程会话及全部执行记录。保留主进程、其他子进程、共享工作区文件，以及主进程的历史证据和用量统计。未引用的数据将分批回收。"});
+    default: return effect;
+  }
+}
+
 type Props = {
+  initialTab?: "delay";
   client: BackendClient;
   cmdInput: UseTextInputReturn;
   onFooter: (config: FooterConfig | null) => void;
@@ -50,11 +65,11 @@ type Props = {
 };
 
 export const BinWorkspace = memo(function BinWorkspace({
-  client, cmdInput, onFooter, onDismiss, onRefresh,
+  client, cmdInput, onFooter, onDismiss, onRefresh, initialTab,
 }: Props) {
   const t=useCopy();
-  const {w, h, contentH} = usePanelSize({minWidth: 40, widthOffset: 4, headerRows: 6, footerRows: 2});
-  const [tab, setTab] = useState<TabId>("targets");
+  const {w, h} = usePanelSize({minWidth: 40, widthOffset: 4, headerRows: 6, footerRows: 2});
+  const [tab, setTab] = useState<TabId>(initialTab ?? "targets");
   const [index, setIndex] = useState(0);
   const [suggestion, setSuggestion] = useState(0);
   const [data, setData] = useState<any>({projects: [], processes: []});
@@ -69,9 +84,10 @@ export const BinWorkspace = memo(function BinWorkspace({
   const [delayDraft, setDelayDraft] = useState(10);
   const [delaySaving, setDelaySaving] = useState(false);
   const help=useModuleHelp(),menuHelp=useLocalHelpCommand("bin",onFooter,tab==="delay"&&!editing&&!confirmation);
+  const choosingCommand = menuHelp.active || cmdInput.value.startsWith("/");
   const scroll=useRef<ScrollBoxHandle>(null),selectedRow=useRef<DOMElement>(null);
   useScrollInput(scroll);
-  useLayoutEffect(()=>{if(selectedRow.current)scroll.current?.scrollIntoView(selectedRow.current);},[index,delayRow,tab,w,h,data,plans]);
+  useLayoutEffect(()=>{if(selectedRow.current)scroll.current?.scrollIntoView(selectedRow.current);},[index,delayRow,tab,w,h,data,plans,choosingCommand,confirmation]);
 
   const refresh = useCallback(async () => {
     const [targets, items] = await Promise.all([
@@ -111,22 +127,21 @@ export const BinWorkspace = memo(function BinWorkspace({
   useEffect(() => {
     setIndex(value => Math.max(0, Math.min(value, Math.max(0, rows.length - 1))));
   }, [rows.length]);
-  useEffect(() => {
-    if(menuHelp.active)return;
-    if (tab === "delay") onFooter({hidden: true});
-    else onFooter({
-      kind: "command", cmdInput,
-      statusText: "",
-      suggestions, suggestionIdx: suggestion, cmdResult: "",
-    });
-    return () => onFooter(null);
-  }, [cmdInput, cmdInput.value, cmdInput.cursor, onFooter, status, suggestion, suggestions, tab, t,menuHelp.active]);
-
-  const moveTab = (delta: number) => {
-    const current = TABS.findIndex(item => item.id === tab);
-    setTab(TABS[clampHeaderIndex(current, delta, TABS.length)]!.id);
+  const beginDelay = (index:number) => {
+    setDelayRow(index);
+    setDelayDraft(delays[DELAY_ROWS[index]!.field]);
+    setEditing(true);
+  };
+  const stepDelay = (delta:-1|1) => setDelayDraft(current => {
+    const position = Math.max(0, DELAYS.findIndex(value => value >= current));
+    return DELAYS[cycleChoiceIndex(position, delta, DELAYS.length)]!;
+  });
+  const selectTab = (index: number) => {
+    setTab(TABS[index]!.id);
     setIndex(0);
   };
+  const tabIndex = TABS.findIndex(item => item.id === tab);
+  const moveTab = (delta: number) => selectTab(clampHeaderIndex(tabIndex, delta, TABS.length));
 
   const prepare = useCallback(async (mode: "soft" | "hard") => {
     const target = targets[index];
@@ -135,13 +150,14 @@ export const BinWorkspace = memo(function BinWorkspace({
     if (target.scope === "process") args.process_id = target.process_id;
     const plan: any = await client.callTool("deletion.preview", args);
     const manifest = plan.manifest;
-    const label = target.scope === "project" ? target.project : target.display_name || t({en:"Subprocess",zh:"子进程"});
+    const label = target.scope === "project" ? target.project : (target.display_name && target.display_name!==target.process_id ? target.display_name : t({en:"Subprocess",zh:"子进程"})) + " (" + target.project + ")";
+    const effect = deletionEffect(String(manifest.effect || ""),t);
     const cascade = target.scope === "project" && manifest.b_process_count
       ? t({en:`\nIncludes ${manifest.b_process_count} subprocess(es); ${manifest.unfinished_b_process_count || 0} unfinished.`,zh:`\n包含 ${manifest.b_process_count} 个子进程，其中 ${manifest.unfinished_b_process_count || 0} 个尚未完成。`})
       : "";
     setConfirmation({
       planId: plan.plan_id,
-      message: t({en:`${mode.toUpperCase()} delete ${label}${cascade}\n${manifest.effect}\nDelay: ${manifest.delay_minutes} min; worktrees: ${manifest.worktrees.length}`,zh:`${mode === "soft" ? "软" : "永久"}删除 ${label}${cascade}\n${manifest.effect}\n延迟 ${manifest.delay_minutes} 分钟；工作树 ${manifest.worktrees.length} 个`}),
+      message: t({en:`${mode.toUpperCase()} delete ${label}${cascade}\n${effect}\nDelay: ${manifest.delay_minutes} min; worktrees: ${manifest.worktrees.length}`,zh:`${mode === "soft" ? "软" : "永久"}删除 ${label}${cascade}\n${effect}\n延迟 ${manifest.delay_minutes} 分钟；工作树 ${manifest.worktrees.length} 个`}),
     });
     setConfirmNo(true);
   }, [client, index, targets, t, setStatus]);
@@ -151,6 +167,8 @@ export const BinWorkspace = memo(function BinWorkspace({
     if(command==="help"){cmdInput.setValue("");help?.open("bin");return;}
     setStatus("");
     try {
+      // A typed command bypasses the candidate list. Never apply it to a row in a different tab.
+      if (!commands.includes("/"+command)) throw new Error(t({en:"Unknown command: ",zh:"未知命令："}) + command);
       const selected = rows[index];
       if (command === "restore") {
         if (selected?.scope === "project") await archiveProject(client, selected.project);
@@ -168,43 +186,49 @@ export const BinWorkspace = memo(function BinWorkspace({
       if (!command.endsWith("delete")) { await refresh(); onRefresh?.(); }
     } catch (error: any) { setStatus(String(error?.message || error)); }
     cmdInput.setValue("");
-  }, [client, cmdInput, index, onRefresh, prepare, refresh, rows, t, setStatus]);
+  }, [client, cmdInput, index, onRefresh, prepare, refresh, rows, tab, t, setStatus]);
 
-  const handlers: CommandHandlers = {
-    cmdInput, suggestionLabels: suggestions.map(item => item.label), suggestionIdx: suggestion,
-    setSuggestionIdx: setSuggestion, runCommand,
+  const choices=useCommandChoices(cmdInput,suggestions,suggestion,setSuggestion,runCommand,tab!=="delay" && !confirmation);
+  useEffect(() => {
+    if(menuHelp.active)return;
+    if (tab === "delay" || confirmation || !cmdInput.value.startsWith("/")) onFooter({hidden: true});
+    else onFooter({
+      kind: "command", cmdInput,
+      statusText: "",
+      suggestions, suggestionIdx: choices.index, onSuggestionSelect: setSuggestion, onSuggestionActivate: choices.activate, cmdResult: "",
+    });
+    return () => onFooter(null);
+  }, [cmdInput, cmdInput.value, cmdInput.cursor, onFooter, status, suggestion, suggestions, tab, confirmation, t,menuHelp.active]);
+
+  const decide=(index:number)=>{
+    if(!confirmation)return;
+    if(index===1){setConfirmation(null);return;}
+    const planId = confirmation.planId;
+    setConfirmation(null);
+    setStatus(t({en:"Scheduling deletion…",zh:"正在安排删除…"}), {retention:{kind:"until-resolved",reason:"operation-pending"}});
+    void client.callTool("deletion.confirm", {plan_id: planId}).then(async (plan: any) => {
+      const result = plan.not_before * 1000 <= Date.now()
+        ? await client.callTool("deletion.run", {plan_id: planId}, 120) : plan;
+      setStatus(result.state === "completed" ? t({en:"Deletion completed",zh:"删除完成"})
+        : t({en:`Deletion ${stateLabel(result.state,t)}${result.error ? ": " + result.error : ""}`,zh:`删除状态：${stateLabel(result.state,t)}${result.error ? "：" + result.error : ""}`}));
+      await refresh();
+      onRefresh?.();
+    }).catch(error => setStatus(String(error?.message || error)));
   };
-
   useInput((input: string, key: any) => {
     if(menuHelp.handle(input,key))return;
     if (confirmation) {
       if (matchChord("escape", input, key)) setConfirmation(null);
       else if (matchChord("left", input, key) || matchChord("right", input, key)) {
         setConfirmNo(value => !value);
-      } else if (matchChord("enter", input, key)) {
-        if (confirmNo) { setConfirmation(null); return; }
-        const planId = confirmation.planId;
-        setConfirmation(null);
-        setStatus(t({en:"Scheduling deletion…",zh:"正在安排删除…"}), {retention:{kind:"until-resolved",reason:"operation-pending"}});
-        void client.callTool("deletion.confirm", {plan_id: planId}).then(async (plan: any) => {
-          const result = plan.not_before * 1000 <= Date.now()
-            ? await client.callTool("deletion.run", {plan_id: planId}, 120) : plan;
-          setStatus(result.state === "completed" ? t({en:"Deletion completed",zh:"删除完成"})
-            : t({en:`Deletion ${result.state}${result.error ? ": " + result.error : ""}`,zh:`删除状态：${result.state}${result.error ? "：" + result.error : ""}`}));
-          await refresh();
-          onRefresh?.();
-        }).catch(error => setStatus(String(error?.message || error)));
-      }
+      } else if (matchChord("enter", input, key)) decide(confirmNo ? 1 : 0);
       return;
     }
-    if (isCommandMode(cmdInput.value, input)) {
-      for (const action of resolveCommandKeys(
-        cmdInput.value, suggestions.length, input, key,
-        suggestions[suggestion % Math.max(1, suggestions.length)]?.label || "",
-        suggestions[suggestion % Math.max(1, suggestions.length)]?.inputMode || "fill",
-      )) {
-        applyCommandAction(action, handlers);
+    if (tab !== "delay" && isCommandMode(cmdInput.value, input)) {
+      if (matchChord("escape", input, key)) {
+        cmdInput.setValue(""); setSuggestion(0); return;
       }
+      choices.handle(input,key);
       return;
     }
     if (matchChord("escape", input, key)) {
@@ -216,7 +240,7 @@ export const BinWorkspace = memo(function BinWorkspace({
       else if (matchChord("down", input, key) && !editing) setDelayRow(value => Math.min(DELAY_ROWS.length - 1, value + 1));
       else if (matchChord("enter", input, key)) {
         if (delaySaving) return;
-        if (!editing) { setDelayDraft(delays[DELAY_ROWS[delayRow]!.field]); setEditing(true); }
+        if (!editing) beginDelay(delayRow);
         else {
           const name = DELAY_ROWS[delayRow]!.key;
           const field = DELAY_ROWS[delayRow]!.field;
@@ -229,10 +253,7 @@ export const BinWorkspace = memo(function BinWorkspace({
           setEditing(false);
         }
       } else if (editing && (matchChord("left", input, key) || matchChord("right", input, key))) {
-        const current = delayDraft;
-        const position = Math.max(0, DELAYS.findIndex(value => value >= current));
-        const delta = matchChord("left", input, key) ? -1 : 1;
-        setDelayDraft(DELAYS[cycleChoiceIndex(position, delta, DELAYS.length)]!);
+        stepDelay(matchChord("left", input, key) ? -1 : 1);
       } else if (!editing && (matchChord("left", input, key) || matchChord("right", input, key))) {
         moveTab(matchChord("left", input, key) ? -1 : 1);
       }
@@ -248,31 +269,31 @@ export const BinWorkspace = memo(function BinWorkspace({
     <Text bold>{t({en:"Confirm deletion",zh:"确认删除"})}</Text>
     <Text>{confirmation.message}</Text>
     <Box marginTop={1}>
-      <SelectionText selected={!confirmNo} variant="block">{t({en:"Delete",zh:"删除"})}</SelectionText>
-      <Text>   </Text>
-      <SelectionText selected={confirmNo} variant="block">{t({en:"Cancel",zh:"取消"})}</SelectionText>
+      <PageActions items={[{id:0,enabled:true,label:{en:"Delete",zh:"删除"}},{id:1,enabled:true,label:{en:"Cancel",zh:"取消"}}]}
+        selected={confirmNo?1:0} focused onSelect={index=>setConfirmNo(index===1)} onActivate={decide}/>
     </Box>
 
   </Box>;
 
-  const visibleCount = Math.max(1, contentH);
-  const visibleStart = Math.max(0, Math.min(index - Math.floor(visibleCount / 2), rows.length - visibleCount));
   const labelWidth=fieldLabelWidth(DELAY_ROWS.map(item=>t(item.label)), Math.max(1,w-12), "");
   return <Box flexDirection="column" paddingLeft={1} paddingRight={1} flexGrow={1}>
-    <HorizontalHeaderStrip items={TABS.map(item=>({id:item.id,label:t(item.label)}))} selected={TABS.findIndex(item => item.id === tab)} width={w}/>
+    <HorizontalHeaderStrip items={TABS.map(item=>({id:item.id,label:t(item.label)}))} selected={tabIndex} width={w}
+      onSelect={!editing && !delaySaving && !choosingCommand ? selectTab : undefined}/>
     <Text color={colors.divider.color}>{separator(w)}</Text>
     <ScrollBox ref={scroll} flexDirection="column" flexGrow={1} minHeight={0} paddingTop={1}>
       {tab === "delay" ? <>{DELAY_ROWS.map((item, rowIndex) =>
         <Box key={item.key} ref={rowIndex === delayRow ? selectedRow : undefined} flexShrink={0}><FormFieldRow label={t(item.label)} selected={rowIndex === delayRow} editing={editing && rowIndex === delayRow}
-          labelWidth={labelWidth} suffix="" highlight={false}>
-          <SelectionText>{editing && rowIndex === delayRow ? delayDraft : delays[item.field]} {t({en:"min",zh:"分钟"})}</SelectionText>
-        </FormFieldRow></Box>)}<Text dimColor>{t({en:"Missing workspaces: from first failed entry; 0 disables archiving. No files are deleted.",zh:"从首次打开工作区失败起计时；0 表示不归档。不会删除文件。"})}</Text></> : rows.length === 0 ? <Text dimColor>{t({en:"Nothing archived here.",zh:"此处暂无归档记录。"})}</Text>
-        : rows.slice(visibleStart, visibleStart + visibleCount).map((item: any, offset: number) => {
-          const absolute = visibleStart + offset;
+          labelWidth={labelWidth} suffix="" highlight={false} enumField onSelect={!editing && !delaySaving && !choosingCommand ? () => setDelayRow(rowIndex) : undefined}
+          onActivate={() => beginDelay(rowIndex)}>
+          <EnumValue value={`${editing && rowIndex === delayRow ? delayDraft : delays[item.field]} ${t({en:"min",zh:"分钟"})}`}
+            editing={editing && rowIndex === delayRow} onStep={editing && rowIndex===delayRow ? stepDelay : undefined}/>
+        </FormFieldRow></Box>)}<Text dimColor>{t({en:"Missing workspaces: from first failed entry; 0 disables archiving. No files are deleted.",zh:"从首次打开工作区失败起计时；0 表示不归档。不会删除文件。"})}</Text></> : rows.length === 0 ? <Text dimColor>{tab==="plans" ? t({en:"No deletion plans.",zh:"暂无删除计划。"}) : t({en:"Nothing archived here.",zh:"此处暂无归档记录。"})}</Text>
+        : rows.map((item: any, absolute: number) => {
           const label = tab === "targets"
-            ? item.scope === "project" ? t({en:`Project   ${item.project}`,zh:`项目   ${item.project}`}) : t({en:`Subprocess   ${item.display_name || "—"} (${item.project})`,zh:`子进程   ${item.display_name || "—"} (${item.project})`})
-            : `${item.manifest?.project || "?"} / ${item.manifest?.scope || "?"}   ${item.state}${item.error ? "   " + item.error : ""}`;
-          return <SelectionRow key={item.plan_id || item.process_id || item.project} selected={absolute === index} ref={absolute === index ? selectedRow : undefined}>
+            ? item.scope === "project" ? t({en:`Project   ${item.project}`,zh:`项目   ${item.project}`}) : t({en:`Subprocess   ${item.display_name && item.display_name!==item.process_id ? item.display_name : "—"} (${item.project})`,zh:`子进程   ${item.display_name && item.display_name!==item.process_id ? item.display_name : "—"} (${item.project})`})
+            : `${item.manifest?.project || "?"} / ${item.manifest?.scope==="project" ? t({en:"Project",zh:"项目"}) : item.manifest?.scope==="process" ? t({en:"Subprocess",zh:"子进程"}) : item.manifest?.scope || "?"}   ${stateLabel(item.state,t)}${item.error ? "   " + item.error : ""}`;
+          return <SelectionRow key={item.plan_id || item.process_id || item.project} selected={absolute === index} ref={absolute === index ? selectedRow : undefined}
+            onSelect={choosingCommand ? undefined : () => setIndex(absolute)}>
             <SelectionText wrap="truncate-end">{label}</SelectionText>
           </SelectionRow>;
         })}

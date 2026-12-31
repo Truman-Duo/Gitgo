@@ -27,6 +27,13 @@ _bound: weakref.WeakValueDictionary[str, StorageRuntime] = weakref.WeakValueDict
 
 
 @dataclass(eq=False)
+class _Eviction:
+    owner: int = field(default_factory=threading.get_ident)
+    ready: threading.Event = field(default_factory=threading.Event)
+    failure: BaseException | None = None
+
+
+@dataclass(eq=False)
 class _Entry:
     runtime: StorageRuntime | None = None
     creating: bool = True
@@ -55,26 +62,46 @@ def _available(runtime: StorageRuntime) -> bool:
     return not (getattr(runtime, "_closed", False) or getattr(runtime, "_close_started", False))
 
 
-def _retire(key: str, entry: _Entry) -> None:
-    # State transitions are short. Never hold the pool lock during Runtime I/O
-    # or callbacks; only the admitted attempt may clear its own closer marker.
-    attempt = object()
+def _retire(key: str, entry: _Entry, *, for_capacity: bool = False) -> None:
+    # Slot pressure can occur before the new key even has a creating entry.
+    # Only competing cache misses may join that eviction. Explicit close,
+    # bind, and reentrant operations keep their original fail-closed barrier.
+    attempt = _Eviction() if for_capacity else object()
+    pending = None
     try:
         with _lock:
             if _owned.get(key) is not entry:
-                return  # An earlier confirmed close already removed this entry.
-            if entry.creating or entry.closer is not None:
+                return
+            if entry.creating:
                 raise StorageBlocked("STORAGE_BINDING_BUSY")
-            entry.retiring = True
-            entry.closer = attempt
+            if entry.closer is not None:
+                if (not for_capacity or not isinstance(entry.closer, _Eviction)
+                        or entry.closer.owner == threading.get_ident()):
+                    raise StorageBlocked("STORAGE_BINDING_BUSY")
+                pending = entry.closer
+            else:
+                entry.retiring = True
+                entry.closer = attempt
+        if pending is not None:
+            if not pending.ready.wait(_OPEN_WAIT_SECONDS):
+                raise StorageBlocked("STORAGE_BINDING_BUSY")
+            if pending.failure is not None:
+                raise pending.failure
+            return
         entry.runtime.close()
         with _lock:
             if _owned.get(key) is entry:
                 del _owned[key]
+    except BaseException as error:
+        if isinstance(attempt, _Eviction):
+            attempt.failure = error
+        raise
     finally:
         with _lock:
             if entry.closer is attempt:
                 entry.closer = None
+        if isinstance(attempt, _Eviction):
+            attempt.ready.set()
 
 
 def bind_storage(workspace: str | Path, runtime: StorageRuntime) -> None:
@@ -118,24 +145,41 @@ def unbind_storage(workspace: str | Path, runtime: StorageRuntime) -> None:
             _bound.pop(key, None)
 
 
-def peek_storage(workspace: str | Path) -> StorageRuntime | None:
-    """Read an already-owned/injected facade without creating a replacement."""
+def peek_storage(
+    workspace: str | Path, *, wait: bool = True, touch: bool = False, injected_only: bool = False,
+) -> StorageRuntime | None:
+    """Look up a facade without opening one.
+
+    Status readers touch a live owner but leave cold opens (including joins
+    of an in-flight open) to their background worker. Passive probes keep
+    their original wait semantics and do not change eviction order.
+    Only an explicitly injected facade can override the default path
+    resolver for read-only project lists. A pool entry carries no override.
+    """
     key = _key(workspace)
     while True:
         pending = None
         with _lock:
             if key in _bindings:
                 raise StorageBlocked("STORAGE_BINDING_BUSY")
-            entry = _owned.get(key)
+            entry = None if injected_only else _owned.get(key)
             if entry is not None:
                 if entry.creating:
+                    if not wait:
+                        return None
                     if entry.creator == threading.get_ident():
                         raise StorageBlocked("STORAGE_BINDING_BUSY")
                     pending = entry
                 elif entry.retiring:
                     raise StorageBlocked("STORAGE_BINDING_RETIRING")
                 elif _available(entry.runtime):
+                    if touch:
+                        _owned.move_to_end(key)
                     return entry.runtime
+                elif not wait and getattr(entry.runtime, "_closed", False):
+                    # A caller may already have closed an owned facade. Let
+                    # get_storage retire it before opening its replacement.
+                    return None
                 else:
                     raise StorageBlocked("STORAGE_BINDING_UNAVAILABLE")
             else:
@@ -200,7 +244,7 @@ def _get_owned(key: str, factory) -> StorageRuntime:
                     raise pending.failure
                 continue
             # A failed eviction does not mint a replacement or free capacity.
-            _retire(*victim)
+            _retire(*victim, for_capacity=victim[0] != key)
         entry.runtime = factory()
         with _lock:
             entry.creating = False

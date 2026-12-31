@@ -5,7 +5,7 @@ import { matchChord } from "../bindings.js";
 export type TrialAction =
   | { type: "dismiss" }
   | { type: "move"; delta: number }
-  | { type: "triage"; action: string }
+  | { type: "triage"; action: "accept" | "promote" | "discard" }
   | { type: "confirmCancel" }
   | { type: "confirmMove"; index: number }
   | { type: "confirmYes" };

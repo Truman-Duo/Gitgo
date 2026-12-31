@@ -105,7 +105,7 @@ test("empty project list accepts a pasted config command when a provider already
  const send=async(keys:string)=>{stdin.write(keys);await new Promise(r=>setTimeout(r,150));};
  try{
   await send('');await send('/config providers');await send('\r');
-  expect(output).toContain('Providers');await send('\r');await send('/edit');await send('\r');
+  expect(output).toContain('Providers');await send('\r');await send('\x1b[B');await send('/edit');await send('\r');
   await new Promise(r=>setTimeout(r,650));
   expect(output).toContain('Edit API connection');
   for(let i=0;i<6;i++)await send('\t');await send('\r');
@@ -115,7 +115,7 @@ test("empty project list accepts a pasted config command when a provider already
  }finally{root.unmount();root.cleanup();stdin.destroy();stdout.destroy();stderr.destroy();}
 });
 
-test("complete App opens model and effort selectors from projects and the main conversation",async()=>{
+test("complete App commits the model and effort together after the final Enter",async()=>{
  const stdin:any=new PassThrough();Object.assign(stdin,{isTTY:true,setRawMode(){},ref(){},unref(){}});
  const stdout:any=new PassThrough();Object.assign(stdout,{isTTY:false,columns:100,rows:28});let output='';stdout.on('data',(chunk:Buffer)=>output+=chunk);
  const stderr:any=new PassThrough();stderr.on('data',()=>{});const calls:any[]=[];let selected='one',effort='low';
@@ -125,24 +125,25 @@ test("complete App opens model and effort selectors from projects and the main c
   if(op==='project.enter')return {ok:true,name:'ready'};
   if(op==='config.get')return {language:'en',verbose:false};
   if(op==='provider.status')return {active_provider:'a',providers:[{id:'a',name:'API A',model_id:selected}]};
-  if(op==='provider.model.options')return {provider_id:'a',provider_name:'API A',revision:'r',model_id:selected,models:[{model_id:'one'},{model_id:'two'}]};
-  if(op==='provider.model.select'){selected=args.model_id;return {status:'selected'};}
-  if(op==='provider.effort.options')return {provider_id:'a',provider_name:'API A',revision:'r',model_id:selected,effort,levels:['low','medium','high'],state:'declared'};
-  if(op==='provider.effort.select'){effort=args.effort;return {status:'selected'};}
+  if(op==='provider.route.options')return {active_provider:'a',providers:[{provider_id:'a',provider_name:'API A',revision:'r',model_id:selected,
+   models:['one','two'].map(model_id=>({model_id,effort,effective_effort:effort,levels:['low','medium','high'],state:'declared'}))}]};
+  if(op==='provider.route.select'){selected=args.model_id;effort=args.effort;return {effective_from:'next_task'};}
   return {};
  }};
  const root=renderSync(<InputProvider><App client={client}/></InputProvider>,{stdin,stdout,stderr,patchConsole:false,exitOnCtrlC:false});
  const send=async(keys:string)=>{stdin.write(keys);await new Promise(r=>setTimeout(r,100));};
  try{
-  await send('');await send('/model');await send('\r');expect(output).toContain('Switch model');expect(output).toContain('API A');
-  await send('\x1b[B');await send('\r');expect(selected).toBe('two');
-  await send('/effort');await send('\r');await send('\x1b[C');await send('\r');expect(effort).toBe('medium');
-  await send('\r');await send('/');await send('effort');await send('\r');await send('\x1b[C');await send('\r');expect(effort).toBe('high');
-  await send('/');await send('model');await send('\r');
-  expect(calls.filter(c=>c[0]==='provider.model.options')).toHaveLength(2);
-  expect(calls.find(c=>c[0]==='provider.model.select')[1]).toEqual({provider_id:'a',model_id:'two',expected_revision:'r'});
-  expect(calls.filter(c=>c[0]==='provider.effort.options')).toHaveLength(2);
-  expect(calls.find(c=>c[0]==='provider.effort.select')[1]).toMatchObject({provider_id:'a',model_id:'two',effort:'medium',expected_revision:'r'});
+  await send('');await send('/model');await send('\r');expect(output).toContain('Select Provider');expect(output).toContain('API A');
+  await send('\r');await send('\x1b[C');await send('\r');
+  expect(calls.filter(c=>c[0]==='provider.route.select')).toHaveLength(0);
+  expect(selected).toBe('one');expect(effort).toBe('low');
+  await send('\x1b[C');await send('\r');
+  expect(selected).toBe('two');expect(effort).toBe('medium');
+  expect(calls.filter(c=>c[0]==='provider.route.select')).toEqual([['provider.route.select',{
+   provider_id:'a',model_id:'two',effort:'medium',expected_revision:'r',expected_active_provider:'a',
+  }]]);
+  await send('\r');await send('/');await send('model');await send('\r');await send('\r');await send('\x1b');await send('\x1b');
+  expect(calls.filter(c=>c[0]==='provider.route.select')).toHaveLength(1);
   expect(output).not.toContain('Dashboard error');
  }finally{root.unmount();root.cleanup();stdin.destroy();stdout.destroy();stderr.destroy();}
 });

@@ -42,6 +42,23 @@ def test_frozen_children_use_private_host_roles(monkeypatch):
     ]
 
 
+def test_frozen_runner_dispatches_only_role_arguments(monkeypatch, capsys):
+    from backend.core.native_host_entry import _main
+    from backend.core.workbench import python_adapter
+
+    launched = []
+    monkeypatch.setattr(python_adapter, "adapter_main", launched.append)
+    flag = "--workbench-debug-stdio"
+    monkeypatch.setattr(sys, "argv", ["host", flag, "not-the-private-stage"])
+    role = ["--gitgo-internal-role", "tool-runner"]
+    assert _main([*role, flag, "a private stage"]) == 0
+    assert launched == ["a private stage"]
+    assert capsys.readouterr().out == ""
+    assert _main([*role, flag, "a private stage", "extra"]) == 0
+    assert json.loads(capsys.readouterr().out)["success"] is False
+    assert launched == ["a private stage"]
+
+
 def test_source_child_imports_its_own_worktree_with_embedded_python(tmp_path_factory, monkeypatch):
     from backend.core.child_process import tool_runner_command
 

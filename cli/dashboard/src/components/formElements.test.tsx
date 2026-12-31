@@ -13,7 +13,7 @@ import {colors, displayWidth} from "../theme/index.js";
 import {GeneralTab} from "./config/GeneralTab.js";
 
 const wait = (ms = 85) => new Promise(resolve => setTimeout(resolve, ms));
-function mount(language: "en" | "zh") {
+function mount(language: "en" | "zh", section: "display"|"work" = "display") {
   const previous = chalk.level; chalk.level = 3;
   const stdin: any = new PassThrough(); Object.assign(stdin, {isTTY: true, setRawMode() {}, ref() {}, unref() {}});
   const stdout: any = new PassThrough(); Object.assign(stdout, {isTTY: true, columns: 100, rows: 25});
@@ -31,7 +31,7 @@ function mount(language: "en" | "zh") {
     return {ok: true};
   }};
   function Fixture() {const input = useTextInput(); return <InputProvider><LanguageContext.Provider value={language}>
-    <Box width="100%" height={stdout.rows} flexDirection="column"><GeneralTab client={client} project="test" cmdInput={input} contentFocused
+    <Box width="100%" height={stdout.rows} flexDirection="column"><GeneralTab section={section} client={client} project="test" cmdInput={input} contentFocused
       onFooter={value => {footer = value;}} report={() => {}} shell={{back() {}, goToTab() {}, tabPrev() {}, tabNext() {}, leaveContent() {}}}/></Box>
   </LanguageContext.Provider></InputProvider>;}
   const root = renderSync(<Fixture/>, {stdin, stdout, stderr, patchConsole: false, exitOnCtrlC: false});
@@ -55,41 +55,41 @@ for (const language of ["en", "zh"] as const) test(`General aligns terminal-cell
   const io = mount(language);
   try {
     await wait();
-    const values = language === "zh" ? ["OFF", "中文", "ON", "原负责进程", "系统默认", "服务商 → SearXNG", "●", "未配置", "自动选择", "Baseline", "并排"]
-      : ["OFF", "English", "ON", "Original owner", "System default", "Provider → SearXNG", "●", "Not configured", "Automatic", "Baseline", "Split"];
+    const values = language === "zh" ? ["关闭","中文","并排"] : ["OFF","English","Split"];
     for (const width of [100, 40]) {
       await io.resize(width);
       const positions = values.map(value => io.locate(value));
       expect(new Set(positions.map(at => at.x)).size).toBe(1);
-      expect(io.locate("Duckduckgo").x).toBe(io.locate("●").x + 2);
       expect(io.bold(positions[0]!)).toBe(true);
       for (const at of positions.slice(1)) expect(io.bold(at)).toBe(false);
-      expect(io.bold(io.locate("Gitgo Version"))).toBe(false);
     }
     const characters = io.emitted.flatMap(action => action.type === "text" ? action.graphemes
       .filter(g => g.value.trim()).map(g => ({text: g.value, bold: action.style.bold})) : []);
-    const owner = language === "zh" ? "原负责进程" : "Originalowner";
+    const owner = language === "zh" ? "并排" : "Split";
     const index = characters.map(char => char.text).join("").indexOf(owner);
     expect(index).toBeGreaterThanOrEqual(0);
     for (const char of characters.slice(index, index + owner.length)) expect(char.bold).toBe(false);
     await io.send("\x1b[B");
-    expect(io.bold(io.locate("OFF"))).toBe(false); expect(io.bold(io.locate(language === "zh" ? "中文" : "English"))).toBe(true);
+    expect(io.bold(io.locate(values[0]!))).toBe(false); expect(io.bold(io.locate(language === "zh" ? "中文" : "English"))).toBe(true);
   } finally {io.close();}
 });
 
-test("editing blinks only the field name, cycles one visible value and retains its column", async () => {
-  const io = mount("zh");
-  // Drive the blink callback rather than guessing a wall-clock phase.
-  // Other timers stay real so Ink and keyboard events still run normally.
-  const schedule = globalThis.setInterval;
-  let blink: (() => void) | undefined;
-  globalThis.setInterval = ((callback: (...args: any[]) => void, ms?: number, ...args: any[]) => {
-    if (ms === colors.form.blinkMs) {
-      blink = () => callback(...args);
-      return schedule(() => {}, 60_000);
+test("Work preferences aligns detected tools, search and general fields at both widths",async()=>{
+  const io=mount("en","work");
+  try{
+    await wait();
+    for(const width of [100,40]){
+      await io.resize(width);
+      const values=["ON","Original owner","Baseline","Automatic","System default","●","Not configured"];
+      expect(new Set(values.map(value=>io.locate(value).x)).size).toBe(1);
+      expect(io.locate("DuckDuckGo").x).toBe(io.locate("●").x+2);
+      for(const value of values.slice(1))expect(io.bold(io.locate(value))).toBe(false);
     }
-    return schedule(callback, ms, ...args);
-  }) as typeof setInterval;
+  }finally{io.close();}
+});
+
+test("an enum blinks only the current candidate, keeping its field name and brackets stable", async () => {
+  const io = mount("zh");
   const waitFor = async (condition: () => boolean) => {
     const deadline = performance.now() + 3000;
     while (!condition()) {
@@ -98,23 +98,17 @@ test("editing blinks only the field name, cycles one visible value and retains i
     }
   };
   try {
-    await wait(); const at = io.locate("详细显示"), value = io.locate("OFF");
+    await wait(); const at = io.locate("详细显示"), value = io.locate("关闭");
     await io.send("\r"); expect(io.footer().hidden).toBe(true);
-    await waitFor(() => blink !== undefined);
-    blink!();
-    await waitFor(() => !io.line(at.y).includes("详细显示"));
-    expect(io.line(at.y)).toContain("OFF");
-    blink!();
-    await waitFor(() => io.line(at.y).includes("详细显示"));
-    blink!();
-    await waitFor(() => !io.line(at.y).includes("详细显示"));
-    expect(io.line(at.y)).not.toContain("详细显示"); expect(io.line(at.y)).toContain("OFF");
-    expect(io.locate("OFF").x).toBe(value.x);
+    await waitFor(() => io.line(at.y).includes("<    >"));
+    expect(io.line(at.y)).toContain("详细显示");
+    await waitFor(() => io.line(at.y).includes("<关闭>"));
+    expect(io.locate("关闭").x).toBe(value.x+1);
     expect(io.line(at.y)).not.toMatch(/[›▸█]/);
-    await io.send("\x1b[C"); expect(io.line(at.y)).toContain("ON"); expect(io.line(at.y)).not.toContain("OFF");
-    await io.send("\x1b[C"); expect(io.line(at.y)).toContain("OFF");
+    await io.send("\x1b[C"); expect(io.line(at.y)).toContain("开启"); expect(io.line(at.y)).not.toContain("关闭");
+    await io.send("\x1b[C"); expect(io.line(at.y)).toContain("关闭");
     expect(io.calls.some(call => call.name === "config.set")).toBe(false);
     await io.send("\r"); expect(io.line(at.y)).toContain("详细显示");
     expect(io.calls.find(call => call.name === "config.set")!.args).toEqual({key: "verbose", value: false});
-  } finally {try {io.close();} finally {globalThis.setInterval = schedule;}}
+  } finally {io.close();}
 });

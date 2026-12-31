@@ -20,6 +20,12 @@ export function isCommandMode(cmdValue: string, input: string): boolean {
   return cmdValue.startsWith("/") || (input.startsWith("/") && cmdValue === "");
 }
 
+/** Both Enter and a pointer activation respect commands that still need arguments. */
+export function acceptLocalSuggestion(value: string, label: string, mode: "execute" | "fill" = "fill"): CommandAction {
+  if (label === value.trim()) return {type:"run"};
+  return mode === "execute" ? {type:"run", command:label} : {type:"suggestionTab"};
+}
+
 export function resolveCommandKeys(
   cmdValue: string,
   suggestionCount: number,
@@ -30,16 +36,7 @@ export function resolveCommandKeys(
 ): CommandAction[] {
   if (input === "/" && cmdValue === "") return [{ type: "insertSlash" }];
   if (matchChord("enter", input, key)) {
-    // Enter first accepts a highlighted completion.  A second Enter executes
-    // the now-exact command.  This prevents partial commands such as `/n`
-    // from being dispatched as errors and matches Tab without duplicating `/`.
-    if (suggestionCount > 0 && activeSuggestion !== cmdValue.trim()) {
-      if (activeSuggestionMode === "execute") {
-        return [{ type: "run", command: activeSuggestion }];
-      }
-      return [{ type: "suggestionTab" }];
-    }
-    return [{ type: "run" }];
+    return [suggestionCount > 0 ? acceptLocalSuggestion(cmdValue, activeSuggestion, activeSuggestionMode) : {type:"run"}];
   }
   if (matchChord("up", input, key) && suggestionCount > 0) return [{ type: "suggestionUp" }];
   if (matchChord("down", input, key) && suggestionCount > 0) return [{ type: "suggestionDown" }];

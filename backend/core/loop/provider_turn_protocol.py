@@ -123,6 +123,7 @@ def _iter_provider_events(
     current_turn_envelope: str = _BASE_CURRENT_TURN_ENVELOPE,
     max_tokens: int | None = None,
     before_attempt=None,
+    before_direct_request=None,
 ):
     """Use canonical events, with a compatibility bridge for test/legacy providers."""
     if hasattr(llm_provider, "stream_session_events"):
@@ -149,6 +150,7 @@ def _iter_provider_events(
             max_tokens=max(1, int(max_tokens or getattr(
                 llm_provider, "max_output_tokens", 4096,
             ))),
+            **({"before_request": before_direct_request} if before_direct_request is not None else {}),
         )
         return
     started: set[int] = set()

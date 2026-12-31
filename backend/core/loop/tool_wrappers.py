@@ -19,7 +19,6 @@ from backend.core.contract import (
     get_changed_symbols,
     ContractManager,
 )
-from backend.core.knowledge.harvest import harvest_lessons
 from backend.core.knowledge.manager import LessonManager
 from backend.core.authorship import scan_files_privacy
 from backend.core.identity.snapshot import (
@@ -151,26 +150,6 @@ def lesson_verify(args: dict) -> dict:
             return {"verified": False, "lesson_id": lesson_id,
                     "reason": "lesson not found in pending/instance/abstract"}
         return {"verified": True, "lesson": result.to_dict()}
-    except Exception as e:
-        return {"error": str(e)}
-
-
-def lesson_harvest(args: dict) -> dict:
-    """从 git log、CLAUDE.md、scan history、governance signals 收割新 lesson。"""
-    try:
-        workspace = Path(args["workspace_path"])
-        project_name = args["project_name"]
-        tech_stack = args.get("tech_stack", "")
-        discovery = {}
-        lessons = harvest_lessons(workspace, project_name, tech_stack, discovery_report=discovery)
-        return {
-            "lessons": [l.to_dict() for l in lessons],
-            "count": len(lessons),
-            "project_name": project_name,
-            "knowledge_saved": False,
-            "status": "partial" if any(v.get("state") == "unavailable" for v in discovery.values()) else "observations_collected",
-            "discovery": discovery,
-        }
     except Exception as e:
         return {"error": str(e)}
 

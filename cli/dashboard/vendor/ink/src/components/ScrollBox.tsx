@@ -68,6 +68,8 @@ export type ScrollBoxHandle = {
 
 export type ScrollBoxProps = Except<Styles, 'textWrap' | 'overflow' | 'overflowX' | 'overflowY'> & {
   ref?: Ref<ScrollBoxHandle>;
+  /** Let a containing viewport scroll this content while keeping its subtree mounted. */
+  scrollable?: boolean;
   /**
    * When true, automatically pins scroll position to the bottom when content
    * grows. Unset manually via scrollTo/scrollBy to break the stickiness.
@@ -85,7 +87,7 @@ export type ScrollBoxProps = Except<Styles, 'textWrap' | 'overflow' | 'overflowX
  *
  * Works best inside a fullscreen (constrained-height root) Ink tree.
  */
-function ScrollBox({ children, ref, stickyScroll, ...style }: PropsWithChildren<ScrollBoxProps>): React.ReactNode {
+function ScrollBox({ children, ref, stickyScroll, scrollable = true, ...style }: PropsWithChildren<ScrollBoxProps>): React.ReactNode {
   const domRef = useRef<DOMElement>(null);
   const metricsListeners=useRef(new Set<()=>void>());
   const metricsQueued=useRef(false),lastMetrics=useRef('');
@@ -171,6 +173,7 @@ function ScrollBox({ children, ref, stickyScroll, ...style }: PropsWithChildren<
         if (!box) return;
         box.stickyScroll = false;
         box.pendingScrollDelta = undefined;
+        box.resizeScrollAnchor = undefined;
         box.scrollAnchor = { el, offset };
         scrollMutated(box);
       },
@@ -284,8 +287,8 @@ function ScrollBox({ children, ref, stickyScroll, ...style }: PropsWithChildren<
         flexGrow: style.flexGrow ?? 0,
         flexShrink: style.flexShrink ?? 1,
         ...style,
-        overflowX: 'scroll',
-        overflowY: 'scroll',
+        overflowX: scrollable ? 'scroll' : 'visible',
+        overflowY: scrollable ? 'scroll' : 'visible',
       }}
       {...(stickyScroll ? { stickyScroll: true } : {})}
     >

@@ -16,15 +16,15 @@ const usage = () => ({complete: false, summary: {input_tokens: 10000, output_tok
   projects: Array.from({length: 14}, (_, index) => ({project: `project-${index}`, input_tokens: 500, output_tokens: 100,
     provider_calls: 5, task_count: 5, ...(index > 7 ? {error: "Workspace does not exist"} : {})})), daily: []});
 function mount({width = 124, height = 30, language = "zh", altScreen = false, query = usage}:
-  {width?: number; height?: number; language?: "en" | "zh"; altScreen?: boolean; query?: () => any} = {}) {
+  {width?: number; height?: number; language?: "en" | "zh"; altScreen?: boolean; query?: (operation: string,args:any) => any} = {}) {
   const previous = chalk.level; chalk.level = 3;
   const stdin: any = new PassThrough(); Object.assign(stdin, {isTTY: true, setRawMode() {}, ref() {}, unref() {}});
   const stdout: any = new PassThrough(); Object.assign(stdout, {isTTY: true, columns: width, rows: height}); stdout.on("data", () => {});
   const stderr: any = new PassThrough(); stderr.on("data", () => {});
   const calls: string[] = [];
-  const client: any = {async callTool(operation: string) {
+  const client: any = {async callTool(operation: string, args: any) {
     calls.push(operation);
-    return query();
+    return query(operation, args);
   }};
   const view = () => <InputProvider><LanguageContext.Provider value={language}><Box width={stdout.columns} height={stdout.rows} flexDirection="column">
     <StatsOverview client={client} cols={stdout.columns} onDismiss={() => {}}/>
@@ -54,9 +54,60 @@ for (const altScreen of [false, true]) test(`stats header remains one row throug
     };
     assertHeader();
     for (const key of ["\x1b[C", "\x1b[C", "\x1b[C", "\x1b[D", "\x1b[D", "\x1b[C", "\x1b[C"]) {await io.send(key); assertHeader();}
-    expect(io.lines().join("\n")).toContain("Workspace does not exist");
+    expect(io.lines().join("\n")).toContain("工作区不存在");
     expect(io.calls).toEqual(["runtime.usage"]);
   } finally {io.close();}
+});
+
+test("opening an older task uses its own trace, returns to that row and keeps the id out of the UI",async()=>{
+ const tasks=["private-new","private-older"].map((task_id,index)=>({
+   task_id,project:"Reader",task_kind:"answer",status:index?"cancelled":"completed",
+   created_at:"2026-10-23T14:14:0"+index+"Z",input_tokens:10,duration_ms:index?0:450,provider_calls:1,tool_calls:0}));
+ const reads:string[]=[];
+ const io=mount({query:(name,args)=>{
+  if(name==="runtime.trace"){reads.push(args.trace_id);return {events:[],has_more:false};}
+  return {tasks,daily:[],summary:{},projects:[{project:"Reader"}],complete:true};
+ }});
+ try{
+   await wait();await io.send("\x1b[C");await io.send("\r");await io.send("\x1b[B");await io.send("\r");
+   expect(reads).toEqual(["private-older"]);
+   expect(io.lines().join("\n")).toContain("已取消");
+   expect(io.lines().join("\n")).not.toContain("private-");
+   await io.send("\x1b");
+   expect(io.lines().join("\n")).toContain("已取消");
+   expect(io.lines().join("\n")).not.toContain("0.00s");
+   expect(io.lines().join("\n")).not.toContain("private-");
+   await io.send("\r");expect(reads).toEqual(["private-older","private-older"]);
+   await io.send("\x1b");await io.send("\x1b");await io.send("\x1b[C");await io.send("\r");await io.send("\r");
+   expect(reads.at(-1)).toBe("private-new");
+ }finally{io.close();}
+});
+test("a newer project page cannot silently replace the task selected from the overview",async()=>{
+ const target={task_id:"older-only",project:"Reader",created_at:"2026-10-23",duration_ms:500};
+ const calls:string[]=[];
+ const io=mount({language:"en",query:(op,args)=>{
+  if(op==="runtime.trace"){calls.push(args.trace_id);return {events:[]};}
+  if(!args.project||args.cursor)return {tasks:[target],page:{has_more:false}};
+  return {tasks:[{...target,task_id:"newer"}],page:{has_more:true,next_cursor:"p2"}};
+ }});
+ try{
+  await wait();await io.send("\x1b[C");await io.send("\r");await io.send("\r");
+  expect(calls).toEqual([]);
+  expect(io.lines().join("\n")).toContain("selected task");
+  await io.send("\t");await io.send("\r");expect(calls).toEqual(["older-only"]);
+ }finally{io.close();}
+});
+test("an unavailable project keeps the original path in either UI language",async()=>{
+ for(const language of ["zh","en"] as const){
+  const io=mount({language,query:()=>({projects:[{project:"gone",error:"Workspace does not exist: X:/Notified"}]})});
+  try{
+   await wait();await io.send("\x1b[C");await io.send("\x1b[C");
+   const frame=io.lines().join("\n");
+   expect(frame).toContain(language==="zh"?"工作区不存在":"Workspace does not exist");
+   expect(frame).toContain("X:/Notified");
+   if(language==="zh")expect(frame).not.toContain("Workspace does not exist");
+  }finally{io.close();}
+ }
 });
 
 test("partial usage warning expires, while the subtotal and unavailable project facts remain readable", async () => {
@@ -69,7 +120,7 @@ test("partial usage warning expires, while the subtotal and unavailable project 
     expect(io.lines().join("\n")).not.toContain("部分项目不可用，汇总尚不完整。");
     expect(io.lines().join("\n")).toContain("已读取合计");
     await io.send("\x1b[C"); await io.send("\x1b[C");
-    expect(io.lines().join("\n")).toContain("Workspace does not exist");
+    expect(io.lines().join("\n")).toContain("工作区不存在");
     expect(io.calls).toEqual(["runtime.usage"]);
   } finally {io.close(); Object.assign(colors.feedback, {warningMs: previous});}
 });
