@@ -28,6 +28,25 @@ def test_ci_file_version_carries_within_windows_component_bounds():
     assert value["windows_version"] == "1.1.0.0"
 
 
+@pytest.mark.parametrize("field", ["version", "windows_version"])
+def test_windows_entry_rejects_stale_payload_before_compiling(tmp_path_factory, field):
+    from scripts.build_windows_entries import ROOT, build
+
+    product = dict(validate_versions(ROOT), platform="windows", architecture="x86_64",
+                   installation_mode="managed-windows-v1")
+    product[field] = "0.0.0" if field == "version" else "0.0.0.0"
+    archive = tmp_path_factory / "stale.zip"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        for name in ("gitgo.exe", "internal/gitgo-host/gitgo-host.exe", "install-managed.ps1",
+                     "assets/brand/gitgo.ico", "source-notices/Gitgo-LICENSE.md",
+                     "build-manifest.json", "release-trust.json"):
+            bundle.writestr(name, b"")
+        bundle.writestr("product.json", json.dumps(product))
+    with pytest.raises(ValueError, match="version"):
+        build(archive, tmp_path_factory / "entries", tmp_path_factory / "no-compiler")
+    assert not (tmp_path_factory / "entries").exists()
+
+
 def fixture(root: Path):
     (root / 'packaging').mkdir()
     (root / 'cli/dashboard').mkdir(parents=True)

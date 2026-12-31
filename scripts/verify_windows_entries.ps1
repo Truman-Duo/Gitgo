@@ -23,6 +23,10 @@ foreach ($stem in @('GitgoSetup', 'GitgoPortable')) {
     if ($record.Count -ne 2 -or $record[1] -cne $name -or (Get-FileHash -LiteralPath $path).Hash -ine $record[0]) {
         throw "Invalid Windows entry checksum: $name"
     }
+    $info = [Diagnostics.FileVersionInfo]::GetVersionInfo((Get-Item -LiteralPath $path).FullName)
+    if ($info.FileVersion -cne $product.windows_version -or $info.ProductVersion -cne $product.version) {
+        throw "Windows entry version differs: $name ($($info.FileVersion), $($info.ProductVersion))"
+    }
     $assembly = [Reflection.Assembly]::LoadFrom($path)
     Assert-ResourceHash $assembly 'Gitgo.Payload' $archiveHash
     $stored = $assembly.GetManifestResourceStream('Gitgo.PayloadSha256')
@@ -42,6 +46,12 @@ foreach ($stem in @('GitgoSetup', 'GitgoPortable')) {
         try {
             $uninstaller.CopyTo($bytes)
             $inner = [Reflection.Assembly]::Load($bytes.ToArray())
+            $fileVersion = $inner.GetCustomAttributes([Reflection.AssemblyFileVersionAttribute], $false)
+            $productVersion = $inner.GetCustomAttributes([Reflection.AssemblyInformationalVersionAttribute], $false)
+            if ($fileVersion.Count -ne 1 -or $fileVersion[0].Version -cne $product.windows_version -or
+                $productVersion.Count -ne 1 -or $productVersion[0].InformationalVersion -cne $product.version) {
+                throw "Uninstaller version differs: $name"
+            }
             $helper = (Get-FileHash -LiteralPath (Join-Path $root 'packaging/uninstall-data.py')).Hash
             Assert-ResourceHash $inner 'Gitgo.UninstallData' $helper
         } finally { $uninstaller.Dispose(); $bytes.Dispose() }

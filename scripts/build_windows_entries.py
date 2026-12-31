@@ -5,10 +5,13 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import tempfile
 from zipfile import ZipFile
 
-ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.release_artifacts import ROOT, validate_versions
+
 PORTABLE_FOOTER = b"GITGO-WINDOWS-PORTABLE-v1\0"
 
 
@@ -24,9 +27,21 @@ def build(archive, output, compiler):
     if (product["platform"], product["architecture"], product["installation_mode"]) != (
             "windows", "x86_64", "managed-windows-v1"):
         raise ValueError("Unsupported Windows managed payload")
+    release = validate_versions(ROOT)
+    if any(product.get(key) != release[key] for key in ("version", "windows_version")):
+        raise ValueError("Windows archive version differs from the product being packaged")
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="windows-entries-", dir=output) as scratch:
         scratch = Path(scratch)
+        # File Explorer reads the outer PE resources before the payload is extracted.
+        metadata = scratch / "ProductVersion.cs"
+        metadata.write_text(
+            "using System.Reflection;\n"
+            f'[assembly: AssemblyProduct({json.dumps(release["display_name"])})]\n'
+            f'[assembly: AssemblyFileVersion("{release["windows_version"]}")]\n'
+            f'[assembly: AssemblyInformationalVersion("{release["version"]}")]\n',
+            encoding="ascii",
+        )
         with archive.open("rb") as source:
             digest = hashlib.file_digest(source, "sha256").hexdigest()
         checksum = scratch / "archive.sha256"
@@ -42,7 +57,7 @@ def build(archive, output, compiler):
                         "/r:System.Drawing.dll", "/r:System.Web.Extensions.dll", f"/out:{uninstaller}",
                         f"/win32manifest:{windows / 'Setup.manifest'}",
                         f"/resource:{ROOT / 'packaging/uninstall-data.py'},Gitgo.UninstallData",
-                        str(windows / "SetupRegistration.cs"), str(windows / "SafeRecycle.cs")], check=True)
+                        str(metadata), str(windows / "SetupRegistration.cs"), str(windows / "SafeRecycle.cs")], check=True)
         setup_flags = ["/define:SETUP", "/r:System.Drawing.dll", "/r:System.Web.Extensions.dll",
                        f"/win32manifest:{windows / 'Setup.manifest'}",
                        f"/resource:{license_file},Gitgo.License",
@@ -56,7 +71,7 @@ def build(archive, output, compiler):
             subprocess.run([str(compiler), "/nologo", f"/t:{target}", "/platform:x64", "/optimize+", f"/win32icon:{icon}",
                 "/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll", "/r:System.Windows.Forms.dll",
                 f"/resource:{archive},Gitgo.Payload", f"/resource:{checksum},Gitgo.PayloadSha256",
-                f"/out:{result}", *flags, str(windows / "DistributionEntry.cs")], check=True)
+                f"/out:{result}", *flags, str(metadata), str(windows / "DistributionEntry.cs")], check=True)
             if stem == "GitgoPortable":
                 with result.open("ab") as stream:
                     stream.write(PORTABLE_FOOTER)
