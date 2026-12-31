@@ -149,7 +149,7 @@ def _health_check(candidate, profile, version):
         shutil.rmtree(profile, ignore_errors=True)
 
 
-def apply(target, state, original, current, policy, verifier, transport, *, health_check=_health_check):
+def apply(target, state, original, current, policy, verifier, transport, *, release_launcher, health_check=_health_check):
     watermark_path = state / "watermark.json"
     previous = None
     if watermark_path.exists():
@@ -177,6 +177,11 @@ def apply(target, state, original, current, policy, verifier, transport, *, heal
             ntfs.durable_copy(target, backup)
         if executable_fact(backup) != original:
             reject("UPDATE_PACKAGE_DIGEST", "Could not verify retained portable predecessor")
+        release_launcher()
+        # The launcher was still running during checks. Revalidate the
+        # executable and staged bytes across its exit, under the same lock.
+        if executable_fact(target) != original or executable_fact(staged) != (candidate.sha256, candidate.bytes):
+            reject("UPDATE_SELECTION_STALE", "Portable target or candidate changed during handoff")
         atomic_control(state / (candidate.sha256 + ".rollback.json"),
                        {"sha256": old_sha, "bytes": old_size, "version": current.version})
         wire = vars(result.watermark)
@@ -188,7 +193,7 @@ def apply(target, state, original, current, policy, verifier, transport, *, heal
             staged.unlink()
 
 
-def rollback(target, state, original):
+def rollback(target, state, original, *, release_launcher):
     record = state / (original[0] + ".rollback.json")
     if not record.is_file():
         reject("UPDATE_ROLLBACK_UNAVAILABLE", "There is no retained predecessor for this exact portable file")
@@ -197,10 +202,14 @@ def rollback(target, state, original):
     fields(wire, {"sha256", "bytes", "version"})
     backup = state / (digest(wire["sha256"]) + ".previous.exe")
     version = text(wire["version"], r"[0-9A-Za-z.+-]+")
-    if executable_fact(backup) != (wire["sha256"], number(wire["bytes"], maximum=2**31)):
+    retained = (wire["sha256"], number(wire["bytes"], maximum=2**31))
+    if executable_fact(backup) != retained:
         reject("UPDATE_PACKAGE_DIGEST", "Retained portable executable failed verification")
     if executable_fact(target) != original:
         reject("UPDATE_SELECTION_STALE", "Portable target changed before rollback")
+    release_launcher()
+    if executable_fact(target) != original or executable_fact(backup) != retained:
+        reject("UPDATE_SELECTION_STALE", "Portable target or predecessor changed during handoff")
     ntfs.move(backup, target, replace=True)
     return "rolled_back", version
 
@@ -225,14 +234,18 @@ def main(argv):
                 reject("UPDATE_HANDOFF_INVALID", "Portable handoff location is invalid")
             with pinned_launcher(args.parent) as (target, wait):
                 original = executable_fact(target)
-                with args.ready.open("x"):
-                    pass
-                wait()
+
+                def release_launcher():
+                    with args.ready.open("x"):
+                        pass
+                    wait()
+
                 with operation_directory(target) as state:
                     if args.operation == "apply":
-                        status, version = apply(target, state, original, current, policy, verifier, transport)
+                        status, version = apply(target, state, original, current, policy, verifier, transport,
+                                                release_launcher=release_launcher)
                     else:
-                        status, version = rollback(target, state, original)
+                        status, version = rollback(target, state, original, release_launcher=release_launcher)
         print(f"Gitgo portable update: {status} ({version})", flush=True)
         return 0
     except UpdateError as exc:

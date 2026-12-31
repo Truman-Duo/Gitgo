@@ -226,12 +226,18 @@ internal static class DistributionEntry
             using (var updater = Start(Host(package), "--gitgo-internal-role", "portable-update",
                 args[0] == "--update" ? "apply" : "rollback", "--parent", me.Id.ToString(), "--ready", ready))
             {
-                for (int n = 0; n < 300 && !File.Exists(ready) && !updater.HasExited; n++)
-                    Thread.Sleep(50);
-                if (!File.Exists(ready))
-                    throw new IOException("Gitgo could not prepare the update handoff.");
-                handoff = true;
-                return 0;
+                // Keep owning the extraction until a verified replacement
+                // actually needs the running EXE to be released. A check or
+                // download can take longer than the old startup handshake.
+                while (!updater.WaitForExit(50))
+                {
+                    if (!File.Exists(ready)) continue;
+                    handoff = true;
+                    return 0;
+                }
+                // The updater finished without requesting replacement.
+                // Main can now clean up its own temporary package.
+                return updater.ExitCode;
             }
         }
         // The launcher owns the temporary payload for the lifetime of this
