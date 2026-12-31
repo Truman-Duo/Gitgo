@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from backend.core.publish.state import read_ledger
+from backend.core.publish.release_engine import PHASES
 from backend.core.publish.release_journal import ACTIVE_RELEASE
 from tests.test_publish_commands import setup, call
 from tests.test_publish_formal import formal_setup, prepare, command, protocol
@@ -59,13 +60,28 @@ def latest(context, item_id):
 
 
 def settle(context, item_id):
+    # A native run can publish four targets in one request. Only the first
+    # durable completion of each engine phase earns another wait interval.
+    completed = set()
     deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
+    job_id = None
+    while True:
         item = latest(context, item_id)
-        if item["release_controller"]["job"]["state"] not in ACTIVE_RELEASE:
+        job = item["release_controller"]["job"]
+        if job_id is None:
+            job_id = job["id"]
+        assert job["id"] == job_id, "Release job changed while waiting"
+        if job["state"] not in ACTIVE_RELEASE:
             return item
-        time.sleep(.01)
-    pytest.fail("Product release worker did not settle")
+        now = time.monotonic()
+        states = {phase: job["phases"][phase]["state"] for phase in PHASES if phase in job["phases"]}
+        if now >= deadline:
+            pytest.fail(f"Release stalled for 10s at revision {item['revision']}: {job['state']} {states}")
+        finished = {name for name, state in states.items() if state in {"success", "observed"}}
+        if finished - completed:
+            completed.update(finished)
+            deadline = now + 10
+        time.sleep(.05)
 
 
 def run(context, item, through="prepared", request="controller-run"):

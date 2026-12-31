@@ -14,7 +14,7 @@ def formal_setup(setup):
     _, project, repo = setup
     project.backup_path = str(repo)
     git(repo, "branch", "formal")
-    (repo / "test_release.py").write_text("def test_release():\n    assert True\n", encoding="utf8")
+    (repo / "test_release.py").write_text("def test_release():\n    assert True\n", encoding="utf8", newline="\n")
     git(repo, "add", "test_release.py")
     git(repo, "commit", "-m", "[ANBM-5] feat: release candidate")
     ConfigManager.save(Config(projects=[project]))
@@ -333,7 +333,7 @@ def test_release():
     assert not Path('.git').exists()
     assert not Path('uncommitted.txt').exists()
     Path('discarded.txt').write_text('temporary output')
-""", encoding="utf8")
+""", encoding="utf8", newline="\n")
     git(repo, "add", "test_release.py"); git(repo, "commit", "-m", "test: isolated candidate")
     item = prepare(formal_setup)
     (repo / "uncommitted.txt").write_text("local only", encoding="utf8")
